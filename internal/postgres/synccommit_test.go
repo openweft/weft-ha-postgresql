@@ -82,18 +82,50 @@ func TestEnsureSyncCommit_LeavesOnAndRemoteApplyAlone(t *testing.T) {
 }
 
 func TestEnsureSyncCommit_Errors(t *testing.T) {
-	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "current_setting", queryErr: "boom"}}), slogDiscard())
-	t.Cleanup(c.Close)
-	if err := c.EnsureSyncCommit(newCtx(t)); err == nil || !strings.Contains(err.Error(), "synchronous_commit") {
-		t.Fatalf("read failure: %v", err)
+	for _, tc := range []struct {
+		name    string
+		answers []mockQuery
+		want    string
+	}{
+		{"read", []mockQuery{{match: "current_setting", queryErr: "boom"}}, "read synchronous_commit"},
+		{"alter", []mockQuery{
+			{match: "current_setting", colName: "c", colOID: 25, value: "off"},
+			{match: "ALTER SYSTEM", queryErr: "denied"},
+			{match: "pg_reload_conf", colName: "r", colOID: 16, value: "t"},
+		}, "alter system synchronous_commit"},
+		{"reload", []mockQuery{
+			{match: "current_setting", colName: "c", colOID: 25, value: "off"},
+			{match: "ALTER SYSTEM", colName: "x", colOID: 25, value: ""},
+			{match: "pg_reload_conf", queryErr: "no"},
+		}, "pg_reload_conf"},
+	} {
+		c := NewLocalController(startMockPostgres(t, tc.answers), slogDiscard())
+		err := c.EnsureSyncCommit(newCtx(t))
+		c.Close()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v; want an error containing %q", tc.name, err, tc.want)
+		}
 	}
-	c2 := NewLocalController(startMockPostgres(t, []mockQuery{
-		{match: "current_setting", colName: "c", colOID: 25, value: "off"},
-		{match: "ALTER SYSTEM", queryErr: "denied"},
-	}), slogDiscard())
-	t.Cleanup(c2.Close)
-	if err := c2.EnsureSyncCommit(newCtx(t)); err == nil {
-		t.Fatal("ALTER SYSTEM failure swallowed")
+}
+
+func TestSyncCommit_ReadAndConnectErrors(t *testing.T) {
+	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "current_setting", queryErr: "boom"}}), slogDiscard())
+	got, err := c.SyncCommitInForce(newCtx(t))
+	c.Close()
+	if err == nil || got || !strings.Contains(err.Error(), "read synchronous_commit") {
+		t.Fatalf("query failure: %v, %v; want false and a read error", got, err)
+	}
+
+	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
+	t.Cleanup(bad.Close)
+	if got, err := bad.SyncCommitInForce(newCtx(t)); err == nil || got {
+		t.Fatalf("SyncCommitInForce bad DSN: %v, %v", got, err)
+	}
+	if err := bad.EnsureSyncCommit(newCtx(t)); err == nil {
+		t.Fatal("EnsureSyncCommit bad DSN: no error")
+	}
+	if n, err := bad.AuditSyncCommitOverrides(newCtx(t)); err == nil || n != 0 {
+		t.Fatalf("AuditSyncCommitOverrides bad DSN: %d, %v", n, err)
 	}
 }
 
