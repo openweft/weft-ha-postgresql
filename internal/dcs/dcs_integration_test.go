@@ -19,10 +19,12 @@ package dcs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,5 +249,64 @@ func TestEtcdDCS_SyncStateCAS(t *testing.T) {
 	got, _, _, _ = store.ReadSync(ctx)
 	if got.Pending == nil || got.Pending.LSN != 7 {
 		t.Fatalf("pending lost: %+v", got)
+	}
+}
+
+// TestEtcdDCS_SyncStateErrors : every failure of the sync key surfaces as an
+// error (never as "absent" or "written"), because the reconciler treats an
+// error as "leave things alone" and "absent" as "first boot".
+func TestEtcdDCS_SyncStateErrors(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	dead, cancel := context.WithCancel(context.Background())
+	cancel()
+	st := SyncState{Leader: "n1"}
+
+	// Cannot even open a session.
+	fresh := NewEtcdDCS([]string{endpoint}, "err-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = fresh.Close() })
+	if _, _, ok, err := fresh.ReadSync(dead); err == nil || ok || !strings.Contains(err.Error(), "etcd session") {
+		t.Fatalf("ReadSync without a session: ok=%v err=%v, want the session error", ok, err)
+	}
+	if err := fresh.WriteSync(dead, st, 0); err == nil || !strings.Contains(err.Error(), "etcd session") {
+		t.Fatalf("WriteSync without a session: err=%v, want the session error", err)
+	}
+
+	// An encoding failure must not reach etcd.
+	enc := NewEtcdDCS([]string{endpoint}, "err-cluster3", 5, quietLog())
+	t.Cleanup(func() { _ = enc.Close() })
+	orig := marshalSync
+	marshalSync = func(any) ([]byte, error) { return nil, errors.New("boom") }
+	err := enc.WriteSync(context.Background(), st, 0)
+	marshalSync = orig
+	if err == nil || !strings.Contains(err.Error(), "marshal sync") {
+		t.Fatalf("WriteSync with a failing encoder: %v, want marshal error", err)
+	}
+	if _, _, ok, _ := enc.ReadSync(context.Background()); ok {
+		t.Fatal("a failed encode still wrote the key")
+	}
+
+	// Connected, then the request itself fails.
+	store := NewEtcdDCS([]string{endpoint}, "err-cluster2", 5, quietLog())
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.WriteSync(context.Background(), st, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.ReadSync(dead); err == nil || ok || !strings.Contains(err.Error(), "read sync") {
+		t.Fatalf("ReadSync on a dead context: ok=%v err=%v, want a read error", ok, err)
+	}
+	if err := store.WriteSync(dead, st, 1); err == nil || errors.Is(err, ErrSyncConflict) || !strings.Contains(err.Error(), "write sync") {
+		t.Fatalf("WriteSync on a dead context: err=%v, want a write error", err)
+	}
+	// Absent is (false, nil), distinct from every error above.
+	if _, rev, ok, err := enc.ReadSync(context.Background()); ok || err != nil || rev != 0 {
+		t.Fatalf("absent key: rev=%d ok=%v err=%v, want 0 false nil", rev, ok, err)
+	}
+
+	// A corrupt value is an error, not an absent key.
+	if _, err := store.client.Put(context.Background(), store.syncKey(), "{not json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.ReadSync(context.Background()); err == nil || ok {
+		t.Fatalf("ReadSync of a corrupt value: ok=%v err=%v, want a decode error", ok, err)
 	}
 }

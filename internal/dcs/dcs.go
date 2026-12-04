@@ -319,6 +319,10 @@ func (d *EtcdDCS) Members(ctx context.Context) ([]Member, error) {
 	return out, nil
 }
 
+// marshalSync is a seam so a test can force the (otherwise unreachable)
+// encoding failure and prove WriteSync does not write on it.
+var marshalSync = json.Marshal
+
 func (d *EtcdDCS) syncKey() string {
 	return path.Join("/weft-ha-postgresql", d.cluster, "sync")
 }
@@ -347,7 +351,7 @@ func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) er
 	if _, _, err := d.connect(ctx); err != nil {
 		return err
 	}
-	val, err := json.Marshal(st)
+	val, err := marshalSync(st)
 	if err != nil {
 		return fmt.Errorf("marshal sync: %w", err)
 	}

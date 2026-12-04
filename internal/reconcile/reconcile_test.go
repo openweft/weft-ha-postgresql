@@ -66,11 +66,12 @@ type fakeDCS struct {
 	resigned   int
 	announced  int
 
-	sync    *dcs.SyncState
-	syncRev int64
-	syncErr error
-	writes  int
-	events  *[]string
+	sync     *dcs.SyncState
+	syncRev  int64
+	syncErr  error
+	writeErr error
+	writes   int
+	events   *[]string
 }
 
 func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, error) {
@@ -83,6 +84,9 @@ func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, err
 	return *f.sync, f.syncRev, true, nil
 }
 func (f *fakeDCS) WriteSync(ctx context.Context, st dcs.SyncState, prevRev int64) error {
+	if f.writeErr != nil {
+		return f.writeErr
+	}
 	if prevRev != f.syncRev {
 		return dcs.ErrSyncConflict
 	}
