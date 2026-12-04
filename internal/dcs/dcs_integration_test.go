@@ -19,10 +19,12 @@ package dcs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,4 +214,150 @@ func TestEtcdDCS_CloseDropsLease(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatal("member row still present 8s after Close — lease did NOT expire")
+}
+
+// TestEtcdDCS_SyncStateCAS : the sync key is a non-lease compare-and-swap
+// record. Create-if-absent, update at the right revision, and a stale
+// revision loses with ErrSyncConflict.
+func TestEtcdDCS_SyncStateCAS(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	store := NewEtcdDCS([]string{endpoint}, "sync-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+
+	if _, _, ok, err := store.ReadSync(ctx); err != nil || ok {
+		t.Fatalf("ReadSync on empty store: ok=%v err=%v", ok, err)
+	}
+	first := SyncState{Leader: "n1", Members: []string{"n2", "n3"}}
+	if err := store.Campaign(ctx, Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteSync(ctx, first, 0); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := store.WriteSync(ctx, first, 0); err != ErrSyncConflict {
+		t.Fatalf("second create-if-absent: got %v, want ErrSyncConflict", err)
+	}
+	got, rev, ok, err := store.ReadSync(ctx)
+	if err != nil || !ok || got.Leader != "n1" || len(got.Members) != 2 {
+		t.Fatalf("ReadSync = %+v ok=%v err=%v", got, ok, err)
+	}
+	second := SyncState{Leader: "n1", Members: []string{"n2"}, Pending: &SyncPending{Members: []string{"n2"}, LSN: 7}}
+	if err := store.WriteSync(ctx, second, rev); err != nil {
+		t.Fatalf("update at current rev: %v", err)
+	}
+	if err := store.WriteSync(ctx, first, rev); err != ErrSyncConflict {
+		t.Fatalf("update at stale rev: got %v, want ErrSyncConflict", err)
+	}
+	got, _, _, _ = store.ReadSync(ctx)
+	if got.Pending == nil || got.Pending.LSN != 7 {
+		t.Fatalf("pending lost: %+v", got)
+	}
+}
+
+// TestEtcdDCS_SyncStateErrors : every failure of the sync key surfaces as an
+// error (never as "absent" or "written"), because the reconciler treats an
+// error as "leave things alone" and "absent" as "first boot".
+func TestEtcdDCS_SyncStateErrors(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	dead, cancel := context.WithCancel(context.Background())
+	cancel()
+	st := SyncState{Leader: "n1"}
+
+	// Cannot even open a session.
+	fresh := NewEtcdDCS([]string{endpoint}, "err-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = fresh.Close() })
+	if _, _, ok, err := fresh.ReadSync(dead); err == nil || ok || !strings.Contains(err.Error(), "etcd session") {
+		t.Fatalf("ReadSync without a session: ok=%v err=%v, want the session error", ok, err)
+	}
+	if err := fresh.WriteSync(dead, st, 0); err == nil || !strings.Contains(err.Error(), "etcd session") {
+		t.Fatalf("WriteSync without a session: err=%v, want the session error", err)
+	}
+
+	// An encoding failure must not reach etcd.
+	enc := NewEtcdDCS([]string{endpoint}, "err-cluster3", 5, quietLog())
+	t.Cleanup(func() { _ = enc.Close() })
+	if err := enc.Campaign(context.Background(), Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	orig := marshalSync
+	marshalSync = func(any) ([]byte, error) { return nil, errors.New("boom") }
+	err := enc.WriteSync(context.Background(), st, 0)
+	marshalSync = orig
+	if err == nil || !strings.Contains(err.Error(), "marshal sync") {
+		t.Fatalf("WriteSync with a failing encoder: %v, want marshal error", err)
+	}
+	if _, _, ok, _ := enc.ReadSync(context.Background()); ok {
+		t.Fatal("a failed encode still wrote the key")
+	}
+
+	// Connected, then the request itself fails.
+	store := NewEtcdDCS([]string{endpoint}, "err-cluster2", 5, quietLog())
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Campaign(context.Background(), Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteSync(context.Background(), st, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.ReadSync(dead); err == nil || ok || !strings.Contains(err.Error(), "read sync") {
+		t.Fatalf("ReadSync on a dead context: ok=%v err=%v, want a read error", ok, err)
+	}
+	if err := store.WriteSync(dead, st, 1); err == nil || errors.Is(err, ErrSyncConflict) || !strings.Contains(err.Error(), "write sync") {
+		t.Fatalf("WriteSync on a dead context: err=%v, want a write error", err)
+	}
+	// Absent is (false, nil), distinct from every error above.
+	if _, rev, ok, err := enc.ReadSync(context.Background()); ok || err != nil || rev != 0 {
+		t.Fatalf("absent key: rev=%d ok=%v err=%v, want 0 false nil", rev, ok, err)
+	}
+
+	// A corrupt value is an error, not an absent key.
+	if _, err := store.client.Put(context.Background(), store.syncKey(), "{not json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.ReadSync(context.Background()); err == nil || ok {
+		t.Fatalf("ReadSync of a corrupt value: ok=%v err=%v, want a decode error", ok, err)
+	}
+}
+
+// WriteSync is guarded by leadership inside the same transaction: a node that
+// never campaigned, and a leader whose election key is gone (lease lost), are
+// refused with ErrNotLeader — not ErrSyncConflict — and nothing is written.
+func TestEtcdDCS_WriteSyncRequiresLeadership(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := SyncState{Leader: "n1", Members: []string{"n2"}}
+
+	never := NewEtcdDCS([]string{endpoint}, "lead-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = never.Close() })
+	if err := never.WriteSync(ctx, st, 0); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("never campaigned: %v, want ErrNotLeader", err)
+	}
+	if _, _, ok, _ := never.ReadSync(ctx); ok {
+		t.Fatal("a non-leader wrote the key")
+	}
+
+	old := NewEtcdDCS([]string{endpoint}, "lead-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = old.Close() })
+	if err := old.Campaign(ctx, Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.WriteSync(ctx, st, 0); err != nil {
+		t.Fatalf("leader write: %v", err)
+	}
+	_, rev, _, _ := old.ReadSync(ctx)
+
+	// Depose it: its election key disappears (lease expiry has this effect).
+	_, elec, _ := old.connect(ctx)
+	if _, err := old.client.Delete(ctx, elec.Key()); err != nil {
+		t.Fatal(err)
+	}
+	next := SyncState{Leader: "n1", Members: []string{"n2", "n3"}}
+	if err := old.WriteSync(ctx, next, rev); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("deposed leader: %v, want ErrNotLeader", err)
+	}
+	got, _, _, _ := old.ReadSync(ctx)
+	if len(got.Members) != 1 {
+		t.Fatalf("a deposed leader changed the key: %+v", got)
+	}
 }

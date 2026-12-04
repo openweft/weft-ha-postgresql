@@ -7,8 +7,32 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Changed
+
+- `isMostAdvanced` now refuses to promote while any
+  peer's LSN is 0 (unknown); `TestIsMostAdvanced_PeerWithZeroLSNBlocks` and
+  `TestIsMostAdvanced_AllPeersUnobserved` replace the tests that encoded the
+  old behaviour.
+
 ### Fixed
 
+- RPO 0 (review fixes on 2/2). Shrinking the sync set records its position only
+  after `current_setting('synchronous_standby_names')` shows the new list
+  (`SyncStandbysInForce`), and the final shrink needs it too; `WriteSync` is
+  guarded by the election key in the same etcd transaction (`ErrNotLeader`);
+  a candidate re-reads the sync key after fencing and aborts if it moved or is
+  unreadable; the inherited list is set BEFORE `pg_promote`, and a failure
+  aborts the promotion. Guards: `internal/reconcile/review_fixes_test.go`,
+  `TestEtcdDCS_WriteSyncRequiresLeadership`.
+- RPO 0 (election, 2/2). A durable sync key in etcd (`dcs.SyncState`,
+  `ReadSync`/`WriteSync` with CAS) records the members Postgres may wait on.
+  Only a member that is live with every other member, and holds the most WAL,
+  may promote; the key's old leader is fenced; an unreadable key refuses
+  promotion; the leader never shrinks the set to empty, grows it key-first and
+  shrinks it in two phases. The strict WARN is logged once per activation and
+  names with control characters are dropped. Guards: `internal/reconcile/sync_set_test.go`,
+  `TestEtcdDCS_SyncStateCAS`, `TestConfigureSyncStandbys_ControlCharacterNameDropped`,
+  `TestConfigureSyncStandbys_StrictWarnOnlyOnStateChange`.
 - RPO 0 (postgres layer). `Controller.ReplayLSN` is renamed `FlushLSN` and on a
   standby reports `GREATEST(pg_last_wal_receive_lsn, pg_last_wal_replay_lsn)`,
   so a standby that flushed an acknowledged commit but replays slowly can win

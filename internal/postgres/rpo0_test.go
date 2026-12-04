@@ -4,6 +4,7 @@
 package postgres
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -109,5 +110,46 @@ func TestConfigureSyncStandbys_QuotesHostileNames(t *testing.T) {
 	want := `ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 ("s1","a"",b) --","it''s")'`
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A control character in a name (newline, NUL, ...) must be dropped, not
+// quoted into the setting.
+func TestConfigureSyncStandbys_ControlCharacterNameDropped(t *testing.T) {
+	dsn, rec := startRecordingMock(t, syncAnswers)
+	c := NewLocalController(dsn, slogDiscard())
+	t.Cleanup(c.Close)
+	if err := c.ConfigureSyncStandbys(newCtx(t), []string{"s1", "bad\nname", "nul\x00"}); err != nil {
+		t.Fatal(err)
+	}
+	got := alterStmt(t, rec)
+	if want := `ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 ("s1")'`; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// The strict-mode warning is logged once per activation (Patroni
+// replication_modes.rst line 103), not on every reconcile tick.
+func TestConfigureSyncStandbys_StrictWarnOnlyOnStateChange(t *testing.T) {
+	dsn, _ := startRecordingMock(t, syncAnswers)
+	var buf strings.Builder
+	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(c.Close)
+	for i := 0; i < 3; i++ {
+		if err := c.ConfigureSyncStandbys(newCtx(t), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(buf.String(), "commits will BLOCK"); n != 1 {
+		t.Fatalf("strict warning logged %d times over 3 ticks, want 1:\n%s", n, buf.String())
+	}
+	if err := c.ConfigureSyncStandbys(newCtx(t), []string{"s1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ConfigureSyncStandbys(newCtx(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "commits will BLOCK"); n != 2 {
+		t.Fatalf("a new activation must warn again: %d, want 2", n)
 	}
 }

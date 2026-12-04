@@ -41,6 +41,34 @@ type Member struct {
 	LSN uint64 `json:"lsn,omitempty"`
 }
 
+// ErrSyncConflict is returned by WriteSync when the sync key changed since it
+// was read (compare-and-swap lost).
+var ErrSyncConflict = errors.New("dcs: sync state changed concurrently")
+
+// ErrNotLeader is returned by WriteSync when this node does not hold the
+// election (never campaigned, session rebuilt, lease lost or key replaced).
+var ErrNotLeader = errors.New("dcs: not the leader — sync state not written")
+
+// SyncPending records an in-progress removal of standbys from the sync set
+// (see reconcile: two-phase shrink). LSN is zero until the primary has
+// captured its WAL position after the new list took effect.
+type SyncPending struct {
+	Members []string `json:"members"`
+	LSN     uint64   `json:"lsn,omitempty"`
+}
+
+// SyncState is the durable record of which standbys may hold acknowledged
+// commits. It lives in a NON-lease key, so it survives the primary's death:
+// that is what lets a candidate know which standbys it must hear from before
+// it may promote (Patroni's /sync key, replication_modes.rst lines 44-109).
+// Invariant maintained by the leader: every name in synchronous_standby_names
+// is in Members.
+type SyncState struct {
+	Leader  string       `json:"leader"`
+	Members []string     `json:"members"`
+	Pending *SyncPending `json:"pending,omitempty"`
+}
+
 // DCS abstracts the distributed store. The etcd implementation uses a lease so
 // leadership is automatically lost if an agent stops renewing it (e.g. its
 // micro-VM is fenced).
@@ -60,6 +88,12 @@ type DCS interface {
 	// AnnounceMember writes/refreshes the local member's metadata so peers
 	// can discover its DC + ConnURI. Idempotent ; safe to call every tick.
 	AnnounceMember(ctx context.Context, self Member) error
+	// ReadSync returns the durable sync state and its revision. ok is false
+	// when the key has never been written.
+	ReadSync(ctx context.Context) (st SyncState, rev int64, ok bool, err error)
+	// WriteSync replaces the sync state if its revision is still prevRev
+	// (0 = create only if absent); otherwise it returns ErrSyncConflict.
+	WriteSync(ctx context.Context, st SyncState, prevRev int64) error
 	// Close releases the etcd client + concurrency.Session (drops the lease).
 	Close() error
 }
@@ -287,6 +321,74 @@ func (d *EtcdDCS) Members(ctx context.Context) ([]Member, error) {
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+// marshalSync is a seam so a test can force the (otherwise unreachable)
+// encoding failure and prove WriteSync does not write on it.
+var marshalSync = json.Marshal
+
+func (d *EtcdDCS) syncKey() string {
+	return path.Join("/weft-ha-postgresql", d.cluster, "sync")
+}
+
+// ReadSync reads the non-lease sync key.
+func (d *EtcdDCS) ReadSync(ctx context.Context) (SyncState, int64, bool, error) {
+	if _, _, err := d.connect(ctx); err != nil {
+		return SyncState{}, 0, false, err
+	}
+	resp, err := d.client.Get(ctx, d.syncKey())
+	if err != nil {
+		return SyncState{}, 0, false, fmt.Errorf("read sync: %w", err)
+	}
+	if len(resp.Kvs) == 0 {
+		return SyncState{}, 0, false, nil
+	}
+	var st SyncState
+	if err := json.Unmarshal(resp.Kvs[0].Value, &st); err != nil {
+		return SyncState{}, 0, false, fmt.Errorf("decode sync: %w", err)
+	}
+	return st, resp.Kvs[0].ModRevision, true, nil
+}
+
+// WriteSync is a compare-and-swap on the key's mod revision (0 = absent),
+// guarded in the SAME transaction by leadership: the election key this node
+// campaigned with must still exist at the revision it was created. A deposed
+// leader (lease expired, key deleted) therefore cannot write, and a node that
+// never campaigned (or whose session was rebuilt, which has an empty key)
+// gets ErrNotLeader.
+func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) error {
+	_, elec, err := d.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if elec.Key() == "" {
+		return ErrNotLeader
+	}
+	val, err := marshalSync(st)
+	if err != nil {
+		return fmt.Errorf("marshal sync: %w", err)
+	}
+	key := d.syncKey()
+	resp, err := d.client.Txn(ctx).
+		If(
+			clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+			clientv3.Compare(clientv3.ModRevision(key), "=", prevRev),
+		).
+		Then(clientv3.OpPut(key, string(val))).
+		Else(clientv3.OpGet(elec.Key())).
+		Commit()
+	if err != nil {
+		return fmt.Errorf("write sync: %w", err)
+	}
+	if !resp.Succeeded {
+		// The Else branch read the election key: gone or recreated means we
+		// are no longer the leader; otherwise the sync key moved.
+		if g := resp.Responses[0].GetResponseRange(); g == nil || len(g.Kvs) == 0 || g.Kvs[0].CreateRevision != elec.Rev() {
+			return ErrNotLeader
+		}
+		return ErrSyncConflict
+	}
+	return nil
 }
 
 // Close releases the session (which drops the lease) and the etcd client.

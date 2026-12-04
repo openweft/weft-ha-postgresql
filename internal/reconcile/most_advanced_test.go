@@ -90,11 +90,11 @@ func TestIsMostAdvanced_EqualLSNLexTieBreak_HigherNameLoses(t *testing.T) {
 	}
 }
 
-// TestIsMostAdvanced_PeerWithZeroLSNIgnored : LSN==0 is the "not yet
-// observed" sentinel ; a peer that just started up shouldn't gate the
-// promotion of an already-running replica. Otherwise a rolling reboot
-// could indefinitely block failover.
-func TestIsMostAdvanced_PeerWithZeroLSNIgnored(t *testing.T) {
+// TestIsMostAdvanced_PeerWithZeroLSNBlocks : LSN==0 is the "not yet
+// observed" sentinel. The peer may be the most advanced one, so it BLOCKS
+// promotion (this test used to assert the opposite: such peers were skipped,
+// which let a node promote over an unobserved, possibly fresher, standby).
+func TestIsMostAdvanced_PeerWithZeroLSNBlocks(t *testing.T) {
 	r := &Reconciler{}
 	snap := Snapshot{
 		Self: dcs.Member{Name: "n1", LSN: 100},
@@ -103,8 +103,8 @@ func TestIsMostAdvanced_PeerWithZeroLSNIgnored(t *testing.T) {
 			{Name: "n2", LSN: 0}, // cold-start, no observation yet
 		},
 	}
-	if !r.isMostAdvanced(snap) {
-		t.Error("a peer with LSN=0 (cold-start window) should NOT gate promotion")
+	if r.isMostAdvanced(snap) {
+		t.Error("a peer with LSN=0 must block promotion until its LSN is known")
 	}
 }
 
@@ -151,8 +151,8 @@ func TestIsMostAdvanced_ThreeWayMixedLSN(t *testing.T) {
 }
 
 // TestIsMostAdvanced_AllPeersUnobserved : every peer reports LSN=0
-// (e.g. just after a cluster-wide restart). We should NOT block on
-// the cold-start window — Self with any observed LSN wins.
+// (e.g. just after a cluster-wide restart). Nobody can prove it is the
+// most advanced yet, so promotion waits (previously: self won).
 func TestIsMostAdvanced_AllPeersUnobserved(t *testing.T) {
 	r := &Reconciler{}
 	snap := Snapshot{
@@ -163,7 +163,7 @@ func TestIsMostAdvanced_AllPeersUnobserved(t *testing.T) {
 			{Name: "n3", LSN: 0},
 		},
 	}
-	if !r.isMostAdvanced(snap) {
-		t.Error("when all peers are unobserved, self with any LSN should win")
+	if r.isMostAdvanced(snap) {
+		t.Error("when all peers are unobserved, promotion must wait")
 	}
 }

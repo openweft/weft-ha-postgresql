@@ -140,6 +140,28 @@ so a hostile member name cannot alter the list.
   `GREATEST(pg_last_wal_receive_lsn, pg_last_wal_replay_lsn)` (`pg_current_wal_lsn`
   on a primary), so a standby that flushed an acknowledged commit but replays
   slowly is not outvoted.
+- **Durable sync set.** The members Postgres may be waiting on are kept in the
+  etcd key `/weft-ha-postgresql/<cluster>/sync` (`{leader, members, pending}`,
+  written by compare-and-swap on the key's revision). Growing the set writes the
+  key BEFORE Postgres; shrinking is two-phase (Postgres first, the key keeps the
+  removed name until a remaining member's LSN reaches the position captured
+  after the change). The change is confirmed by reading
+  `current_setting('synchronous_standby_names')` back; until then nothing is
+  recorded. `WriteSync` is guarded by leadership in the same etcd transaction.
+- **Who may promote.** With the key present, only a node in `members` may
+  promote, and only when every other member is live with a known LSN and none
+  holds more WAL (lower name wins a tie). The old leader named in the key is
+  fenced too, every live peer is fenced (sync standbys included), and the key
+  is re-read after fencing: if it moved or cannot be read, nobody promotes. The
+  sync list (members minus self) is set BEFORE `pg_promote`. A leader never
+  writes an empty list: with no live off-DC standby it keeps the previous
+  members (commits block) unless `--allow-async-fallback`. The takeover keeps
+  the previous members, which may be in the new leader's own DC. With async
+  fallback or an empty members list, automatic failover stops.
+- **Limits, by design.** Losing the primary plus any sync member blocks
+  automatic failover until that member returns (Patroni `replication_modes.rst`
+  line 109). Same-DC standbys are never candidates. A lone primary that lost its
+  lease while `members` is non-empty cannot re-promote itself.
 - Patroni's caveat applies too: a backend cancelled while waiting for the
   standby makes its not-yet-replicated commit visible locally.
 
