@@ -63,6 +63,10 @@ type Controller interface {
 	// SyncStandbysInForce reports whether the running synchronous_standby_names
 	// equals what ConfigureSyncStandbys writes for standbys (read back).
 	SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error)
+	// SyncStandbysSettled reports whether pg_stat_replication agrees with the
+	// list: every connected walsender named in removed has sync_state async, and
+	// every connected one named in keep is a quorum candidate.
+	SyncStandbysSettled(ctx context.Context, keep, removed []string) (bool, error)
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -303,6 +307,37 @@ func (c *LocalController) SyncStandbysInForce(ctx context.Context, standbys []st
 		return false, fmt.Errorf("read synchronous_standby_names: %w", err)
 	}
 	return got == want, nil
+}
+
+// SyncStandbysSettled reads pg_stat_replication and reports whether no
+// connected walsender contradicts the list. current_setting only shows the GUC;
+// each walsender recomputes its sync_standby_priority when it handles the
+// reload (syncrep.c, SyncRepInitConfig), and SyncRepReleaseWaiters trusts that
+// stored value, so a removed standby can keep releasing commits until its
+// sync_state reads async. ConfigureSyncStandbys writes "ANY 1 (...)", so a kept
+// standby that is connected must read quorum. Names are matched case-insensitively
+// (syncrep.c matches application_name with pg_strcasecmp). A standby that is not
+// connected is absent and cannot count either way.
+func (c *LocalController) SyncStandbysSettled(ctx context.Context, keep, removed []string) (bool, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return false, err
+	}
+	lower := func(in []string) []string {
+		out := make([]string, len(in))
+		for i, s := range in {
+			out[i] = strings.ToLower(s)
+		}
+		return out
+	}
+	var bad int64
+	const q = `SELECT count(*) FROM pg_stat_replication WHERE ` +
+		`(lower(application_name) = ANY($1::text[]) AND sync_state <> 'async') OR ` +
+		`(lower(application_name) = ANY($2::text[]) AND sync_state <> 'quorum')`
+	if err := pool.QueryRow(ctx, q, lower(removed), lower(keep)).Scan(&bad); err != nil {
+		return false, fmt.Errorf("read pg_stat_replication: %w", err)
+	}
+	return bad == 0, nil
 }
 
 // renderSyncSetting returns the synchronous_standby_names value for standbys

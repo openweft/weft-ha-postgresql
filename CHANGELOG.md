@@ -16,6 +16,14 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Fixed
 
+- RPO 0 (3/3). `current_setting` does not prove a removed standby stopped
+  counting: a walsender recomputes its sync priority only on its own reload
+  (`SyncRepInitConfig`), and `SyncRepReleaseWaiters` trusts it. Shrinking now
+  also requires `pg_stat_replication.sync_state` to read `async` for every
+  removed standby and `quorum` for every kept connected one
+  (`SyncStandbysSettled`), before the position is recorded (tick B) and before
+  the key shrinks (tick C). Guards: `internal/reconcile/settled_test.go`,
+  `internal/postgres/settled_test.go`.
 - RPO 0 (review fixes on 2/2). Shrinking the sync set records its position only
   after `current_setting('synchronous_standby_names')` shows the new list
   (`SyncStandbysInForce`), and the final shrink needs it too; `WriteSync` is

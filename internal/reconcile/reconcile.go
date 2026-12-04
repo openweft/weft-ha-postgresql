@@ -280,6 +280,13 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 			r.log.Warn("shrink: new synchronous_standby_names not in force yet — not recording the position", "err", err)
 			return err
 		}
+		// current_setting is not enough: a walsender drops its sync priority
+		// only when it handles the reload, and until then it can still release
+		// a commit under the old list. The removed standbys must read async.
+		if ok, err := r.pg.SyncStandbysSettled(ctx, target, diff(st.Members, target)); err != nil || !ok {
+			r.log.Warn("shrink: a removed standby still counts as synchronous — not recording the position", "err", err)
+			return err
+		}
 		lsn, err := r.pg.FlushLSN(ctx)
 		if err != nil || lsn == 0 {
 			return err
@@ -296,6 +303,10 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 			if contains(target, m.Name) && m.LSN >= p.LSN {
 				if live, err := r.pg.SyncStandbysInForce(ctx, target); err != nil || !live {
 					r.log.Warn("shrink: target list not in force — key not shrunk", "err", err)
+					return r.configure(ctx, target)
+				}
+				if ok, err := r.pg.SyncStandbysSettled(ctx, target, diff(st.Members, target)); err != nil || !ok {
+					r.log.Warn("shrink: a removed standby still counts as synchronous — key not shrunk", "err", err)
 					return r.configure(ctx, target)
 				}
 				if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: target}, rev); err != nil {
