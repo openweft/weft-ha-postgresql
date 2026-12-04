@@ -145,7 +145,7 @@ func (r *Reconciler) observe(ctx context.Context) (Snapshot, error) {
 	} else {
 		snap.LocalRole = role
 	}
-	if lsn, err := r.pg.ReplayLSN(ctx); err == nil {
+	if lsn, err := r.pg.FlushLSN(ctx); err == nil {
 		snap.LocalLSN = lsn
 		// Stamp the LSN onto Self so AnnounceMember publishes it ; peers
 		// then read it from their Members() snapshot and isMostAdvanced
@@ -251,8 +251,8 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 
 // isMostAdvanced returns true when this node's LSN is >= every other
 // member's announced LSN. The membership directory carries the LSN
-// (see dcs.Member.LSN), populated from pg_last_wal_replay_lsn on
-// replicas / pg_current_wal_lsn on primaries.
+// (see dcs.Member.LSN), populated by postgres.FlushLSN (received-or-replayed
+// on replicas, pg_current_wal_lsn on primaries).
 //
 // Why this matters for safety : the promotion path's whole reason for
 // existing is to preserve durability across a fenced primary loss. If

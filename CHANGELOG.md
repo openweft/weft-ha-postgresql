@@ -9,6 +9,18 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Fixed
 
+- RPO 0 (postgres layer). `Controller.ReplayLSN` is renamed `FlushLSN` and on a
+  standby reports `GREATEST(pg_last_wal_receive_lsn, pg_last_wal_replay_lsn)`,
+  so a standby that flushed an acknowledged commit but replays slowly can win
+  the election. `ConfigureSyncStandbys` with an empty list now writes the strict
+  placeholder (commits block) instead of `''`; the new opt-in
+  `--allow-async-fallback` / `Config.AllowAsyncFallback` restores `''` with an
+  ERROR log. Standby names are quoted identifiers (injection through an etcd
+  member name); `Config.Validate` rejects control characters in the node name.
+  Guards: `TestFlushLSN_UsesReceiveLSNOnStandby`,
+  `TestConfigureSyncStandbys_EmptyIsStrictPlaceholder`,
+  `TestConfigureSyncStandbys_QuotesHostileNames`, config control-char cases.
+
 - `internal/api.handleHealth` now emits the IETF Health Check Response Format
   vocabulary (`status: pass | fail`) alongside the openweft `role` extension.
   Previously the endpoint only emitted `{role}`, which forced router /

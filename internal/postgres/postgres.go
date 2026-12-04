@@ -45,15 +45,16 @@ func (r Role) String() string {
 type Controller interface {
 	// Role reports whether the instance is currently primary or replica.
 	Role(ctx context.Context) (Role, error)
-	// ReplayLSN reports the latest replayed WAL position, used to pick the
-	// most-advanced standby during failover.
-	ReplayLSN(ctx context.Context) (uint64, error)
+	// FlushLSN reports the latest durably received (or replayed, if greater)
+	// WAL position, used to pick the most-advanced standby during failover.
+	FlushLSN(ctx context.Context) (uint64, error)
 	// Promote turns a standby into the primary.
 	Promote(ctx context.Context) error
 	// Demote reconfigures the instance to follow leaderConnURI as a standby.
 	Demote(ctx context.Context, leaderConnURI string) error
 	// ConfigureSyncStandbys sets synchronous_standby_names so commits wait for
-	// at least one standby in another DC (RPO 0 on failover).
+	// at least one standby in another DC (RPO 0 on failover). An empty list
+	// makes commits block (strict placeholder) unless async fallback is on.
 	ConfigureSyncStandbys(ctx context.Context, standbys []string) error
 }
 
@@ -65,13 +66,29 @@ type LocalController struct {
 	connURI string
 	log     *slog.Logger
 
+	allowAsync bool
+
 	mu   sync.Mutex
 	pool *pgxpool.Pool
 }
 
+// Option configures a LocalController.
+type Option func(*LocalController)
+
+// WithAllowAsyncFallback lets ConfigureSyncStandbys write an empty
+// synchronous_standby_names when no standby is available. Default false:
+// commits block instead. Enabling it gives up RPO 0.
+func WithAllowAsyncFallback(allow bool) Option {
+	return func(c *LocalController) { c.allowAsync = allow }
+}
+
 // NewLocalController returns a Controller for the Postgres reachable at connURI.
-func NewLocalController(connURI string, log *slog.Logger) *LocalController {
-	return &LocalController{connURI: connURI, log: log}
+func NewLocalController(connURI string, log *slog.Logger, opts ...Option) *LocalController {
+	c := &LocalController{connURI: connURI, log: log}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
 }
 
 // connect lazily creates a pgxpool. Pool config is intentionally small —
@@ -122,11 +139,13 @@ func (c *LocalController) Role(ctx context.Context) (Role, error) {
 	return RolePrimary, nil
 }
 
-// ReplayLSN returns the LSN as a uint64 by converting pg_lsn → numeric via
-// pg_wal_lsn_diff. The standby reports its replay LSN ; the primary reports
-// its current write LSN. We coalesce the two so callers can compare
-// uniformly across roles when picking the most-advanced standby.
-func (c *LocalController) ReplayLSN(ctx context.Context) (uint64, error) {
+// FlushLSN returns the LSN as a uint64 by converting pg_lsn → numeric via
+// pg_wal_lsn_diff. A standby reports the greater of its received (flushed to
+// disk by the walreceiver) and replayed positions: a standby that flushed an
+// acknowledged commit but replays slowly must not lose the election, and
+// replay can exceed receive when WAL came from an archive. The primary
+// reports its current write LSN, so callers compare uniformly across roles.
+func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	pool, err := c.connect(ctx)
 	if err != nil {
 		return 0, err
@@ -135,7 +154,9 @@ func (c *LocalController) ReplayLSN(ctx context.Context) (uint64, error) {
 		SELECT COALESCE(
 			pg_wal_lsn_diff(
 				CASE WHEN pg_is_in_recovery()
-					THEN pg_last_wal_replay_lsn()
+					THEN GREATEST(
+						COALESCE(pg_last_wal_receive_lsn(), '0/0'::pg_lsn),
+						COALESCE(pg_last_wal_replay_lsn(), '0/0'::pg_lsn))
 					ELSE pg_current_wal_lsn()
 				END,
 				'0/0'::pg_lsn
@@ -145,10 +166,10 @@ func (c *LocalController) ReplayLSN(ctx context.Context) (uint64, error) {
 	`
 	var lsn int64
 	if err := pool.QueryRow(ctx, q).Scan(&lsn); err != nil {
-		return 0, fmt.Errorf("replay lsn: %w", err)
+		return 0, fmt.Errorf("flush lsn: %w", err)
 	}
 	if lsn < 0 {
-		return 0, fmt.Errorf("replay lsn negative: %d", lsn)
+		return 0, fmt.Errorf("flush lsn negative: %d", lsn)
 	}
 	return uint64(lsn), nil
 }
@@ -199,20 +220,42 @@ func (c *LocalController) Demote(ctx context.Context, leaderConnURI string) erro
 	return nil
 }
 
+// StrictPlaceholder is the name written when the standby list is empty: no
+// standby carries it, so commits BLOCK instead of silently turning async
+// (Patroni's synchronous_mode_strict behaviour).
+const StrictPlaceholder = "__weft_strict_sync_placeholder__"
+
+// quoteIdent renders name as a double-quoted identifier, doubling any `"`.
+func quoteIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 // ConfigureSyncStandbys updates synchronous_standby_names atomically. We use
 // "ANY 1 (s1,s2,...)" semantics so a commit waits for ACK from any one of the
 // listed standbys — the safest minimum that gives RPO 0 on failure of the
-// primary's local DC.
+// primary's local DC. Each name is written as a quoted identifier so a hostile
+// member name cannot change the list's meaning. An empty list writes the strict
+// placeholder (commits block) unless the controller was built with
+// WithAllowAsyncFallback, in which case it writes ” (asynchronous).
 func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []string) error {
 	pool, err := c.connect(ctx)
 	if err != nil {
 		return err
 	}
 	var setting string
-	if len(standbys) == 0 {
-		setting = "" // sync replication disabled
-	} else {
-		setting = fmt.Sprintf("ANY 1 (%s)", strings.Join(standbys, ","))
+	switch {
+	case len(standbys) > 0:
+		quoted := make([]string, len(standbys))
+		for i, s := range standbys {
+			quoted[i] = quoteIdent(s)
+		}
+		setting = fmt.Sprintf("ANY 1 (%s)", strings.Join(quoted, ","))
+	case c.allowAsync:
+		setting = ""
+		c.log.Error("no synchronous standby available and async fallback is enabled — RPO 0 is NO LONGER guaranteed")
+	default:
+		setting = fmt.Sprintf("ANY 1 (%s)", quoteIdent(StrictPlaceholder))
+		c.log.Warn("no synchronous standby available — commits will BLOCK until one is back (strict mode)")
 	}
 	safe := strings.ReplaceAll(setting, "'", "''")
 	stmt := fmt.Sprintf("ALTER SYSTEM SET synchronous_standby_names = '%s'", safe)

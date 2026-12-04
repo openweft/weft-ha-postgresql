@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,32 @@ type mockQuery struct {
 // the LocalController logic is validated entirely over the wire protocol.
 func startMockPostgres(t *testing.T, answers []mockQuery) string {
 	t.Helper()
+	dsn, _ := startRecordingMock(t, answers)
+	return dsn
+}
+
+// sqlLog records every statement the mock receives, in order.
+type sqlLog struct {
+	mu   sync.Mutex
+	stmt []string
+}
+
+func (l *sqlLog) add(s string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stmt = append(l.stmt, s)
+}
+
+func (l *sqlLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.stmt...)
+}
+
+// startRecordingMock is startMockPostgres plus a log of the SQL it received.
+func startRecordingMock(t *testing.T, answers []mockQuery) (string, *sqlLog) {
+	t.Helper()
+	rec := &sqlLog{}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -46,16 +73,16 @@ func startMockPostgres(t *testing.T, answers []mockQuery) string {
 			if err != nil {
 				return
 			}
-			go serveMockConn(conn, answers)
+			go serveMockConn(conn, answers, rec)
 		}
 	}()
 
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
 	return "postgres://tester@" + host + ":" + port +
-		"/db?sslmode=disable&default_query_exec_mode=simple_protocol"
+		"/db?sslmode=disable&default_query_exec_mode=simple_protocol", rec
 }
 
-func serveMockConn(conn net.Conn, answers []mockQuery) {
+func serveMockConn(conn net.Conn, answers []mockQuery, rec *sqlLog) {
 	defer conn.Close()
 	be := pgproto3.NewBackend(conn, conn)
 
@@ -93,6 +120,7 @@ func serveMockConn(conn net.Conn, answers []mockQuery) {
 		}
 		switch m := msg.(type) {
 		case *pgproto3.Query:
+			rec.add(m.String)
 			answerQuery(be, m.String, answers)
 		case *pgproto3.Terminate:
 			return
@@ -169,21 +197,21 @@ func TestLocalController_RoleError(t *testing.T) {
 	}
 }
 
-func TestLocalController_ReplayLSNOverWire(t *testing.T) {
+func TestLocalController_FlushLSNOverWire(t *testing.T) {
 	dsn := startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "123456"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
-	lsn, err := c.ReplayLSN(newCtx(t))
+	lsn, err := c.FlushLSN(newCtx(t))
 	if err != nil || lsn != 123456 {
-		t.Fatalf("ReplayLSN = %d, %v; want 123456", lsn, err)
+		t.Fatalf("FlushLSN = %d, %v; want 123456", lsn, err)
 	}
 }
 
-func TestLocalController_ReplayLSNNegative(t *testing.T) {
+func TestLocalController_FlushLSNNegative(t *testing.T) {
 	dsn := startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "-1"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
-	if _, err := c.ReplayLSN(newCtx(t)); err == nil {
+	if _, err := c.FlushLSN(newCtx(t)); err == nil {
 		t.Fatal("expected error for negative LSN")
 	}
 }
@@ -274,8 +302,8 @@ func TestLocalController_ConnectErrors(t *testing.T) {
 	if _, err := bad.Role(ctx); err == nil {
 		t.Fatal("Role should error on bad DSN")
 	}
-	if _, err := bad.ReplayLSN(ctx); err == nil {
-		t.Fatal("ReplayLSN should error on bad DSN")
+	if _, err := bad.FlushLSN(ctx); err == nil {
+		t.Fatal("FlushLSN should error on bad DSN")
 	}
 	if err := bad.Promote(ctx); err == nil {
 		t.Fatal("Promote should error on bad DSN")
@@ -303,10 +331,10 @@ func TestLocalController_ConnectCachedAndClose(t *testing.T) {
 	c.Close() // idempotent
 }
 
-func TestLocalController_ReplayLSNQueryError(t *testing.T) {
+func TestLocalController_FlushLSNQueryError(t *testing.T) {
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
-	if _, err := c.ReplayLSN(newCtx(t)); err == nil {
+	if _, err := c.FlushLSN(newCtx(t)); err == nil {
 		t.Fatal("expected error from failing replay-lsn query")
 	}
 }
