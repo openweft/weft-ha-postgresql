@@ -20,17 +20,19 @@ func TestStepAsLeader_WriteFailureLeavesPostgresUntouched(t *testing.T) {
 		return out
 	}
 	cases := []struct {
-		name string
-		st   *dcs.SyncState
-		live []dcs.Member
+		name   string
+		st     *dcs.SyncState
+		live   []dcs.Member
+		inForc []string // list Postgres already runs (tick B/C follow tick A)
+		maxCfg int      // tick B re-applies the target it verifies, idempotently
 	}{
-		{"takeover", keyed("old", "n2"), members("n2")},
-		{"first boot", nil, members("n2")},
-		{"add", keyed("n1", "n2"), members("n2", "n3")},
-		{"clear stale pending", &dcs.SyncState{Leader: "n1", Members: []string{"n2"}, Pending: &dcs.SyncPending{Members: []string{"n2"}}}, members("n2")},
-		{"tick A", keyed("n1", "n2", "n3"), members("n2")},
-		{"tick B", &dcs.SyncState{Leader: "n1", Members: []string{"n2", "n3"}, Pending: &dcs.SyncPending{Members: []string{"n2"}}}, members("n2")},
-		{"tick C", &dcs.SyncState{Leader: "n1", Members: []string{"n2", "n3"}, Pending: &dcs.SyncPending{Members: []string{"n2"}, LSN: 400}}, members("n2")},
+		{"takeover", keyed("old", "n2"), members("n2"), nil, 0},
+		{"first boot", nil, members("n2"), nil, 0},
+		{"add", keyed("n1", "n2"), members("n2", "n3"), nil, 0},
+		{"clear stale pending", &dcs.SyncState{Leader: "n1", Members: []string{"n2"}, Pending: &dcs.SyncPending{Members: []string{"n2"}}}, members("n2"), nil, 0},
+		{"tick A", keyed("n1", "n2", "n3"), members("n2"), nil, 0},
+		{"tick B", &dcs.SyncState{Leader: "n1", Members: []string{"n2", "n3"}, Pending: &dcs.SyncPending{Members: []string{"n2"}}}, members("n2"), []string{"n2"}, 1},
+		{"tick C", &dcs.SyncState{Leader: "n1", Members: []string{"n2", "n3"}, Pending: &dcs.SyncPending{Members: []string{"n2"}, LSN: 400}}, members("n2"), []string{"n2"}, 0},
 	}
 	for _, tc := range cases {
 		store := &fakeDCS{sync: tc.st, syncRev: 1, members: tc.live, writeErr: errors.New("etcd down")}
@@ -38,10 +40,11 @@ func TestStepAsLeader_WriteFailureLeavesPostgresUntouched(t *testing.T) {
 			store.syncRev = 0
 		}
 		r, pg := leaderNode(store, 500)
+		pg.syncStandbys = tc.inForc
 		if err := r.step(context.Background()); err == nil {
 			t.Errorf("%s: write failure was swallowed", tc.name)
 		}
-		if pg.configured != 0 {
+		if pg.configured > tc.maxCfg || fmt.Sprint(pg.syncStandbys) != fmt.Sprint(tc.inForc) {
 			t.Errorf("%s: Postgres reconfigured (%v) although the key was not written", tc.name, pg.syncStandbys)
 		}
 	}

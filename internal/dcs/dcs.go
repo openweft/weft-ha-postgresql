@@ -45,6 +45,10 @@ type Member struct {
 // was read (compare-and-swap lost).
 var ErrSyncConflict = errors.New("dcs: sync state changed concurrently")
 
+// ErrNotLeader is returned by WriteSync when this node does not hold the
+// election (never campaigned, session rebuilt, lease lost or key replaced).
+var ErrNotLeader = errors.New("dcs: not the leader — sync state not written")
+
 // SyncPending records an in-progress removal of standbys from the sync set
 // (see reconcile: two-phase shrink). LSN is zero until the primary has
 // captured its WAL position after the new list took effect.
@@ -346,10 +350,19 @@ func (d *EtcdDCS) ReadSync(ctx context.Context) (SyncState, int64, bool, error) 
 	return st, resp.Kvs[0].ModRevision, true, nil
 }
 
-// WriteSync is a compare-and-swap on the key's mod revision (0 = absent).
+// WriteSync is a compare-and-swap on the key's mod revision (0 = absent),
+// guarded in the SAME transaction by leadership: the election key this node
+// campaigned with must still exist at the revision it was created. A deposed
+// leader (lease expired, key deleted) therefore cannot write, and a node that
+// never campaigned (or whose session was rebuilt, which has an empty key)
+// gets ErrNotLeader.
 func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) error {
-	if _, _, err := d.connect(ctx); err != nil {
+	_, elec, err := d.connect(ctx)
+	if err != nil {
 		return err
+	}
+	if elec.Key() == "" {
+		return ErrNotLeader
 	}
 	val, err := marshalSync(st)
 	if err != nil {
@@ -357,13 +370,22 @@ func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) er
 	}
 	key := d.syncKey()
 	resp, err := d.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", prevRev)).
+		If(
+			clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+			clientv3.Compare(clientv3.ModRevision(key), "=", prevRev),
+		).
 		Then(clientv3.OpPut(key, string(val))).
+		Else(clientv3.OpGet(elec.Key())).
 		Commit()
 	if err != nil {
 		return fmt.Errorf("write sync: %w", err)
 	}
 	if !resp.Succeeded {
+		// The Else branch read the election key: gone or recreated means we
+		// are no longer the leader; otherwise the sync key moved.
+		if g := resp.Responses[0].GetResponseRange(); g == nil || len(g.Kvs) == 0 || g.Kvs[0].CreateRevision != elec.Rev() {
+			return ErrNotLeader
+		}
 		return ErrSyncConflict
 	}
 	return nil

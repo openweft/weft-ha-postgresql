@@ -24,6 +24,8 @@ type fakePG struct {
 	configured   int
 	allowAsync   bool
 	events       *[]string // shared with fakeDCS to assert call order
+	configErr    error     // ConfigureSyncStandbys fails with it, list unchanged
+	notInForce   bool      // reload "succeeds" but the value is not in force
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
@@ -41,6 +43,7 @@ func (f *fakePG) FlushLSN(ctx context.Context) (uint64, error) {
 	return f.lsn, nil
 }
 func (f *fakePG) Promote(ctx context.Context) error {
+	record(f.events, "pg:promote")
 	f.promoted = true
 	f.role = postgres.RolePrimary
 	return nil
@@ -50,10 +53,23 @@ func (f *fakePG) Demote(ctx context.Context, upstream string) error {
 	return nil
 }
 func (f *fakePG) ConfigureSyncStandbys(ctx context.Context, standbys []string) error {
-	f.syncStandbys = append([]string(nil), standbys...)
 	f.configured++
+	if f.configErr != nil {
+		record(f.events, "pg-configure-failed")
+		return f.configErr
+	}
+	f.syncStandbys = append([]string(nil), standbys...)
 	record(f.events, fmt.Sprintf("pg:%v", standbys))
 	return nil
+}
+
+// SyncStandbysInForce compares the last list that was successfully written;
+// notInForce simulates a reload that has not taken effect.
+func (f *fakePG) SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error) {
+	if f.notInForce {
+		return false, nil
+	}
+	return equalStrings(f.syncStandbys, standbys), nil
 }
 
 // fakeDCS is a hand-rolled stub for the dcs.DCS. Stores a single leader,
@@ -132,10 +148,14 @@ type fakeFencer struct {
 	calls     int
 	names     []string
 	failNames map[string]bool
+	onFence   func() // runs on every Fence call (a rival acting meanwhile)
 }
 
 func (f *fakeFencer) Fence(ctx context.Context, name string) error {
 	f.calls++
+	if f.onFence != nil {
+		f.onFence()
+	}
 	f.names = append(f.names, name)
 	if f.failNames[name] {
 		return context.DeadlineExceeded

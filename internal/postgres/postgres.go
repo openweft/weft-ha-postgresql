@@ -60,6 +60,9 @@ type Controller interface {
 	// AllowAsyncFallback reports whether an empty standby list may be written
 	// as an asynchronous setting (RPO 0 given up) instead of blocking commits.
 	AllowAsyncFallback() bool
+	// SyncStandbysInForce reports whether the running synchronous_standby_names
+	// equals what ConfigureSyncStandbys writes for standbys (read back).
+	SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error)
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -261,16 +264,55 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 	if err != nil {
 		return err
 	}
+	setting, n := c.renderSyncSetting(standbys, true)
+	safe := strings.ReplaceAll(setting, "'", "''")
+	stmt := fmt.Sprintf("ALTER SYSTEM SET synchronous_standby_names = '%s'", safe)
+	if _, err := pool.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("alter system synchronous_standby_names: %w", err)
+	}
+	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
+		return fmt.Errorf("pg_reload_conf: %w", err)
+	}
+	c.log.Debug("synchronous_standby_names applied", "count", n, "value", setting)
+	return nil
+}
+
+// SyncStandbysInForce reports whether the RUNNING synchronous_standby_names
+// (current_setting, read on a pooled connection after the reload) equals what
+// ConfigureSyncStandbys would write for standbys. ALTER SYSTEM + pg_reload_conf
+// can succeed while the new value is not yet in force; a caller that must not
+// rely on it (the shrink of the durable sync set) reads it back here.
+func (c *LocalController) SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return false, err
+	}
+	want, _ := c.renderSyncSetting(standbys, false)
+	var got string
+	if err := pool.QueryRow(ctx, "SELECT current_setting('synchronous_standby_names')").Scan(&got); err != nil {
+		return false, fmt.Errorf("read synchronous_standby_names: %w", err)
+	}
+	return got == want, nil
+}
+
+// renderSyncSetting returns the synchronous_standby_names value for standbys
+// and how many names survived filtering. loud=false is the read-only use: no
+// log line, no change tracking.
+func (c *LocalController) renderSyncSetting(standbys []string, loud bool) (string, int) {
 	// "*" matches every standby even when quoted (PostgreSQL strips the quotes
 	// before matching), which would let a same-DC standby acknowledge commits.
 	kept := make([]string, 0, len(standbys))
 	for _, s := range standbys {
 		if s == "*" {
-			c.log.Error("ignoring standby named \"*\": it is a wildcard in synchronous_standby_names")
+			if loud {
+				c.log.Error("ignoring standby named \"*\": it is a wildcard in synchronous_standby_names")
+			}
 			continue
 		}
 		if strings.IndexFunc(s, unicode.IsControl) >= 0 {
-			c.log.Error("ignoring standby whose name contains a control character", "name", fmt.Sprintf("%q", s))
+			if loud {
+				c.log.Error("ignoring standby whose name contains a control character", "name", fmt.Sprintf("%q", s))
+			}
 			continue
 		}
 		kept = append(kept, s)
@@ -284,28 +326,19 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 			quoted[i] = quoteIdent(s)
 		}
 		setting = fmt.Sprintf("ANY 1 (%s)", strings.Join(quoted, ","))
+		if loud {
+			c.settingChanged(setting) // re-arms the strict/async warnings
+		}
 	case c.allowAsync:
 		setting = ""
-		if c.settingChanged(setting) {
+		if loud && c.settingChanged(setting) {
 			c.log.Error("no synchronous standby available and async fallback is enabled — RPO 0 is NO LONGER guaranteed")
 		}
 	default:
 		setting = fmt.Sprintf("ANY 1 (%s)", quoteIdent(StrictPlaceholder))
-		if c.settingChanged(setting) {
+		if loud && c.settingChanged(setting) {
 			c.log.Warn("no synchronous standby available — commits will BLOCK until one is back (strict mode)")
 		}
 	}
-	if len(standbys) > 0 {
-		c.settingChanged(setting)
-	}
-	safe := strings.ReplaceAll(setting, "'", "''")
-	stmt := fmt.Sprintf("ALTER SYSTEM SET synchronous_standby_names = '%s'", safe)
-	if _, err := pool.Exec(ctx, stmt); err != nil {
-		return fmt.Errorf("alter system synchronous_standby_names: %w", err)
-	}
-	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
-		return fmt.Errorf("pg_reload_conf: %w", err)
-	}
-	c.log.Debug("synchronous_standby_names applied", "count", len(standbys), "value", setting)
-	return nil
+	return setting, len(standbys)
 }

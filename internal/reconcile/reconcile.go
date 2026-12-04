@@ -269,16 +269,35 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 		// Tick B (a reconcile period after A): the new list is in force, so the
 		// current position bounds every commit the removed standbys could have
 		// been the only ones to acknowledge.
-		if snap.LocalLSN != 0 {
-			st.Pending = &dcs.SyncPending{Members: target, LSN: snap.LocalLSN}
-			if err := r.store.WriteSync(ctx, st, rev); err != nil {
-				return fmt.Errorf("write sync state: %w", err)
-			}
+		// The LSN is recorded only once the target list is CONFIRMED live: apply
+		// it (propagating failure), read current_setting back, and take the
+		// position AFTER that. Otherwise a failed tick-A ALTER SYSTEM would let
+		// the old list keep acknowledging commits above the recorded LSN.
+		if err := r.pg.ConfigureSyncStandbys(ctx, target); err != nil {
+			return fmt.Errorf("shrink: apply sync standbys: %w", err)
 		}
+		if live, err := r.pg.SyncStandbysInForce(ctx, target); err != nil || !live {
+			r.log.Warn("shrink: new synchronous_standby_names not in force yet — not recording the position", "err", err)
+			return err
+		}
+		lsn, err := r.pg.FlushLSN(ctx)
+		if err != nil || lsn == 0 {
+			return err
+		}
+		st.Pending = &dcs.SyncPending{Members: target, LSN: lsn}
+		if err := r.store.WriteSync(ctx, st, rev); err != nil {
+			return fmt.Errorf("write sync state: %w", err)
+		}
+		return nil
 	default:
-		// Tick C: finalise once a remaining member holds that position.
+		// Tick C: finalise once a remaining member holds that position and the
+		// target list is still in force.
 		for _, m := range snap.Members {
 			if contains(target, m.Name) && m.LSN >= p.LSN {
+				if live, err := r.pg.SyncStandbysInForce(ctx, target); err != nil || !live {
+					r.log.Warn("shrink: target list not in force — key not shrunk", "err", err)
+					return r.configure(ctx, target)
+				}
 				if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: target}, rev); err != nil {
 					return fmt.Errorf("write sync state: %w", err)
 				}
@@ -330,7 +349,7 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 		// expired but our pg never demoted) or unknown. Don't campaign.
 		return nil
 	}
-	toFence, ok := r.mayPromote(ctx, snap)
+	toFence, seen, ok := r.mayPromote(ctx, snap)
 	if !ok {
 		return nil
 	}
@@ -341,6 +360,29 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 			r.log.Error("fence failed — REFUSING to promote", "peer", name, "err", err)
 			return err
 		}
+	}
+	// Fencing takes time: a rival may have promoted and rewritten the key in
+	// the meantime. Re-read it and abort if anything moved.
+	st, rev, present, err := r.store.ReadSync(ctx)
+	if err != nil {
+		r.log.Warn("not promoting : cannot re-read the sync state after fencing", "err", err)
+		return nil
+	}
+	if present != seen.present || rev != seen.rev {
+		r.log.Warn("not promoting : sync state changed while fencing", "was", seen.rev, "now", rev)
+		return nil
+	}
+	// Close the async window: BEFORE pg_promote the new primary's
+	// synchronous_standby_names must already be the inherited Members minus
+	// self (strict placeholder when there is no key), so no commit is ever
+	// acknowledged without a member of the set.
+	var inherited []string
+	if present {
+		inherited = without(st.Members, snap.Self.Name)
+	}
+	if err := r.pg.ConfigureSyncStandbys(ctx, inherited); err != nil {
+		r.log.Error("not promoting : cannot set synchronous_standby_names first", "err", err)
+		return err
 	}
 	if err := r.pg.Promote(ctx); err != nil {
 		return err
@@ -370,27 +412,28 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 // The fence set is every live peer plus the key's recorded leader: the old
 // primary's lease is gone, so it is not among the live members, yet it may
 // still be running.
-func (r *Reconciler) mayPromote(ctx context.Context, snap Snapshot) ([]string, bool) {
-	st, _, ok, err := r.store.ReadSync(ctx)
+func (r *Reconciler) mayPromote(ctx context.Context, snap Snapshot) ([]string, syncSeen, bool) {
+	st, srev, ok, err := r.store.ReadSync(ctx)
 	if err != nil {
 		r.log.Warn("not campaigning : cannot read the sync state", "err", err)
-		return nil, false
+		return nil, syncSeen{}, false
 	}
+	seen := syncSeen{rev: srev, present: ok}
 	self := snap.Self.Name
 	if !ok {
 		if !r.isMostAdvanced(snap) {
 			r.log.Info("not campaigning : not the most-advanced standby (or a peer's LSN is unknown)", "self_lsn", snap.LocalLSN)
-			return nil, false
+			return nil, seen, false
 		}
-		return livePeers(snap), true
+		return livePeers(snap), seen, true
 	}
 	if !contains(st.Members, self) && !(st.Leader == self && len(st.Members) == 0) {
 		r.log.Info("not campaigning : not a synchronous member", "members", st.Members)
-		return nil, false
+		return nil, seen, false
 	}
 	if snap.Self.LSN == 0 {
 		r.log.Info("not campaigning : own LSN not yet observed")
-		return nil, false
+		return nil, seen, false
 	}
 	live := make(map[string]dcs.Member, len(snap.Members))
 	for _, m := range snap.Members {
@@ -413,17 +456,24 @@ func (r *Reconciler) mayPromote(ctx context.Context, snap Snapshot) ([]string, b
 	}
 	if len(missing) > 0 {
 		r.log.Warn("not campaigning : synchronous members not heard from — they may hold acknowledged commits", "missing", missing)
-		return nil, false
+		return nil, seen, false
 	}
 	if best.Name != self {
 		r.log.Info("not campaigning : a synchronous member is more advanced", "best", best.Name)
-		return nil, false
+		return nil, seen, false
 	}
 	fence := livePeers(snap)
 	if st.Leader != "" && st.Leader != self && !contains(fence, st.Leader) {
 		fence = append(fence, st.Leader)
 	}
-	return fence, true
+	return fence, seen, true
+}
+
+// syncSeen is the sync key as mayPromote read it: stepNoLeader re-reads the
+// key after fencing and aborts if either field moved.
+type syncSeen struct {
+	rev     int64
+	present bool
 }
 
 func livePeers(snap Snapshot) []string {

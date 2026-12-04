@@ -9,15 +9,21 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Changed
 
-- Strict synchronous replication is now the default: an empty standby list
-  writes the strict placeholder (commits block) instead of `''`. Opt out with
-  `--allow-async-fallback`. `isMostAdvanced` now refuses to promote while any
+- `isMostAdvanced` now refuses to promote while any
   peer's LSN is 0 (unknown); `TestIsMostAdvanced_PeerWithZeroLSNBlocks` and
   `TestIsMostAdvanced_AllPeersUnobserved` replace the tests that encoded the
   old behaviour.
 
 ### Fixed
 
+- RPO 0 (review fixes on 2/2). Shrinking the sync set records its position only
+  after `current_setting('synchronous_standby_names')` shows the new list
+  (`SyncStandbysInForce`), and the final shrink needs it too; `WriteSync` is
+  guarded by the election key in the same etcd transaction (`ErrNotLeader`);
+  a candidate re-reads the sync key after fencing and aborts if it moved or is
+  unreadable; the inherited list is set BEFORE `pg_promote`, and a failure
+  aborts the promotion. Guards: `internal/reconcile/review_fixes_test.go`,
+  `TestEtcdDCS_WriteSyncRequiresLeadership`.
 - RPO 0 (election, 2/2). A durable sync key in etcd (`dcs.SyncState`,
   `ReadSync`/`WriteSync` with CAS) records the members Postgres may wait on.
   Only a member that is live with every other member, and holds the most WAL,

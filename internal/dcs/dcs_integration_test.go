@@ -229,6 +229,9 @@ func TestEtcdDCS_SyncStateCAS(t *testing.T) {
 		t.Fatalf("ReadSync on empty store: ok=%v err=%v", ok, err)
 	}
 	first := SyncState{Leader: "n1", Members: []string{"n2", "n3"}}
+	if err := store.Campaign(ctx, Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.WriteSync(ctx, first, 0); err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -274,6 +277,9 @@ func TestEtcdDCS_SyncStateErrors(t *testing.T) {
 	// An encoding failure must not reach etcd.
 	enc := NewEtcdDCS([]string{endpoint}, "err-cluster3", 5, quietLog())
 	t.Cleanup(func() { _ = enc.Close() })
+	if err := enc.Campaign(context.Background(), Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
 	orig := marshalSync
 	marshalSync = func(any) ([]byte, error) { return nil, errors.New("boom") }
 	err := enc.WriteSync(context.Background(), st, 0)
@@ -288,6 +294,9 @@ func TestEtcdDCS_SyncStateErrors(t *testing.T) {
 	// Connected, then the request itself fails.
 	store := NewEtcdDCS([]string{endpoint}, "err-cluster2", 5, quietLog())
 	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Campaign(context.Background(), Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.WriteSync(context.Background(), st, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -308,5 +317,47 @@ func TestEtcdDCS_SyncStateErrors(t *testing.T) {
 	}
 	if _, _, ok, err := store.ReadSync(context.Background()); err == nil || ok {
 		t.Fatalf("ReadSync of a corrupt value: ok=%v err=%v, want a decode error", ok, err)
+	}
+}
+
+// WriteSync is guarded by leadership inside the same transaction: a node that
+// never campaigned, and a leader whose election key is gone (lease lost), are
+// refused with ErrNotLeader — not ErrSyncConflict — and nothing is written.
+func TestEtcdDCS_WriteSyncRequiresLeadership(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := SyncState{Leader: "n1", Members: []string{"n2"}}
+
+	never := NewEtcdDCS([]string{endpoint}, "lead-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = never.Close() })
+	if err := never.WriteSync(ctx, st, 0); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("never campaigned: %v, want ErrNotLeader", err)
+	}
+	if _, _, ok, _ := never.ReadSync(ctx); ok {
+		t.Fatal("a non-leader wrote the key")
+	}
+
+	old := NewEtcdDCS([]string{endpoint}, "lead-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = old.Close() })
+	if err := old.Campaign(ctx, Member{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.WriteSync(ctx, st, 0); err != nil {
+		t.Fatalf("leader write: %v", err)
+	}
+	_, rev, _, _ := old.ReadSync(ctx)
+
+	// Depose it: its election key disappears (lease expiry has this effect).
+	_, elec, _ := old.connect(ctx)
+	if _, err := old.client.Delete(ctx, elec.Key()); err != nil {
+		t.Fatal(err)
+	}
+	next := SyncState{Leader: "n1", Members: []string{"n2", "n3"}}
+	if err := old.WriteSync(ctx, next, rev); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("deposed leader: %v, want ErrNotLeader", err)
+	}
+	got, _, _, _ := old.ReadSync(ctx)
+	if len(got.Members) != 1 {
+		t.Fatalf("a deposed leader changed the key: %+v", got)
 	}
 }
