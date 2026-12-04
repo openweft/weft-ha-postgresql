@@ -1,0 +1,2 @@
+go test fuzz v1
+string("synchronous_commit=on\nsynchronous_commit=off\nsynchronous_commit_x=off\nsynchronous_commit==on\nwork_mem=1")

@@ -30,10 +30,20 @@ var (
 		Name:      "failovers_total",
 		Help:      "Total number of failovers this agent has driven.",
 	})
+
+	// SyncCommitOverrides counts pg_db_role_setting entries that set
+	// synchronous_commit below on for a role or database: commits made under
+	// them are acknowledged without reaching a synchronous standby, so RPO 0
+	// does not cover them.
+	SyncCommitOverrides = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "weft_ha_postgresql",
+		Name:      "sync_commit_overrides",
+		Help:      "Per-role or per-database synchronous_commit settings below on (outside the RPO 0 contract).",
+	})
 )
 
 func init() {
-	prometheus.MustRegister(NodeRole, FailoversTotal)
+	prometheus.MustRegister(NodeRole, FailoversTotal, SyncCommitOverrides)
 }
 
 // Server serves /metrics.

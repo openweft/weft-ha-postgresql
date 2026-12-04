@@ -1,0 +1,2 @@
+go test fuzz v1
+string("synchronous_commit=\x00\r\n=\n\nsynchronous_commit=Remote_Apply\xff")

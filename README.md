@@ -165,6 +165,25 @@ so a hostile member name cannot alter the list.
   automatic failover until that member returns (Patroni `replication_modes.rst`
   line 109). Same-DC standbys are never candidates. A lone primary that lost its
   lease while `members` is non-empty cannot re-promote itself.
+- **What RPO 0 covers.** Only transactions that commit at `synchronous_commit`
+  `on` or `remote_apply`. The leader sets the server-wide value to `on` next to
+  `synchronous_standby_names` and, before it records a position or shrinks the
+  durable set, confirms that the server-wide value is `on` or `remote_apply`.
+  That value is read from the configuration files (`pg_file_settings`, applied
+  entry with the highest `seqno`, so `postgresql.auto.conf` wins; `boot_val`
+  when no file sets it), never from the agent's own session, where a role or
+  database default would mask it (PostgreSQL 17 docs 19.1.2, 19.1.3, 52.7); the
+  agent's role must be able to read `pg_file_settings`, and a command-line
+  `-c synchronous_commit=...` override is not seen. A node also makes it `on`
+  and verifies it before it promotes, since `ALTER SYSTEM` is not replicated
+  (`remote_apply` is kept if the operator chose it; `off`, `local` and
+  `remote_write` are not RPO 0, because `remote_write` acknowledges before the
+  standby flushed and promotion compares flush positions; PostgreSQL 17 docs
+  19.5.1 and 26.2.8). A client that lowers it per session or transaction
+  (`SET LOCAL synchronous_commit TO off`) is outside the contract, and no
+  server setting can forbid that. Role and database defaults found in
+  `pg_db_role_setting` below `on` are logged at ERROR and exported as the gauge
+  `weft_ha_postgresql_sync_commit_overrides`; they never block the leader.
 - Patroni's caveat applies too: a backend cancelled while waiting for the
   standby makes its not-yet-replicated commit visible locally.
 
