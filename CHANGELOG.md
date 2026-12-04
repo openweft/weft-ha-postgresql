@@ -17,6 +17,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `--allow-async-fallback` / `Config.AllowAsyncFallback` restores `''` with an
   ERROR log. Standby names are quoted identifiers (injection through an etcd
   member name); `Config.Validate` rejects control characters in the node name.
+  A member named `*` is dropped from the list (PostgreSQL treats it as a
+  wildcard even quoted) and rejected as a node name
+  (`TestConfigureSyncStandbys_WildcardNameDropped`).
   Guards: `TestFlushLSN_UsesReceiveLSNOnStandby`,
   `TestConfigureSyncStandbys_EmptyIsStrictPlaceholder`,
   `TestConfigureSyncStandbys_QuotesHostileNames`, config control-char cases.

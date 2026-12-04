@@ -71,6 +71,32 @@ func TestConfigureSyncStandbys_AsyncFallbackOptIn(t *testing.T) {
 	}
 }
 
+// A member named "*" is a wildcard even when quoted (PostgreSQL drops the
+// quotes before matching), so it must never reach the list.
+func TestConfigureSyncStandbys_WildcardNameDropped(t *testing.T) {
+	dsn, rec := startRecordingMock(t, syncAnswers)
+	c := NewLocalController(dsn, slogDiscard())
+	t.Cleanup(c.Close)
+	if err := c.ConfigureSyncStandbys(newCtx(t), []string{"*", "s1"}); err != nil {
+		t.Fatal(err)
+	}
+	got := alterStmt(t, rec)
+	want := `ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 ("s1")'`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	dsn2, rec2 := startRecordingMock(t, syncAnswers)
+	c2 := NewLocalController(dsn2, slogDiscard())
+	t.Cleanup(c2.Close)
+	if err := c2.ConfigureSyncStandbys(newCtx(t), []string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	got = alterStmt(t, rec2)
+	if !strings.Contains(got, StrictPlaceholder) {
+		t.Fatalf("lone wildcard must give the placeholder, got %s", got)
+	}
+}
+
 // D2b: a hostile member name must not change the list's meaning.
 func TestConfigureSyncStandbys_QuotesHostileNames(t *testing.T) {
 	dsn, rec := startRecordingMock(t, syncAnswers)

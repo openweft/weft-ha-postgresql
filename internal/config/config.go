@@ -90,6 +90,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("node-name must not be empty")
 	case hasControl(c.NodeName):
 		return fmt.Errorf("node-name must not contain control characters")
+	case c.NodeName == "*":
+		return fmt.Errorf("node-name must not be \"*\" (wildcard in synchronous_standby_names)")
 	case c.ClusterName == "":
 		return fmt.Errorf("cluster-name must not be empty")
 	case c.DC == "":

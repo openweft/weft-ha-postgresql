@@ -242,6 +242,17 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 	if err != nil {
 		return err
 	}
+	// "*" matches every standby even when quoted (PostgreSQL strips the quotes
+	// before matching), which would let a same-DC standby acknowledge commits.
+	kept := make([]string, 0, len(standbys))
+	for _, s := range standbys {
+		if s == "*" {
+			c.log.Error("ignoring standby named \"*\": it is a wildcard in synchronous_standby_names")
+			continue
+		}
+		kept = append(kept, s)
+	}
+	standbys = kept
 	var setting string
 	switch {
 	case len(standbys) > 0:
