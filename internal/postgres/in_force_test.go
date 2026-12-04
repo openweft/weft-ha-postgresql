@@ -64,3 +64,20 @@ func TestConfigureSyncStandbys_AlterFailureStopsBeforeReload(t *testing.T) {
 		}
 	}
 }
+
+// A failed write must not count as "already warned": the retry logs again.
+func TestConfigureSyncStandbys_FailedWriteRearmsWarning(t *testing.T) {
+	dsn, _ := startRecordingMock(t, []mockQuery{
+		{match: "ALTER SYSTEM", queryErr: "denied"},
+	})
+	c := NewLocalController(dsn, slogDiscard())
+	t.Cleanup(c.Close)
+	if err := c.ConfigureSyncStandbys(newCtx(t), []string{"s1"}); err == nil {
+		t.Fatal("want the alter system error")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastSetting != nil {
+		t.Fatalf("lastSetting = %q after a failed write; the retry would stay silent", *c.lastSetting)
+	}
+}

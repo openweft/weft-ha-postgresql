@@ -94,6 +94,14 @@ func (c *LocalController) settingChanged(setting string) bool {
 	return changed
 }
 
+// forgetSetting clears the recorded setting after a failed write, so the retry
+// logs the strict/async warning again (the write never took effect).
+func (c *LocalController) forgetSetting() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastSetting = nil
+}
+
 // Option configures a LocalController.
 type Option func(*LocalController)
 
@@ -268,9 +276,11 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 	safe := strings.ReplaceAll(setting, "'", "''")
 	stmt := fmt.Sprintf("ALTER SYSTEM SET synchronous_standby_names = '%s'", safe)
 	if _, err := pool.Exec(ctx, stmt); err != nil {
+		c.forgetSetting()
 		return fmt.Errorf("alter system synchronous_standby_names: %w", err)
 	}
 	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
+		c.forgetSetting()
 		return fmt.Errorf("pg_reload_conf: %w", err)
 	}
 	c.log.Debug("synchronous_standby_names applied", "count", n, "value", setting)
