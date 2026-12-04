@@ -63,6 +63,9 @@ type Controller interface {
 	// SyncStandbysInForce reports whether the running synchronous_standby_names
 	// equals what ConfigureSyncStandbys writes for standbys (read back).
 	SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error)
+	// SyncStandbysSettled reports whether pg_stat_replication agrees with the
+	// list: every connected walsender named in removed has sync_state async.
+	SyncStandbysSettled(ctx context.Context, removed []string) (bool, error)
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -303,6 +306,47 @@ func (c *LocalController) SyncStandbysInForce(ctx context.Context, standbys []st
 		return false, fmt.Errorf("read synchronous_standby_names: %w", err)
 	}
 	return got == want, nil
+}
+
+// asciiLower folds A-Z only. syncrep.c matches application_name with
+// pg_strcasecmp, which folds ASCII only, whereas strings.ToLower folds all of
+// Unicode: a name such as "Nœud-É" must not be rewritten.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, ch := range b {
+		if ch >= 'A' && ch <= 'Z' {
+			b[i] = ch + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// SyncStandbysSettled reads pg_stat_replication and reports whether no
+// connected walsender named in removed still counts. current_setting only shows
+// the GUC; each walsender recomputes its sync_standby_priority when it handles
+// the reload (syncrep.c, SyncRepInitConfig), and SyncRepReleaseWaiters trusts
+// that stored value, so a removed standby can keep releasing commits until its
+// sync_state reads async. Kept standbys are deliberately not checked: a kept
+// standby that is catching up reads potential, which is no safety risk and
+// would stall the shrink. Names are matched with ASCII-only folding on both
+// sides (lower(... COLLATE "C"), asciiLower), like pg_strcasecmp. A standby
+// that is not connected is absent and cannot count.
+func (c *LocalController) SyncStandbysSettled(ctx context.Context, removed []string) (bool, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return false, err
+	}
+	names := make([]string, len(removed))
+	for i, s := range removed {
+		names[i] = asciiLower(s)
+	}
+	var bad int64
+	const q = `SELECT count(*) FROM pg_stat_replication WHERE ` +
+		`lower(application_name COLLATE "C") = ANY($1::text[]) AND sync_state <> 'async'`
+	if err := pool.QueryRow(ctx, q, names).Scan(&bad); err != nil {
+		return false, fmt.Errorf("read pg_stat_replication: %w", err)
+	}
+	return bad == 0, nil
 }
 
 // renderSyncSetting returns the synchronous_standby_names value for standbys

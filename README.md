@@ -146,7 +146,10 @@ so a hostile member name cannot alter the list.
   key BEFORE Postgres; shrinking is two-phase (Postgres first, the key keeps the
   removed name until a remaining member's LSN reaches the position captured
   after the change). The change is confirmed by reading
-  `current_setting('synchronous_standby_names')` back; until then nothing is
+  `current_setting('synchronous_standby_names')` back AND by checking
+  `pg_stat_replication.sync_state` (a walsender drops its priority only when it
+  handles the reload): every removed standby must read `async` (kept standbys are
+  not constrained: a catching-up one reads `potential`); until then nothing is
   recorded. `WriteSync` is guarded by leadership in the same etcd transaction.
 - **Who may promote.** With the key present, only a node in `members` may
   promote, and only when every other member is live with a known LSN and none
