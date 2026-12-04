@@ -168,7 +168,14 @@ so a hostile member name cannot alter the list.
 - **What RPO 0 covers.** Only transactions that commit at `synchronous_commit`
   `on` or `remote_apply`. The leader sets the server-wide value to `on` next to
   `synchronous_standby_names` and, before it records a position or shrinks the
-  durable set, confirms with `current_setting` that it is `on` or `remote_apply`
+  durable set, confirms that the server-wide value is `on` or `remote_apply`.
+  That value is read from the configuration files (`pg_file_settings`, applied
+  entry with the highest `seqno`, so `postgresql.auto.conf` wins; `boot_val`
+  when no file sets it), never from the agent's own session, where a role or
+  database default would mask it (PostgreSQL 17 docs 19.1.2, 19.1.3, 52.7); the
+  agent's role must be able to read `pg_file_settings`, and a command-line
+  `-c synchronous_commit=...` override is not seen. A node also makes it `on`
+  and verifies it before it promotes, since `ALTER SYSTEM` is not replicated
   (`remote_apply` is kept if the operator chose it; `off`, `local` and
   `remote_write` are not RPO 0, because `remote_write` acknowledges before the
   standby flushed and promotion compares flush positions; PostgreSQL 17 docs

@@ -330,17 +330,37 @@ func commitRPO0(v string) bool {
 	return false
 }
 
-// SyncCommitInForce reports whether the RUNNING server-wide synchronous_commit
-// (current_setting) is on or remote_apply, the only values under which RPO 0
-// holds.
-func (c *LocalController) SyncCommitInForce(ctx context.Context) (bool, error) {
+// fileSyncCommitQuery reads the server-wide value from the configuration
+// files, not from current_setting: current_setting answers for the agent's own
+// session, where an ALTER ROLE / ALTER DATABASE default (which override the
+// files, PG 17 19.1.2-19.1.3) can mask the server value in either direction.
+// pg_file_settings (PG 17 52.7, superuser by default) lists every file entry;
+// the applied one with the highest seqno wins (postgresql.auto.conf is read
+// last). With no entry the compiled-in boot_val holds. Known limit: a
+// command-line -c override is not visible here.
+const fileSyncCommitQuery = `SELECT coalesce(` +
+	`(SELECT setting FROM pg_file_settings WHERE name = 'synchronous_commit' AND applied ORDER BY seqno DESC LIMIT 1), ` +
+	`(SELECT boot_val FROM pg_settings WHERE name = 'synchronous_commit'), '')`
+
+func (c *LocalController) fileSyncCommit(ctx context.Context) (*pgxpool.Pool, string, error) {
 	pool, err := c.connect(ctx)
 	if err != nil {
-		return false, err
+		return nil, "", err
 	}
 	var got string
-	if err := pool.QueryRow(ctx, "SELECT current_setting('synchronous_commit')").Scan(&got); err != nil {
-		return false, fmt.Errorf("read synchronous_commit: %w", err)
+	if err := pool.QueryRow(ctx, fileSyncCommitQuery).Scan(&got); err != nil {
+		return nil, "", fmt.Errorf("read synchronous_commit: %w", err)
+	}
+	return pool, got, nil
+}
+
+// SyncCommitInForce reports whether the server-wide synchronous_commit (the
+// configuration-file value, see fileSyncCommitQuery) is on or remote_apply, the
+// only values under which RPO 0 holds.
+func (c *LocalController) SyncCommitInForce(ctx context.Context) (bool, error) {
+	_, got, err := c.fileSyncCommit(ctx)
+	if err != nil {
+		return false, err
 	}
 	return commitRPO0(got), nil
 }
@@ -350,13 +370,9 @@ func (c *LocalController) SyncCommitInForce(ctx context.Context) (bool, error) {
 // remote_apply (an operator's stricter choice is kept). Callers still confirm
 // with SyncCommitInForce before relying on it.
 func (c *LocalController) EnsureSyncCommit(ctx context.Context) error {
-	pool, err := c.connect(ctx)
+	pool, got, err := c.fileSyncCommit(ctx)
 	if err != nil {
 		return err
-	}
-	var got string
-	if err := pool.QueryRow(ctx, "SELECT current_setting('synchronous_commit')").Scan(&got); err != nil {
-		return fmt.Errorf("read synchronous_commit: %w", err)
 	}
 	if commitRPO0(got) {
 		return nil
@@ -381,19 +397,43 @@ func (c *LocalController) AuditSyncCommitOverrides(ctx context.Context) (int, er
 	if err != nil {
 		return 0, err
 	}
-	const q = `SELECT count(*) FROM pg_db_role_setting, unnest(setconfig) AS s ` +
-		`WHERE left(s, 19) = 'synchronous_commit=' ` +
-		`AND lower(substr(s, 19)) NOT IN ('on', 'remote_apply', 'true', 'yes', '1')`
-	var n int64
-	if err := pool.QueryRow(ctx, q).Scan(&n); err != nil {
+	// One row: the candidate "name=value" strings joined by newlines. The
+	// key match and the value test are done in Go (parseSetting, commitRPO0).
+	const q = `SELECT coalesce(string_agg(s, E'\n'), '') FROM pg_db_role_setting, unnest(setconfig) AS s ` +
+		`WHERE s LIKE 'synchronous\_commit=%'`
+	var joined string
+	if err := pool.QueryRow(ctx, q).Scan(&joined); err != nil {
+		// A stale gauge would keep reporting a count that is no longer read.
+		metrics.SyncCommitOverrides.Set(0)
 		return 0, fmt.Errorf("read pg_db_role_setting: %w", err)
 	}
+	n := countWeakOverrides(joined)
 	metrics.SyncCommitOverrides.Set(float64(n))
 	if n > 0 {
 		c.log.Error("RPO 0 NOT covered: role/database settings lower synchronous_commit below on — commits under them are acknowledged without a synchronous standby",
 			"overrides", n)
 	}
 	return int(n), nil
+}
+
+// parseSetting splits a pg_db_role_setting "name=value" string at the first
+// '='. ok is false when there is no '='.
+func parseSetting(s string) (key, val string, ok bool) {
+	return strings.Cut(s, "=")
+}
+
+// countWeakOverrides counts, in newline-separated "name=value" strings, the
+// synchronous_commit entries whose value is below on/remote_apply. The key
+// must match exactly and the value is everything after the first '='.
+func countWeakOverrides(joined string) int {
+	n := 0
+	for _, s := range strings.Split(joined, "\n") {
+		key, val, ok := parseSetting(s)
+		if ok && key == "synchronous_commit" && !commitRPO0(val) {
+			n++
+		}
+	}
+	return n
 }
 
 // asciiLower folds A-Z only. syncrep.c matches application_name with

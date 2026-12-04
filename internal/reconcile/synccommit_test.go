@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/openweft/weft-ha-postgresql/internal/dcs"
+	"github.com/openweft/weft-ha-postgresql/internal/postgres"
 )
 
 // RPO 0 (4/4). With synchronous_commit off, local or remote_write a commit is
@@ -49,6 +51,56 @@ func TestShrinkTickC_WeakSynchronousCommitKeepsKey(t *testing.T) {
 	}
 	if fmt.Sprint(store.sync.Members) != "[n2 n3]" {
 		t.Fatalf("key shrunk to %v while synchronous_commit is below on", store.sync.Members)
+	}
+}
+
+// D2 (review of c37a38c): a failover must not promote a node whose
+// synchronous_commit is below on (ALTER SYSTEM is not replicated).
+func noLeaderNode() (*Reconciler, *fakePG, *fakeDCS) {
+	pg := &fakePG{role: postgres.RoleReplica, lsn: 10}
+	store := &fakeDCS{members: []dcs.Member{{Name: "a", LSN: 10}, {Name: "b", LSN: 5}}}
+	r := New(pg, store, &fakeFencer{}, time.Second, quietLog())
+	r.SetSelfFn(func() dcs.Member { return dcs.Member{Name: "a"} })
+	return r, pg, store
+}
+
+func TestStepNoLeader_RefusesToPromoteWithWeakSynchronousCommit(t *testing.T) {
+	r, pg, store := noLeaderNode()
+	pg.commitWeak = true
+	if err := r.step(context.Background()); err == nil {
+		t.Fatal("promotion refused silently: want an error")
+	}
+	if pg.promoted || store.campaigned != 0 {
+		t.Fatalf("promoted=%v campaigns=%d with synchronous_commit below on", pg.promoted, store.campaigned)
+	}
+	if pg.ensureCalls == 0 {
+		t.Fatal("EnsureSyncCommit not attempted before refusing")
+	}
+}
+
+func TestStepNoLeader_RefusesToPromoteWhenSynchronousCommitUnreadable(t *testing.T) {
+	for _, mod := range []func(*fakePG){
+		func(p *fakePG) { p.commitErr = errors.New("unreadable") },
+		func(p *fakePG) { p.ensureErr = errors.New("alter system refused") },
+	} {
+		r, pg, _ := noLeaderNode()
+		mod(pg)
+		if err := r.step(context.Background()); err == nil {
+			t.Fatal("want an error")
+		}
+		if pg.promoted {
+			t.Fatal("promoted without a verified synchronous_commit")
+		}
+	}
+}
+
+func TestStepNoLeader_PromotesWhenSynchronousCommitOn(t *testing.T) {
+	r, pg, _ := noLeaderNode()
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pg.promoted || pg.ensureCalls == 0 {
+		t.Fatalf("promoted=%v ensure=%d", pg.promoted, pg.ensureCalls)
 	}
 }
 

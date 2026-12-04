@@ -20,8 +20,13 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `off`, `local` and `remote_write` acknowledge a commit before a standby has
   flushed it (PostgreSQL 17 docs 19.5.1), while promotion compares flush
   positions. The leader now sets the server-wide value to `on` (keeping
-  `remote_apply`), requires `on`/`remote_apply` in force before tick B records
-  the position and tick C shrinks the key, audits `pg_db_role_setting` for
+  `remote_apply`), reading it from `pg_file_settings` rather than the agent's
+  session (a role or database default masked it), requires `on`/`remote_apply`
+  in force before tick B records the position and tick C shrinks the key, and a
+  failover refuses to promote until it is in force (`ALTER SYSTEM` is not
+  replicated). The override audit parses `pg_db_role_setting` in Go with an
+  exact key match (an off-by-one `substr` counted every override, `on`
+  included), resets its gauge off-leader and on read errors, and audits
   overrides below `on` (ERROR log and gauge
   `weft_ha_postgresql_sync_commit_overrides`, no refusal), and the README states
   that per-session lowering is outside the contract.
