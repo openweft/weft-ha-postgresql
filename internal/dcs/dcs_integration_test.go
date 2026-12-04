@@ -213,3 +213,39 @@ func TestEtcdDCS_CloseDropsLease(t *testing.T) {
 	}
 	t.Fatal("member row still present 8s after Close — lease did NOT expire")
 }
+
+// TestEtcdDCS_SyncStateCAS : the sync key is a non-lease compare-and-swap
+// record. Create-if-absent, update at the right revision, and a stale
+// revision loses with ErrSyncConflict.
+func TestEtcdDCS_SyncStateCAS(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	store := NewEtcdDCS([]string{endpoint}, "sync-cluster", 5, quietLog())
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+
+	if _, _, ok, err := store.ReadSync(ctx); err != nil || ok {
+		t.Fatalf("ReadSync on empty store: ok=%v err=%v", ok, err)
+	}
+	first := SyncState{Leader: "n1", Members: []string{"n2", "n3"}}
+	if err := store.WriteSync(ctx, first, 0); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := store.WriteSync(ctx, first, 0); err != ErrSyncConflict {
+		t.Fatalf("second create-if-absent: got %v, want ErrSyncConflict", err)
+	}
+	got, rev, ok, err := store.ReadSync(ctx)
+	if err != nil || !ok || got.Leader != "n1" || len(got.Members) != 2 {
+		t.Fatalf("ReadSync = %+v ok=%v err=%v", got, ok, err)
+	}
+	second := SyncState{Leader: "n1", Members: []string{"n2"}, Pending: &SyncPending{Members: []string{"n2"}, LSN: 7}}
+	if err := store.WriteSync(ctx, second, rev); err != nil {
+		t.Fatalf("update at current rev: %v", err)
+	}
+	if err := store.WriteSync(ctx, first, rev); err != ErrSyncConflict {
+		t.Fatalf("update at stale rev: got %v, want ErrSyncConflict", err)
+	}
+	got, _, _, _ = store.ReadSync(ctx)
+	if got.Pending == nil || got.Pending.LSN != 7 {
+		t.Fatalf("pending lost: %+v", got)
+	}
+}

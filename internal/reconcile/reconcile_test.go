@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -20,6 +21,17 @@ type fakePG struct {
 	promoted     bool
 	demotedTo    string
 	syncStandbys []string
+	configured   int
+	allowAsync   bool
+	events       *[]string // shared with fakeDCS to assert call order
+}
+
+func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
+
+func record(events *[]string, e string) {
+	if events != nil {
+		*events = append(*events, e)
+	}
 }
 
 func (f *fakePG) Role(ctx context.Context) (postgres.Role, error) {
@@ -39,6 +51,8 @@ func (f *fakePG) Demote(ctx context.Context, upstream string) error {
 }
 func (f *fakePG) ConfigureSyncStandbys(ctx context.Context, standbys []string) error {
 	f.syncStandbys = append([]string(nil), standbys...)
+	f.configured++
+	record(f.events, fmt.Sprintf("pg:%v", standbys))
 	return nil
 }
 
@@ -51,6 +65,33 @@ type fakeDCS struct {
 	campaigned int
 	resigned   int
 	announced  int
+
+	sync    *dcs.SyncState
+	syncRev int64
+	syncErr error
+	writes  int
+	events  *[]string
+}
+
+func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, error) {
+	if f.syncErr != nil {
+		return dcs.SyncState{}, 0, false, f.syncErr
+	}
+	if f.sync == nil {
+		return dcs.SyncState{}, 0, false, nil
+	}
+	return *f.sync, f.syncRev, true, nil
+}
+func (f *fakeDCS) WriteSync(ctx context.Context, st dcs.SyncState, prevRev int64) error {
+	if prevRev != f.syncRev {
+		return dcs.ErrSyncConflict
+	}
+	cp := st
+	f.sync = &cp
+	f.syncRev++
+	f.writes++
+	record(f.events, fmt.Sprintf("key:%v", st.Members))
+	return nil
 }
 
 func (f *fakeDCS) Campaign(ctx context.Context, self dcs.Member) error {
@@ -85,11 +126,13 @@ func (f *fakeDCS) Close() error { return nil }
 // fakeFencer counts calls + lets the test choose success vs failure.
 type fakeFencer struct {
 	calls     int
+	names     []string
 	failNames map[string]bool
 }
 
 func (f *fakeFencer) Fence(ctx context.Context, name string) error {
 	f.calls++
+	f.names = append(f.names, name)
 	if f.failNames[name] {
 		return context.DeadlineExceeded
 	}
@@ -168,12 +211,12 @@ func TestStepAsFollower_DemotesOnSplitBrain(t *testing.T) {
 }
 
 func TestStepNoLeader_FencesAllPeersBeforePromoting(t *testing.T) {
-	pg := &fakePG{role: postgres.RoleReplica}
+	pg := &fakePG{role: postgres.RoleReplica, lsn: 10}
 	store := &fakeDCS{
 		members: []dcs.Member{
-			{Name: "a"},
-			{Name: "b"},
-			{Name: "c"},
+			{Name: "a", LSN: 10},
+			{Name: "b", LSN: 5},
+			{Name: "c", LSN: 5},
 		},
 	}
 	f := &fakeFencer{}
@@ -195,9 +238,9 @@ func TestStepNoLeader_FencesAllPeersBeforePromoting(t *testing.T) {
 }
 
 func TestStepNoLeader_RefusesToPromoteWhenFenceFails(t *testing.T) {
-	pg := &fakePG{role: postgres.RoleReplica}
+	pg := &fakePG{role: postgres.RoleReplica, lsn: 10}
 	store := &fakeDCS{
-		members: []dcs.Member{{Name: "a"}, {Name: "b"}},
+		members: []dcs.Member{{Name: "a", LSN: 10}, {Name: "b", LSN: 5}},
 	}
 	f := &fakeFencer{failNames: map[string]bool{"b": true}}
 	r := New(pg, store, f, time.Second, quietLog())

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -56,6 +57,9 @@ type Controller interface {
 	// at least one standby in another DC (RPO 0 on failover). An empty list
 	// makes commits block (strict placeholder) unless async fallback is on.
 	ConfigureSyncStandbys(ctx context.Context, standbys []string) error
+	// AllowAsyncFallback reports whether an empty standby list may be written
+	// as an asynchronous setting (RPO 0 given up) instead of blocking commits.
+	AllowAsyncFallback() bool
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -68,8 +72,23 @@ type LocalController struct {
 
 	allowAsync bool
 
-	mu   sync.Mutex
-	pool *pgxpool.Pool
+	mu          sync.Mutex
+	pool        *pgxpool.Pool
+	lastSetting *string // last synchronous_standby_names written; logs fire on change only
+}
+
+// AllowAsyncFallback reports whether WithAllowAsyncFallback was set.
+func (c *LocalController) AllowAsyncFallback() bool { return c.allowAsync }
+
+// settingChanged records setting and reports whether it differs from the last
+// one written, so the strict/async warnings fire once per activation (Patroni
+// replication_modes.rst line 103) rather than on every reconcile tick.
+func (c *LocalController) settingChanged(setting string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	changed := c.lastSetting == nil || *c.lastSetting != setting
+	c.lastSetting = &setting
+	return changed
 }
 
 // Option configures a LocalController.
@@ -250,6 +269,10 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 			c.log.Error("ignoring standby named \"*\": it is a wildcard in synchronous_standby_names")
 			continue
 		}
+		if strings.IndexFunc(s, unicode.IsControl) >= 0 {
+			c.log.Error("ignoring standby whose name contains a control character", "name", fmt.Sprintf("%q", s))
+			continue
+		}
 		kept = append(kept, s)
 	}
 	standbys = kept
@@ -263,10 +286,17 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 		setting = fmt.Sprintf("ANY 1 (%s)", strings.Join(quoted, ","))
 	case c.allowAsync:
 		setting = ""
-		c.log.Error("no synchronous standby available and async fallback is enabled — RPO 0 is NO LONGER guaranteed")
+		if c.settingChanged(setting) {
+			c.log.Error("no synchronous standby available and async fallback is enabled — RPO 0 is NO LONGER guaranteed")
+		}
 	default:
 		setting = fmt.Sprintf("ANY 1 (%s)", quoteIdent(StrictPlaceholder))
-		c.log.Warn("no synchronous standby available — commits will BLOCK until one is back (strict mode)")
+		if c.settingChanged(setting) {
+			c.log.Warn("no synchronous standby available — commits will BLOCK until one is back (strict mode)")
+		}
+	}
+	if len(standbys) > 0 {
+		c.settingChanged(setting)
 	}
 	safe := strings.ReplaceAll(setting, "'", "''")
 	stmt := fmt.Sprintf("ALTER SYSTEM SET synchronous_standby_names = '%s'", safe)
@@ -276,6 +306,6 @@ func (c *LocalController) ConfigureSyncStandbys(ctx context.Context, standbys []
 	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
 		return fmt.Errorf("pg_reload_conf: %w", err)
 	}
-	c.log.Info("synchronous_standby_names updated", "count", len(standbys), "value", setting)
+	c.log.Debug("synchronous_standby_names applied", "count", len(standbys), "value", setting)
 	return nil
 }
