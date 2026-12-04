@@ -13,6 +13,8 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/openweft/weft-ha-postgresql/internal/metrics"
 )
 
 // ErrNotConnected is returned when the connection pool cannot be opened.
@@ -60,6 +62,13 @@ type Controller interface {
 	// AllowAsyncFallback reports whether an empty standby list may be written
 	// as an asynchronous setting (RPO 0 given up) instead of blocking commits.
 	AllowAsyncFallback() bool
+
+	// EnsureSyncCommit makes the server-wide synchronous_commit on (or keeps
+	// remote_apply); SyncCommitInForce reads it back (on/remote_apply only).
+	// AuditSyncCommitOverrides counts role/database settings below on.
+	EnsureSyncCommit(ctx context.Context) error
+	SyncCommitInForce(ctx context.Context) (bool, error)
+	AuditSyncCommitOverrides(ctx context.Context) (int, error)
 	// SyncStandbysInForce reports whether the running synchronous_standby_names
 	// equals what ConfigureSyncStandbys writes for standbys (read back).
 	SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error)
@@ -306,6 +315,85 @@ func (c *LocalController) SyncStandbysInForce(ctx context.Context, standbys []st
 		return false, fmt.Errorf("read synchronous_standby_names: %w", err)
 	}
 	return got == want, nil
+}
+
+// commitRPO0 reports whether a synchronous_commit value makes a commit wait for
+// a standby to FLUSH it: on (the standby's flush) and remote_apply (its apply,
+// which follows the flush). off and local do not wait for a standby at all, and
+// remote_write acknowledges before the standby flushes (PG 17 docs, 19.5.1),
+// whereas promotion compares flush positions.
+func commitRPO0(v string) bool {
+	switch asciiLower(strings.TrimSpace(v)) {
+	case "on", "remote_apply", "true", "yes", "1":
+		return true
+	}
+	return false
+}
+
+// SyncCommitInForce reports whether the RUNNING server-wide synchronous_commit
+// (current_setting) is on or remote_apply, the only values under which RPO 0
+// holds.
+func (c *LocalController) SyncCommitInForce(ctx context.Context) (bool, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return false, err
+	}
+	var got string
+	if err := pool.QueryRow(ctx, "SELECT current_setting('synchronous_commit')").Scan(&got); err != nil {
+		return false, fmt.Errorf("read synchronous_commit: %w", err)
+	}
+	return commitRPO0(got), nil
+}
+
+// EnsureSyncCommit makes the server-wide synchronous_commit on, with ALTER
+// SYSTEM next to synchronous_standby_names, unless it already is on or
+// remote_apply (an operator's stricter choice is kept). Callers still confirm
+// with SyncCommitInForce before relying on it.
+func (c *LocalController) EnsureSyncCommit(ctx context.Context) error {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	var got string
+	if err := pool.QueryRow(ctx, "SELECT current_setting('synchronous_commit')").Scan(&got); err != nil {
+		return fmt.Errorf("read synchronous_commit: %w", err)
+	}
+	if commitRPO0(got) {
+		return nil
+	}
+	if _, err := pool.Exec(ctx, "ALTER SYSTEM SET synchronous_commit = 'on'"); err != nil {
+		return fmt.Errorf("alter system synchronous_commit: %w", err)
+	}
+	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
+		return fmt.Errorf("pg_reload_conf: %w", err)
+	}
+	c.log.Warn("synchronous_commit was below on — set to on", "was", got)
+	return nil
+}
+
+// AuditSyncCommitOverrides counts the per-role and per-database settings in
+// pg_db_role_setting that lower synchronous_commit below on/remote_apply. A
+// session can also lower it with SET, and no server setting forbids that; this
+// only reports what is configured. It logs loudly and exports the count, and
+// never refuses.
+func (c *LocalController) AuditSyncCommitOverrides(ctx context.Context) (int, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return 0, err
+	}
+	const q = `SELECT count(*) FROM pg_db_role_setting, unnest(setconfig) AS s ` +
+		`WHERE left(s, 19) = 'synchronous_commit=' ` +
+		`AND lower(substr(s, 19)) NOT IN ('on', 'remote_apply', 'true', 'yes', '1')`
+	var n int64
+	if err := pool.QueryRow(ctx, q).Scan(&n); err != nil {
+		return 0, fmt.Errorf("read pg_db_role_setting: %w", err)
+	}
+	metrics.SyncCommitOverrides.Set(float64(n))
+	if n > 0 {
+		c.log.Error("RPO 0 NOT covered: role/database settings lower synchronous_commit below on — commits under them are acknowledged without a synchronous standby",
+			"overrides", n)
+	}
+	return int(n), nil
 }
 
 // asciiLower folds A-Z only. syncrep.c matches application_name with

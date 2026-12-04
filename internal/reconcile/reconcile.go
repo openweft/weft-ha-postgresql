@@ -206,6 +206,16 @@ func (r *Reconciler) configure(ctx context.Context, names []string) error {
 //     list stays (commits block when those standbys are really gone), unless
 //     async fallback was explicitly enabled.
 func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error {
+	// synchronous_commit next to the list: off/local/remote_write would
+	// acknowledge a commit before a standby flushed it. Failures are logged and
+	// never stop the pass; tick B and C refuse to rely on the list until
+	// SyncCommitInForce confirms it.
+	if err := r.pg.EnsureSyncCommit(ctx); err != nil {
+		r.log.Warn("EnsureSyncCommit failed (continuing)", "err", err)
+	}
+	if _, err := r.pg.AuditSyncCommitOverrides(ctx); err != nil {
+		r.log.Warn("AuditSyncCommitOverrides failed (continuing)", "err", err)
+	}
 	self := snap.Self.Name
 	desired := sortedCopy(offDCStandbys(snap))
 	st, rev, ok, err := r.store.ReadSync(ctx)
@@ -280,6 +290,11 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 			r.log.Warn("shrink: new synchronous_standby_names not in force yet — not recording the position", "err", err)
 			return err
 		}
+		// The list only gives RPO 0 if a commit waits for a standby flush.
+		if ok, err := r.pg.SyncCommitInForce(ctx); err != nil || !ok {
+			r.log.Warn("shrink: synchronous_commit is not on/remote_apply — not recording the position", "err", err)
+			return err
+		}
 		// current_setting is not enough: a walsender drops its sync priority
 		// only when it handles the reload, and until then it can still release
 		// a commit under the old list. The removed standbys must read async.
@@ -307,6 +322,10 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 				}
 				if ok, err := r.pg.SyncStandbysSettled(ctx, diff(st.Members, target)); err != nil || !ok {
 					r.log.Warn("shrink: a removed standby still counts as synchronous — key not shrunk", "err", err)
+					return r.configure(ctx, target)
+				}
+				if ok, err := r.pg.SyncCommitInForce(ctx); err != nil || !ok {
+					r.log.Warn("shrink: synchronous_commit is not on/remote_apply — key not shrunk", "err", err)
 					return r.configure(ctx, target)
 				}
 				if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: target}, rev); err != nil {

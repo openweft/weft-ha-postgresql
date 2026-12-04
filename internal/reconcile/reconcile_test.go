@@ -31,9 +31,34 @@ type fakePG struct {
 	stillCounting []string   // removed names whose walsender still counts as sync
 	settledErr    error      // SyncStandbysSettled fails with it
 	settledCalls  [][]string // removed names of each SyncStandbysSettled call
+
+	commitWeak  bool  // synchronous_commit is off/local/remote_write
+	commitErr   error // SyncCommitInForce fails with it
+	ensureErr   error // EnsureSyncCommit fails with it
+	ensureCalls int
+	overrides   int // per-role/database overrides below on
+	auditErr    error
+	auditCalls  int
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
+
+// EnsureSyncCommit counts the calls; commitWeak makes it fail to take effect.
+func (f *fakePG) EnsureSyncCommit(ctx context.Context) error {
+	f.ensureCalls++
+	return f.ensureErr
+}
+
+// SyncCommitInForce: commitWeak simulates synchronous_commit off/local/remote_write.
+func (f *fakePG) SyncCommitInForce(ctx context.Context) (bool, error) {
+	return !f.commitWeak, f.commitErr
+}
+
+// AuditSyncCommitOverrides counts the calls.
+func (f *fakePG) AuditSyncCommitOverrides(ctx context.Context) (int, error) {
+	f.auditCalls++
+	return f.overrides, f.auditErr
+}
 
 func record(events *[]string, e string) {
 	if events != nil {

@@ -16,6 +16,15 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Fixed
 
+- RPO 0 (4/4). The list was trusted without checking `synchronous_commit`:
+  `off`, `local` and `remote_write` acknowledge a commit before a standby has
+  flushed it (PostgreSQL 17 docs 19.5.1), while promotion compares flush
+  positions. The leader now sets the server-wide value to `on` (keeping
+  `remote_apply`), requires `on`/`remote_apply` in force before tick B records
+  the position and tick C shrinks the key, audits `pg_db_role_setting` for
+  overrides below `on` (ERROR log and gauge
+  `weft_ha_postgresql_sync_commit_overrides`, no refusal), and the README states
+  that per-session lowering is outside the contract.
 - RPO 0 (3/3). `current_setting` does not prove a removed standby stopped
   counting: a walsender recomputes its sync priority only on its own reload
   (`SyncRepInitConfig`), and `SyncRepReleaseWaiters` trusts it. Shrinking now
