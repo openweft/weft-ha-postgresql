@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"time"
+	"unicode"
 )
 
 // Config is the static bootstrap configuration for one agent instance. In
@@ -64,6 +65,22 @@ type Config struct {
 	// state before giving up. A timeout MUST block promotion ; never
 	// invent "probably-stopped".
 	FenceTimeout time.Duration
+	// AllowAsyncFallback opts in to writing an empty
+	// synchronous_standby_names when no off-DC standby is available. Default
+	// false: the primary then BLOCKS commits (Patroni strict mode) so RPO 0
+	// holds. Setting it true trades RPO 0 for write availability and logs an
+	// ERROR each time the fallback is taken.
+	AllowAsyncFallback bool
+}
+
+// hasControl reports whether s contains an ASCII/Unicode control character.
+func hasControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate reports the first problem found with c, or nil if it is usable.
@@ -71,6 +88,10 @@ func (c Config) Validate() error {
 	switch {
 	case c.NodeName == "":
 		return fmt.Errorf("node-name must not be empty")
+	case hasControl(c.NodeName):
+		return fmt.Errorf("node-name must not contain control characters")
+	case c.NodeName == "*":
+		return fmt.Errorf("node-name must not be \"*\" (wildcard in synchronous_standby_names)")
 	case c.ClusterName == "":
 		return fmt.Errorf("cluster-name must not be empty")
 	case c.DC == "":

@@ -93,6 +93,7 @@ func agentCmd() *cobra.Command {
 	f.StringVar(&cfg.WeftProject, "weft-project", "", "weft project hosting the Postgres microVMs")
 	f.IntVar(&cfg.EtcdSessionTTLSec, "etcd-session-ttl", 15, "etcd lease TTL in seconds (failover floor)")
 	f.DurationVar(&cfg.FenceTimeout, "fence-timeout", 30*time.Second, "wait-for-stopped timeout during fencing")
+	f.BoolVar(&cfg.AllowAsyncFallback, "allow-async-fallback", false, "when no off-DC standby exists, write an empty synchronous_standby_names (asynchronous, RPO 0 NOT guaranteed) instead of blocking commits")
 	f.DurationVar(&period, "reconcile-interval", 5*time.Second, "reconcile loop interval")
 	return cmd
 }
@@ -109,7 +110,8 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	pg := postgres.NewLocalController(cfg.PostgresConnURI, log)
+	pg := postgres.NewLocalController(cfg.PostgresConnURI, log,
+		postgres.WithAllowAsyncFallback(cfg.AllowAsyncFallback))
 	defer pg.Close()
 
 	store := dcs.NewEtcdDCS(cfg.EtcdEndpoints, cfg.ClusterName, cfg.EtcdSessionTTLSec, log)

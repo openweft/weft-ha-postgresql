@@ -32,8 +32,9 @@ type Member struct {
 	// it is the leader.
 	ConnURI string `json:"conn_uri"`
 	// LSN is the member's last observed WAL position, in pg_lsn-diff bytes
-	// from 0/0. Populated by the local reconciler from pg_last_wal_replay_lsn
-	// on replicas or pg_current_wal_lsn on primaries. Used by leader
+	// from 0/0. Populated by the local reconciler (postgres.FlushLSN) from
+	// GREATEST(pg_last_wal_receive_lsn, pg_last_wal_replay_lsn) on replicas
+	// or pg_current_wal_lsn on primaries. Used by leader
 	// election : the most-advanced replica wins promotion, with lexical
 	// node-name as the tie-breaker only when LSNs are equal. Zero on
 	// startup before the first observation completes.

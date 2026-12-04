@@ -29,6 +29,9 @@ func TestValidate_Errors(t *testing.T) {
 		"missing postgres":     func(c *Config) { c.PostgresConnURI = "" },
 		"missing api addr":     func(c *Config) { c.APIAddr = "" },
 		"missing metrics addr": func(c *Config) { c.MetricsAddr = "" },
+		"newline in node name": func(c *Config) { c.NodeName = "pg\nx" },
+		"NUL in node name":     func(c *Config) { c.NodeName = "pg\x00x" },
+		"wildcard node name":   func(c *Config) { c.NodeName = "*" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

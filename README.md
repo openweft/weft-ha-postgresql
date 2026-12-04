@@ -123,6 +123,26 @@ weft-ha-postgresql agent \
     --metrics-addr :9101
 ```
 
+### Synchronous replication and RPO 0
+
+The leader writes `synchronous_standby_names = 'ANY 1 ("a","b",...)'` over the
+standbys in other DCs; every name is a double-quoted identifier (`"` doubled),
+so a hostile member name cannot alter the list.
+
+- **Strict by default.** With no off-DC standby the agent writes
+  `ANY 1 ("__weft_strict_sync_placeholder__")` (Patroni's strict mode,
+  `replication_modes.rst`): commits **block** rather than silently becoming
+  asynchronous, and a WARN is logged. A lone primary therefore stops
+  accepting writes.
+- **Opt-in async.** `--allow-async-fallback` (default off) writes `''` instead
+  and logs an ERROR each time: RPO 0 is then **not** guaranteed.
+- **Election LSN.** Each node announces
+  `GREATEST(pg_last_wal_receive_lsn, pg_last_wal_replay_lsn)` (`pg_current_wal_lsn`
+  on a primary), so a standby that flushed an acknowledged commit but replays
+  slowly is not outvoted.
+- Patroni's caveat applies too: a backend cancelled while waiting for the
+  standby makes its not-yet-replicated commit visible locally.
+
 ## License
 
 BSD 3-Clause — see [LICENSE](LICENSE). Same license as the rest of openweft.

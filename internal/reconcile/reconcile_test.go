@@ -25,7 +25,7 @@ type fakePG struct {
 func (f *fakePG) Role(ctx context.Context) (postgres.Role, error) {
 	return f.role, f.roleErr
 }
-func (f *fakePG) ReplayLSN(ctx context.Context) (uint64, error) {
+func (f *fakePG) FlushLSN(ctx context.Context) (uint64, error) {
 	return f.lsn, nil
 }
 func (f *fakePG) Promote(ctx context.Context) error {
