@@ -134,3 +134,49 @@ func TestStepNoLeader_ConfigureFailureAbortsPromotion(t *testing.T) {
 		t.Fatal("promoted although synchronous_standby_names could not be set")
 	}
 }
+
+// Tick B records nothing when the position cannot be taken: an error or a zero
+// LSN is not a position.
+func TestShrinkTickB_UnusablePositionIsNotRecorded(t *testing.T) {
+	for name, set := range map[string]func(*fakePG){
+		"flush error": func(pg *fakePG) { pg.flushErr = errors.New("flush failed") },
+		"zero lsn":    func(pg *fakePG) { pg.lsn = 0 },
+	} {
+		store := &fakeDCS{sync: shrinkTickB(), syncRev: 1, members: []dcs.Member{{Name: "n1", DC: "dc-a"}, offDC("n2", 500)}}
+		r, pg := leaderNode(store, 500)
+		set(pg)
+		err := r.step(context.Background())
+		if (name == "flush error") != (err != nil) {
+			t.Errorf("%s: step error = %v", name, err)
+		}
+		if store.writes != 0 {
+			t.Errorf("%s: the key was written (%d) without a usable position", name, store.writes)
+		}
+	}
+}
+
+// With no key, a node that is the most advanced may promote, but an unreadable
+// key on the post-fencing re-read must still stop it.
+func TestStepNoLeader_NoKeyUnreadableAfterFencingAborts(t *testing.T) {
+	store := &fakeDCS{members: []dcs.Member{{Name: "a", LSN: 900}, {Name: "b", LSN: 100}}}
+	r, pg, f := replicaNode("a", 900, store)
+	f.onFence = func() { store.syncErr = errors.New("etcd down") }
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pg.promoted {
+		t.Fatal("promoted although the key became unreadable while fencing")
+	}
+}
+
+// An unreadable key from the start is "nobody promotes", never "first boot".
+func TestStepNoLeader_UnreadableKeyBlocksLegacyPromotion(t *testing.T) {
+	store := &fakeDCS{syncErr: errors.New("etcd down"), members: []dcs.Member{{Name: "a", LSN: 900}, {Name: "b", LSN: 100}}}
+	r, pg, f := replicaNode("a", 900, store)
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pg.promoted || f.calls != 0 {
+		t.Fatalf("promoted=%v fenced=%d with an unreadable key", pg.promoted, f.calls)
+	}
+}

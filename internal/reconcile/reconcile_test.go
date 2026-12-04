@@ -26,6 +26,7 @@ type fakePG struct {
 	events       *[]string // shared with fakeDCS to assert call order
 	configErr    error     // ConfigureSyncStandbys fails with it, list unchanged
 	notInForce   bool      // reload "succeeds" but the value is not in force
+	flushErr     error     // FlushLSN fails with it
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
@@ -40,7 +41,7 @@ func (f *fakePG) Role(ctx context.Context) (postgres.Role, error) {
 	return f.role, f.roleErr
 }
 func (f *fakePG) FlushLSN(ctx context.Context) (uint64, error) {
-	return f.lsn, nil
+	return f.lsn, f.flushErr
 }
 func (f *fakePG) Promote(ctx context.Context) error {
 	record(f.events, "pg:promote")
