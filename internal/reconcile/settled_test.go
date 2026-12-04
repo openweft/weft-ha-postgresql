@@ -41,7 +41,7 @@ func TestShrinkTickB_SettledReadFailureDoesNotRecordPosition(t *testing.T) {
 	}
 }
 
-func TestShrinkTickB_AsksAboutKeptAndRemovedNames(t *testing.T) {
+func TestShrinkTickB_AsksAboutRemovedNames(t *testing.T) {
 	store := &fakeDCS{sync: shrinkTickB(), syncRev: 1, members: []dcs.Member{{Name: "n1", DC: "dc-a"}, offDC("n2", 500)}}
 	r, pg := leaderNode(store, 777)
 	if err := r.step(context.Background()); err != nil {
@@ -51,8 +51,8 @@ func TestShrinkTickB_AsksAboutKeptAndRemovedNames(t *testing.T) {
 		t.Fatal("sync_state was never read")
 	}
 	last := pg.settledCalls[len(pg.settledCalls)-1]
-	if fmt.Sprint(last[0]) != "[n2]" || fmt.Sprint(last[1]) != "[n3]" {
-		t.Fatalf("keep=%v removed=%v, want keep [n2] removed [n3]", last[0], last[1])
+	if fmt.Sprint(last) != "[n3]" {
+		t.Fatalf("removed=%v, want [n3]", last)
 	}
 	if p := store.sync.Pending; p == nil || p.LSN != 777 {
 		t.Fatalf("pending = %+v, want the position 777 once settled", p)

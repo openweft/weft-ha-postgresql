@@ -20,8 +20,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   counting: a walsender recomputes its sync priority only on its own reload
   (`SyncRepInitConfig`), and `SyncRepReleaseWaiters` trusts it. Shrinking now
   also requires `pg_stat_replication.sync_state` to read `async` for every
-  removed standby and `quorum` for every kept connected one
-  (`SyncStandbysSettled`), before the position is recorded (tick B) and before
+  removed standby (`SyncStandbysSettled`; kept standbys are not constrained, a
+  catching-up one reads `potential`; names fold ASCII only like
+  `pg_strcasecmp`), before the position is recorded (tick B) and before
   the key shrinks (tick C). Guards: `internal/reconcile/settled_test.go`,
   `internal/postgres/settled_test.go`.
 - RPO 0 (review fixes on 2/2). Shrinking the sync set records its position only

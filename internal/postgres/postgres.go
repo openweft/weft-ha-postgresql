@@ -64,9 +64,8 @@ type Controller interface {
 	// equals what ConfigureSyncStandbys writes for standbys (read back).
 	SyncStandbysInForce(ctx context.Context, standbys []string) (bool, error)
 	// SyncStandbysSettled reports whether pg_stat_replication agrees with the
-	// list: every connected walsender named in removed has sync_state async, and
-	// every connected one named in keep is a quorum candidate.
-	SyncStandbysSettled(ctx context.Context, keep, removed []string) (bool, error)
+	// list: every connected walsender named in removed has sync_state async.
+	SyncStandbysSettled(ctx context.Context, removed []string) (bool, error)
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -309,32 +308,42 @@ func (c *LocalController) SyncStandbysInForce(ctx context.Context, standbys []st
 	return got == want, nil
 }
 
+// asciiLower folds A-Z only. syncrep.c matches application_name with
+// pg_strcasecmp, which folds ASCII only, whereas strings.ToLower folds all of
+// Unicode: a name such as "Nœud-É" must not be rewritten.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, ch := range b {
+		if ch >= 'A' && ch <= 'Z' {
+			b[i] = ch + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // SyncStandbysSettled reads pg_stat_replication and reports whether no
-// connected walsender contradicts the list. current_setting only shows the GUC;
-// each walsender recomputes its sync_standby_priority when it handles the
-// reload (syncrep.c, SyncRepInitConfig), and SyncRepReleaseWaiters trusts that
-// stored value, so a removed standby can keep releasing commits until its
-// sync_state reads async. ConfigureSyncStandbys writes "ANY 1 (...)", so a kept
-// standby that is connected must read quorum. Names are matched case-insensitively
-// (syncrep.c matches application_name with pg_strcasecmp). A standby that is not
-// connected is absent and cannot count either way.
-func (c *LocalController) SyncStandbysSettled(ctx context.Context, keep, removed []string) (bool, error) {
+// connected walsender named in removed still counts. current_setting only shows
+// the GUC; each walsender recomputes its sync_standby_priority when it handles
+// the reload (syncrep.c, SyncRepInitConfig), and SyncRepReleaseWaiters trusts
+// that stored value, so a removed standby can keep releasing commits until its
+// sync_state reads async. Kept standbys are deliberately not checked: a kept
+// standby that is catching up reads potential, which is no safety risk and
+// would stall the shrink. Names are matched with ASCII-only folding on both
+// sides (lower(... COLLATE "C"), asciiLower), like pg_strcasecmp. A standby
+// that is not connected is absent and cannot count.
+func (c *LocalController) SyncStandbysSettled(ctx context.Context, removed []string) (bool, error) {
 	pool, err := c.connect(ctx)
 	if err != nil {
 		return false, err
 	}
-	lower := func(in []string) []string {
-		out := make([]string, len(in))
-		for i, s := range in {
-			out[i] = strings.ToLower(s)
-		}
-		return out
+	names := make([]string, len(removed))
+	for i, s := range removed {
+		names[i] = asciiLower(s)
 	}
 	var bad int64
 	const q = `SELECT count(*) FROM pg_stat_replication WHERE ` +
-		`(lower(application_name) = ANY($1::text[]) AND sync_state <> 'async') OR ` +
-		`(lower(application_name) = ANY($2::text[]) AND sync_state <> 'quorum')`
-	if err := pool.QueryRow(ctx, q, lower(removed), lower(keep)).Scan(&bad); err != nil {
+		`lower(application_name COLLATE "C") = ANY($1::text[]) AND sync_state <> 'async'`
+	if err := pool.QueryRow(ctx, q, names).Scan(&bad); err != nil {
 		return false, fmt.Errorf("read pg_stat_replication: %w", err)
 	}
 	return bad == 0, nil

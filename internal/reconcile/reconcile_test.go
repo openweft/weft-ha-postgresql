@@ -28,9 +28,9 @@ type fakePG struct {
 	notInForce   bool      // reload "succeeds" but the value is not in force
 	flushErr     error     // FlushLSN fails with it
 
-	stillCounting []string      // removed names whose walsender still counts as sync
-	settledErr    error         // SyncStandbysSettled fails with it
-	settledCalls  [][2][]string // (keep, removed) of each SyncStandbysSettled call
+	stillCounting []string   // removed names whose walsender still counts as sync
+	settledErr    error      // SyncStandbysSettled fails with it
+	settledCalls  [][]string // removed names of each SyncStandbysSettled call
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
@@ -80,8 +80,8 @@ func (f *fakePG) SyncStandbysInForce(ctx context.Context, standbys []string) (bo
 // SyncStandbysSettled: a name in stillCounting keeps a walsender that counts
 // toward the sync set (pg_stat_replication.sync_state <> 'async') even though
 // the list no longer names it; settledErr makes the read fail.
-func (f *fakePG) SyncStandbysSettled(ctx context.Context, keep, removed []string) (bool, error) {
-	f.settledCalls = append(f.settledCalls, [2][]string{append([]string(nil), keep...), append([]string(nil), removed...)})
+func (f *fakePG) SyncStandbysSettled(ctx context.Context, removed []string) (bool, error) {
+	f.settledCalls = append(f.settledCalls, append([]string(nil), removed...))
 	if f.settledErr != nil {
 		return false, f.settledErr
 	}
