@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	dto "github.com/prometheus/client_model/go"
 
@@ -240,5 +241,101 @@ func TestOffDCStandbys_ReadFailureLeavesTheSetUntouched(t *testing.T) {
 	}
 	if pg.configured != 0 || store.writes != 0 {
 		t.Fatalf("configured=%d key writes=%d after a failed pg_stat_replication read", pg.configured, store.writes)
+	}
+}
+
+// A read error while waiting for the announcements is a refusal, whether it
+// hits the baseline read or a poll. The Members call numbers are taken from the
+// fence hook (the call counter when the old primary is stopped), so the test
+// does not depend on how many reads observe makes.
+func TestStepNoLeader_MembersReadErrorAfterFenceRefuses(t *testing.T) {
+	for _, offset := range []int{1, 2} { // 1: baseline read, 2: first poll
+		store := &fakeDCS{
+			sync:    keyed("old", "a", "b"),
+			syncRev: 1,
+			members: []dcs.Member{{Name: "a", LSN: 100}, {Name: "b", LSN: 90}},
+		}
+		r, pg, f := replicaNode("a", 100, store)
+		f.onFence = func() {
+			store.membersErr = map[int]error{store.membersN + offset: errors.New("etcd down")}
+		}
+		if err := r.step(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if pg.promoted {
+			t.Fatalf("promoted although the members read %d after the fence failed", offset)
+		}
+	}
+}
+
+// A member that announces late, inside the bounded wait, is accepted.
+func TestStepNoLeader_LateAnnouncementWithinTheWaitPromotes(t *testing.T) {
+	store := &fakeDCS{
+		sync:    keyed("old", "a", "b"),
+		syncRev: 1,
+		members: []dcs.Member{{Name: "a", LSN: 100}, {Name: "b", LSN: 90}},
+		frozen:  map[string]bool{"b": true},
+	}
+	r, pg, _ := replicaNode("a", 100, store)
+	sleeps := 0
+	r.sleep = func(context.Context, time.Duration) {
+		sleeps++
+		if sleeps == 3 {
+			store.frozen = nil // b announces
+		}
+	}
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pg.promoted || sleeps != 3 {
+		t.Fatalf("promoted=%v after %d sleeps, want promotion after 3", pg.promoted, sleeps)
+	}
+}
+
+// The wait is bounded: a silent member costs about two periods of sleep.
+func TestStepNoLeader_WaitIsBounded(t *testing.T) {
+	store := &fakeDCS{
+		sync:    keyed("old", "a", "b"),
+		syncRev: 1,
+		members: []dcs.Member{{Name: "a", LSN: 100}, {Name: "b", LSN: 90}},
+		frozen:  map[string]bool{"b": true},
+	}
+	r, _, _ := replicaNode("a", 100, store)
+	r.period = 50 * time.Millisecond
+	var total time.Duration
+	r.sleep = func(_ context.Context, d time.Duration) { total += d }
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if total < 100*time.Millisecond || total > 110*time.Millisecond {
+		t.Fatalf("slept %s for a silent member, want about 2 x 50ms", total)
+	}
+}
+
+// The timeline check on the candidate itself stands alone: here self is AHEAD
+// of its peer by (timeline, LSN) but runs on 3 while the key records 2.
+func TestStepNoLeader_SelfAheadOnOtherTimelineRefuses(t *testing.T) {
+	store := tlStore(2,
+		dcs.Member{Name: "a", LSN: 100, Timeline: 3},
+		dcs.Member{Name: "b", LSN: 50, Timeline: 2})
+	r, pg, f := replicaNode("a", 100, store)
+	pg.timeline = 3
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pg.promoted || f.calls != 0 {
+		t.Fatalf("promoted=%v fenced=%d on timeline 3 while the key is on 2", pg.promoted, f.calls)
+	}
+}
+
+// With no off-DC member there is nothing to ask pg_stat_replication about.
+func TestOffDCStandbys_NoCandidateSkipsTheQuery(t *testing.T) {
+	r, pg, store := streamLeader(nil)
+	store.members = []dcs.Member{{Name: "l", DC: "dc1"}, {Name: "m", DC: "dc1"}}
+	if err := r.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pg.streamCalls != 0 {
+		t.Fatalf("StreamingAmong called %d times with no off-DC candidate", pg.streamCalls)
 	}
 }

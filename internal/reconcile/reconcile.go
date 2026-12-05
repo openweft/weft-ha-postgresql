@@ -628,23 +628,28 @@ func (r *Reconciler) freshAfterFence(ctx context.Context, snap Snapshot, st dcs.
 		base[m.Name] = m.Version
 	}
 	step := max(r.period/10, time.Millisecond)
-	var waited time.Duration
-	for {
+	// The loop bound is structural (polls reads, each followed by one step of
+	// sleep: about two periods in all), so no condition inside it can make the
+	// wait unbounded.
+	polls := int(2 * r.period / step)
+	var stale []string
+	fresh := false
+	for i := 0; i <= polls && ctx.Err() == nil; i++ {
 		members, err = r.store.Members(ctx)
 		if err != nil {
 			r.log.Warn("not promoting : cannot read members after fencing", "err", err)
 			return snap, false
 		}
-		stale := freshness(members, st.Members, snap.Self.Name, base)
+		stale = freshness(members, st.Members, snap.Self.Name, base)
 		if len(stale) == 0 {
+			fresh = true
 			break
 		}
-		if waited >= 2*r.period || ctx.Err() != nil {
-			r.log.Warn("not promoting : synchronous members did not announce since the old primary was fenced", "stale", stale)
-			return snap, false
-		}
 		r.sleep(ctx, step)
-		waited += step
+	}
+	if !fresh {
+		r.log.Warn("not promoting : synchronous members did not announce since the old primary was fenced", "stale", stale)
+		return snap, false
 	}
 	out := snap
 	out.Members = members

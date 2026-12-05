@@ -27,6 +27,7 @@ type fakePG struct {
 	configErr    error     // ConfigureSyncStandbys fails with it, list unchanged
 	notInForce   bool      // reload "succeeds" but the value is not in force
 	flushErr     error     // FlushLSN fails with it
+	streamCalls  int       // StreamingAmong calls
 
 	stillCounting []string   // removed names whose walsender still counts as sync
 	settledErr    error      // SyncStandbysSettled fails with it
@@ -54,6 +55,7 @@ func (f *fakePG) Timeline(ctx context.Context) (uint32, error) {
 
 // StreamingAmong returns the names not listed in notStreaming.
 func (f *fakePG) StreamingAmong(ctx context.Context, names []string) ([]string, error) {
+	f.streamCalls++
 	if f.streamErr != nil {
 		return nil, f.streamErr
 	}
@@ -152,6 +154,8 @@ type fakeDCS struct {
 	announced  int
 	epoch      int64           // store revision, +1 per Members call
 	frozen     map[string]bool // members whose announcement never advances
+	membersErr map[int]error   // Members call number (1-based) -> error
+	membersN   int
 
 	sync     *dcs.SyncState
 	syncRev  int64
@@ -211,6 +215,10 @@ func (f *fakeDCS) Observe(ctx context.Context) (<-chan dcs.Member, error) {
 // names in frozen, whose announcement never moves (a member that stopped
 // announcing). The returned slice is a copy.
 func (f *fakeDCS) Members(ctx context.Context) ([]dcs.Member, error) {
+	f.membersN++
+	if err := f.membersErr[f.membersN]; err != nil {
+		return nil, err
+	}
 	f.epoch++
 	out := make([]dcs.Member, len(f.members))
 	copy(out, f.members)
