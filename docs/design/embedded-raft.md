@@ -37,6 +37,13 @@ holder is again the only node that can hold an unrecorded history, and set rule 
 (§6.4). Scenario 16 runs 6-7 and controls M19-M20 test it. `RecloneDone` also needs the
 flag's set index below `g`, and hold now reads the startup process's wait event instead of
 "replay stopped advancing".
+Round 12 (reviews of `48df325`): source rule 2 is enforced by the follower's operator, but
+PostgreSQL's walreceiver keeps reconnecting with the last `primary_conninfo` written even while
+that operator is paused (rev-b B3'). Source rule 4 therefore enforces the rule at the source:
+a promoted node admits no replication connection until its own operator has applied the sync-key
+write, and only that operator's next `configure` opens it (§6.4). The PostgreSQL behaviours this
+relies on are now cited from source, not recall (R19, R20). Scenario 16 run 8 and control M21
+test it; the TLA+ model gains a `Reconnect` action that is independent of the operator.
 
 ## Context
 
@@ -484,7 +491,13 @@ entrypoint, before PostgreSQL starts in ANY mode:
        at 018b9d5): it polls pg_is_in_recovery() over the local socket every second and, the
        first time it reads false (the node was promoted by its own operator, §6.4), installs
        the normal pg_hba.conf, runs pg_reload_conf() and exits. It reads nothing from weft,
-       because a running guest receives no property (above).
+       because a running guest receives no property (above). The normal pg_hba.conf has **no
+       replication entry** of its own (round 12, rev-b B3' at 48df325): its only replication
+       line is `include_if_exists pg_hba_replication.conf` (`hba.c:869`), a file that only the
+       holder's operator writes, after its sync-key write (§6.4 source rule 4). So the watcher
+       opens the node to clients, never to standbys.
+     every mode, before step 4: delete $PGDATA/pg_hba_replication.conf (unlink, fsync the
+       directory), so no node starts with replication admitted, whatever role it held before.
   3. write {clusterID, epoch} to the local file (write temp, fsync, rename, fsync directory)
   4. start PostgreSQL (standby.signal present from -R or from hold)
   5. report the result (below)
@@ -1145,8 +1158,16 @@ known LSN. Without the rule below this is a permanent outage.
        write;
     2. a follower's operator writes a `primary_conninfo` naming a holder only after a
        ReadIndex read (F3) shows that holder's current key `historyRecorded`, and while the
-       current key is not, it writes an empty `primary_conninfo` instead of re-pointing
-       (this replaces `main`'s unconditional nudge at `reconcile.go:396-399`). A stale read
+       current key is not, **or when the ReadIndex read fails** (round 12, rev-b), it writes an
+       empty `primary_conninfo` instead of re-pointing. This replaces both places where `main`
+       points a node at the holder (`reconcile.go:393-399`, rev-a N1 at 48df325): the
+       split-brain branch, `Demote(ctx, snap.Leader.ConnURI)` at 395, and the replica nudge at
+       396-399. An empty value does stop streaming, as opened in the source (R20): a changed
+       `primary_conninfo` makes the startup process request a walreceiver restart while it
+       streams (`xlogrecovery.c:4425-4433`), the walreceiver is shut down (3850-3852), it is
+       launched again only if `primary_conninfo` is non-empty (3875-3876), and without one the
+       server only polls `pg_wal` (1090-1097). This acts only while the follower's operator
+       runs; a paused operator writes nothing, which source rule 4 covers. A stale read
        is harmless: `historyRecorded` never goes back to false for a key, and once a
        timeline is in the sync key the next promotion lands one timeline higher (above), so
        a node that streamed more of a recorded timeline than the next primary kept has a
@@ -1155,17 +1176,58 @@ known LSN. Without the rule below this is a permanent outage.
     3. so the holder's first active pass writes the sync key before any node can stream from
        it; `main` already orders the leader's pass that way (the sync-key write at
        `reconcile.go:256-268` precedes `configure`). Until that write H has no streaming
-       standby, so under `synchronous_standby_names = 'ANY 1 (...)'` it acknowledges no
-       commit: a key that ends unrecorded has lost nothing acknowledged.
+       standby (rule 4), so under `synchronous_standby_names = 'ANY 1 (...)'` it acknowledges no
+       commit: a key that ends unrecorded has lost nothing acknowledged;
+    4. *enforcement at the source* (round 12, rev-b B3' at 48df325). Rules 1-2 are checks made
+       by an operator, but the walreceiver of a standby whose operator is paused or cut off
+       from Raft keeps reconnecting with the last `primary_conninfo` written (a lost
+       connection marks the source failed, `xlogrecovery.c:3912-3915`, and the standby loop
+       comes back to streaming and requests a walreceiver again, 3640-3670), so a standby that pointed at H
+       under a recorded key K1 would reconnect to H after H is promoted again under K2 and
+       copy the unrecorded T+2. The holder itself therefore refuses replication until the
+       history is recorded: a node's replication admission is the file
+       `pg_hba_replication.conf`, included by the normal `pg_hba.conf` (P1); the entrypoint
+       deletes it at every start, so no node starts admitting replication; on the standby
+       path, the promoting operator also truncates it and runs `pg_reload_conf()` before
+       `pg_promote`, after setting `synchronous_standby_names` (`reconcile.go:477-488`); and
+       the only writer of a non-empty file is the holder's own operator, in the first
+       `configure` after the apply of the sync-key write that makes its key `historyRecorded`
+       (written with `COPY ... TO`, which needs `pg_write_server_files`, `copy.c:103`, then
+       `pg_reload_conf()`). `pg_hba.conf` is consulted when a connection authenticates, so a
+       walreceiver that reconnects to H in the window is refused and retries. This holds
+       whether H leaves `hold` or leaves standby mode, and whatever any follower's operator
+       is doing. If K2 ends unrecorded, no standby holds T+2 or its `.history`; that matters
+       because a walreceiver fetches only the history files it lacks
+       (`walreceiver.c:419-429` calls the fetch on every connection, and 825-860 skip a
+       timeline whose file exists), so a T+2 `.history` copied from H would be kept when the
+       standby later streams from a C that promoted onto its own T+2. In the window
+       `synchronous_standby_names` is non-empty, so commits block rather than going
+       asynchronous.
+    *Is a K1-era `synchronous_standby_names` a C2 risk?* (rev-b B3' at 48df325) No.
+    `ALTER SYSTEM` values live in `postgresql.auto.conf`, written only by
+    `AlterSystemSetConfigFile` (`guc.c:4515` onward) and read at configuration load
+    (`guc.c:309-334`); the end of recovery removes only `standby.signal` and
+    `recovery.signal` (`xlog.c:6676-6680`), and neither `xlog.c` nor `xlogrecovery.c` names
+    that file (R20), so a value survives `pg_promote`. But `main` rewrites it before every promotion, to
+    `without(st.Members, self)` or to a strict placeholder when there is no key
+    (`reconcile.go:477-488`), so the promoted node runs with K2's value, not K1's. And no
+    standby can acknowledge under it before the sync-key write: every member is fenced before
+    `pg_promote` (`toFence = livePeers(snap)`, `reconcile.go:453-465`, and `livePeers` returns
+    every member but self, 731-739, on both the standby path and the `hold` path, §6.4
+    "Then"), and with rule 4 a non-member cannot connect either.
     A node in `hold` serves no replication either: its hold `pg_hba.conf` admits only the
-    monitoring role (P1).
+    monitoring role (P1), and once its watcher installs the normal `pg_hba.conf` it still
+    admits no replication until rule 4's write (round 12: the previous wording, "the watcher
+    installs the normal pg_hba.conf", was false for replication, rev-b B3').
   - *Every path that can transfer a history, re-checked* (rev-a N1 at `748ba87`): promotion
     (only under a key, set rule 1); streaming from a holder (source rule 2); `Restart` with
     `standby` (rewind onto the source) and with `reclone` (copy of the source) (source rule
     1); streaming from a node that is not the holder (cascading): followers point only at
     the holder, and a stopped or `hold` node serves none; a WAL archive: this design
     configures no `restore_command`, so none (adding one would add a transfer path and needs
-    the same rule); `Migrate` copies the Phase 1 cluster's data, whose history the
+    the same rule); a standby cloned or pointed by hand, outside the operator, is out of
+    scope (rev-a N2 at 48df325), though rule 4 still refuses it replication in the window;
+    `Migrate` copies the Phase 1 cluster's data, whose history the
     migration's first sync key records; §7.1 `adoptFrom` and restores keep their own
     residuals. A `RecloneDone` can therefore clear a flag only on data copied from a
     recorded history.
@@ -1202,8 +1264,9 @@ known LSN. Without the rule below this is a permanent outage.
   against C and asserts C5 on H, and also injects one "aside-full" refusal first (B2); run 5
   checks the `Campaign` guard (D3); scenario 16 run 5 partitions an active holder between
   `Activate` and its sync-key write (B1); run 6 lets a same-DC non-member standby try to follow
-  the holder inside that window (round-10 B3) and run 7 lets the holder try a `Restart` inside it
-  (round-10 D4). Negative controls M15 to M20 remove each half (§8.1).
+  the holder inside that window (round-10 B3), run 7 lets the holder try a `Restart` inside it
+  (round-10 D4), and run 8 lets a standby whose operator is paused reconnect to a re-promoted
+  holder inside it (round-11 B3'). Negative controls M15 to M21 remove each half (§8.1).
 - *Dropping `lastHolder` from the gate automatically* (rev-a refinement at 018b9d5). When a live
   member other than `lastHolder` announces the timeline of `lastHolder`'s CAS and an LSN at or
   above its `lsn`, that member holds every commit `lastHolder` could have acknowledged before its
@@ -1578,6 +1641,7 @@ is a gate failure, and so is a checker with no row that turns it red:
 | M18 | §6.4 `reclone` flag, clear rule: cleared by the apply of `Restart(node, reclone, …)` (round 9's rule, rev-b B2 at 00a32e6) | scenario 15h run 4 with its injected "aside-full" refusal | C5 on H (the refused reclone leaves the forked data, the flag is already clear, and the next `Restart(H, standby)` is accepted) |
 | M19 | §6.4 source rule 2 dropped: a follower re-points `primary_conninfo` at a holder whose key is not `historyRecorded` (round 10's `stepAsFollower` nudge, rev-b B3 at 748ba87) | scenario 16 run 6 | C5 on A (A streamed H's unrecorded T+1, carries no flag, and with `sp_C = sp_H` follows C on a history that is not a prefix of C's) |
 | M20 | §6.4 source rule 1 dropped: `Restart(node, standby\|reclone, keyToken)` accepted before the key is `historyRecorded` (round 10's rule, rev-a D4 at 748ba87) | scenario 16 run 7 | C5 on S (S was restarted or recloned from H's unrecorded T+1, its flag is clear, and the later `Restart(S, standby)` from C with `sp_C = sp_H` is accepted and pg_rewind reports "no rewind required") |
+| M21 | §6.4 source rule 4 dropped: the `hold` watcher (and the standby path) leave replication admitted from promotion on, before the sync-key write (round 11's watcher, rev-b B3' at 48df325) | scenario 16 run 8 | C5 on A (A's walreceiver, its operator paused, reconnected to H, copied the unrecorded T+2 and its `.history`, and keeps that file when it streams from C's T+2) |
 
 M4, why that clause and why S3 does not mask it (rev-b B2 at 8ee6131). After the crash A holds
 entries 3 and 4 on disk with commit = 2, so it applies only up to 2 and counts votes against
@@ -1605,16 +1669,23 @@ abstracted as a linearizable log:
   rev-a D3 at `00a32e6`: without it TLC orders two forks with the same timeline number by LSN
   alone and cannot see D3); per operator `pc` and its local snapshot of the applied state; the
   shared `leaderKey` (holder, token, state, `historyRecorded`), `syncKey` with its ack set, the
-  per-node `reclone` flag with its `recloneSetIndex`, per node `upstream` (the node it streams
-  from, or none), the directives. An acknowledged commit is identified by its
+  per-node `reclone` flag with its `recloneSetIndex`, per node `upstream` (the node its last
+  written `primary_conninfo` names, or none), per node `replOpen` (round 12: its
+  `pg_hba_replication.conf` is non-empty), the directives. An acknowledged commit is identified by its
   `history` prefix and LSN, so "no lost acknowledged commit" compares histories, not numbers;
 - actions: fence, confirm stop, fresh re-check, gate, CAS, promote, `Activate`, renew, expiry,
   `Ack`, `Restart` (with the preconditions of the vm-record table, §6.4, including source
   rule 1: enabled only when the current leader key is `historyRecorded`; the restarted node
-  copies its source's `history`), `Follow(node)` (source rule 2, round 11: a running standby,
-  member or not, sets `upstream` to the key holder and adopts the holder's `history` from then
-  on, enabled only when that key is `historyRecorded`; without a recorded key it sets
-  `upstream` to none), `RecloneDone` (enabled only if `recloneSetIndex[node] < generation`),
+  copies its source's `history`), `Follow(node)` (source rule 2, an operator step: a running
+  standby's operator, member or not, sets `upstream` to the key holder only when that key is
+  `historyRecorded`, and to none when it is not or the read fails; it moves no WAL),
+  `Reconnect(node)` (round 12, rev-b B3': PostgreSQL's walreceiver, an action of the node and
+  not of its operator, so it stays enabled while the operator's `pc` is paused or partitioned:
+  a running standby adopts `upstream`'s `history` and LSN, enabled only while `upstream` is
+  running, `pgRole[upstream] = primary` and `replOpen[upstream]`), `OpenReplication` (source
+  rule 4: sets `replOpen[self]`, enabled only for the holder's operator after the apply of its
+  own `historyRecorded` write; every start and every promotion set `replOpen` to FALSE),
+  `RecloneDone` (enabled only if `recloneSetIndex[node] < generation`),
   `RestartGrant`,
   `Fenced`, `GrantDone` (`booted`, `failed`, and a late `booted`, accepted only if
   `index > generation`), the `reclone` flag (set when any key ends without `historyRecorded`
@@ -1647,8 +1718,8 @@ abstracted as a linearizable log:
   model does not claim C1 over a node a human evicted; and a liveness property under weak fairness of every live operator's
   actions: if every member's operator is alive and no further fault occurs, eventually one node
   is primary;
-- the TLA+ counterparts of M1, M3, M5, M6, M10 to M20 must each yield a TLC counterexample
-  (for M10, M11, M12, M13 and M14, a lasso violating the liveness property; for M15 to M20,
+- the TLA+ counterparts of M1, M3, M5, M6, M10 to M21 must each yield a TLC counterexample
+  (for M10, M11, M12, M13 and M14, a lasso violating the liveness property; for M15 to M21,
   a trace violating "no lost acknowledged commit" or the C5 clause that a standby's
   `history` is a prefix of its source's). The liveness property's fairness excludes the
   unconfirmable-stop action from being taken for ever, since a stop that can never be
@@ -1835,7 +1906,8 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     and reports "no rewind required", and C5 on H must go red.
     A sixth run (rev-b B3 at 748ba87): member P in DC1, member H and the non-member standby
     A in DC2, member C in DC3 (A is in H's DC, so it follows through `stepAsFollower`,
-    `reconcile.go:396-399` on `main`, not through `offDCStandbys`, 799-812); P primary on T,
+    `reconcile.go:393-399` on `main`, either branch: the split-brain `Demote` at 395 or the
+    nudge at 396-399, rev-a N1 at 48df325; not through `offDCStandbys`, 799-812); P primary on T,
     A streaming from P. P's VM is lost; H wins the key, promotes T→T+1 at `sp_H` and commits `Activate`, and the harness
     holds H's sync-key write. A's operator reads the leader key by ReadIndex (source rule 2),
     finds it not `historyRecorded`, writes an empty `primary_conninfo`, and A stays on T without
@@ -1856,6 +1928,21 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     later `Restart(S,
     standby, tokenC)` is accepted, pg_rewind sees equal timeline IDs and reports "no rewind
     required", and C5 on S must go red.
+    An eighth run (rev-b B3' at 48df325): as the sixth, but the harness lets H write the sync
+    key, so H's key K1 is `historyRecorded`, H opens replication (source rule 4), and A's
+    operator points A at H; A streams H's T+1. The harness then pauses A's operator and keeps
+    it paused to the end of the attack. H's VM is lost and K1 ends; H's VM comes back in
+    `hold` under a grant, H wins K2 (fencing every member, not A), promotes T+1→T+2 at `sp2`
+    and commits `Activate`, and the harness holds H's sync-key write, then partitions H from
+    the DCS, so K2 expires unrecorded and `reclone[H]` is set. Throughout, A's walreceiver
+    retries H with the conninfo written under K1; H's `pg_hba.conf` has no replication entry,
+    so every attempt is refused and A stays on T+1 without H's T+2 `.history`. C covers H,
+    promotes T+1→T+2 at `sp2' = sp2` (C has no T+2 history file) and writes the sync key.
+    The harness resumes A's operator, which reads C's key as `historyRecorded` and points A
+    at C; C5 must hold on A. With M21 (the watcher installs a `pg_hba.conf` that admits
+    replication, as round 11 did) A's walreceiver reconnects to H right after the promotion,
+    fetches H's T+2 `.history` and WAL, keeps that file when it later streams from C
+    (`walreceiver.c:825-860`), and C5 on A must go red.
 17. **Two failovers in a row, no grant between** (§6.4 vm records; rev-a D1 at 6e6edff).
     Members `{A, B, C}`, A primary. A's VM is lost (scenario 16 path); B fences the old primary
     and its live peer C at the peer-fence step and promotes; A and C come back as standbys
@@ -1898,6 +1985,7 @@ Opened for this document. Line numbers refer to the local `.txt` extractions.
 | R17 | `weft-proto` v0.14.0, `weft.proto` (lines 271-285 `StartVMRequest`, 290 `StopVMRequest`, 1590-1591 `SetVMProperty`, 2465-2499 `VMProperty` and `guest_readable`, 2495-2498 its read semantics) and `guest.proto` (42, 161-171, 192-199: property delivery to the guest) | the channel used by prerequisite P1 |
 | R18 | PostgreSQL source, `src/bin/pg_rewind/pg_rewind.c` at commit `a775ff711a0ce9efaa405f9a7d92c6f49d3413f8` (opened by the author, round 9) | l.367-368 and 371-372: each side's timeline ID is `Max(minRecoveryPointTLI, checkPointCopy.ThisTimeLineID)`; l.380-385: equal IDs log "source and target cluster are on the same timeline" and set `rewind_needed = false`; l.396-401: histories and `findCommonAncestorTimeline` only in the other branch; l.462-469: no rewind needed logs "no rewind required", writes the recovery configuration when asked, and exits 0. `findCommonAncestorTimeline` itself (l.1058-1092) was not opened and is not cited |
 | R19 | PostgreSQL source at commit `a775ff711a0ce9efaa405f9a7d92c6f49d3413f8`, `src/backend/access/transam/xlogrecovery.c` and `src/backend/utils/activity/wait_event_names.txt` (opened by the author with `git show`, round 11) | `xlogrecovery.c` l.3640-3670: archive and `pg_wal` fail, then in standby mode the source becomes streaming with a walreceiver requested; 3725-3732: re-scan for the latest timeline; 3742-3761: the sleep with `WAIT_EVENT_RECOVERY_RETRIEVE_RETRY_INTERVAL`, entered only if the last failure is within `wal_retrieve_retry_interval` (3743-3744); `wait_event_names.txt` l.187: its description, "Waiting during recovery when WAL data is not available from any source" |
+| R20 | PostgreSQL source at the same commit `a775ff7…` (opened by the author with `git show` and `git grep`, round 12) | `xlogrecovery.c` l.1090-1097: standby mode with neither `primary_conninfo` nor `restore_command` only warns and polls `pg_wal`; 3850-3852: a pending walreceiver restart shuts the walreceiver down; 3875-3876: a walreceiver is launched only if `primary_conninfo` is non-empty; 3912-3915: a walreceiver that is not streaming marks the source failed; 4425-4433: a changed `primary_conninfo` requests the restart while streaming. `walreceiver.c` l.419-429: `WalRcvFetchTimeLineHistoryFiles` on every connection; 825-860: it fetches a timeline's history only if `tli != 1` and the file does not exist. `xlog.c` l.6676-6680: the end of recovery unlinks only `standby.signal` and `recovery.signal`; neither `xlog.c` nor `xlogrecovery.c` names `PG_AUTOCONF_FILENAME` (grep of both files); `guc.c` does (309-334, the parse at configuration load; 4515 onward, `AlterSystemSetConfigFile`). `hba.c` l.869: the `include_if_exists` record. `copy.c` l.103: `COPY ... TO` a file needs the privileges of `pg_write_server_files` |
 
 ## Sources not opened
 
