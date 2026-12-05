@@ -29,6 +29,13 @@ visible:
 - Metric `weft_ha_postgresql_sync_commit_overrides` (gauge) counts roles and
   databases that lower `synchronous_commit` below `on`.
 
+## [v0.3.0 – v0.6.0] — entries not split per tag
+
+These entries were written under one Unreleased heading while v0.3.0 to v0.5.0
+were tagged without sections, so they cannot be attributed to one tag. The
+health vocabulary, session rebuild and metrics wiring entries at the end are in
+v0.3.0; RPO 0 (5/5) is v0.6.0.
+
 ### Changed
 
 - `isMostAdvanced` now refuses to promote while any
