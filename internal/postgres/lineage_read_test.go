@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,7 +47,7 @@ func (p geomPool) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 }
 
 // noWAL is a scan that finds no WAL of the parent timeline.
-func noWAL(string, uint32, uint64, walGeom) (bool, error) { return false, nil }
+func noWAL(string, uint32, []uint32, uint64, walGeom) (bool, error) { return false, nil }
 
 func TestReadLineage_RefusesAnUnusableGeometry(t *testing.T) {
 	dd := t.TempDir()
@@ -70,21 +71,20 @@ func TestReadLineage_RefusesAnUnusableGeometry(t *testing.T) {
 		{"block not a power of two", fakeRow{val: "16777216 8000"}, "unusable"},
 		{"segment smaller than block", fakeRow{val: "0 8192"}, "unusable"},
 	} {
-		l, err := readLineage(context.Background(), geomPool{tc.geom}, dd, 3)
+		l, err := readLineage(context.Background(), geomPool{tc.geom}, dd, 3, nil)
 		if err == nil || l != nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: lineage = %+v, err = %v; want an error containing %q", tc.name, l, err, tc.want)
 		}
 	}
-	l, err := readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192"}}, dd, 3)
+	l, err := readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192"}}, dd, 3, nil)
 	if err != nil || l.Geom != (walGeom{Seg: 16 << 20, Blk: 8192}) || l.Dir != filepath.Join(dd, "pg_wal") {
 		t.Errorf("good geometry: %+v, %v", l, err)
 	}
 }
 
 // readLineage refuses, with an error, everything it cannot read in full: a
-// missing, unreadable, oversize or malformed history file, and an end of WAL
-// the server did not give or that is not a number. A refusal leaves the member
-// not fresh, so every one of them is asserted here by itself.
+// missing, unreadable, oversize or malformed history file. A refusal leaves the
+// member not fresh, so every one of them is asserted here by itself.
 func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
 	const good = "2\t0/5000000\tno recovery target specified\n"
 	for _, tc := range []struct {
@@ -93,16 +93,14 @@ func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
 		pool  fakePool
 		want  string // substring of the error; "" = success
 	}{
-		{"ok", func(p string) error { return os.WriteFile(p, []byte(good), 0o600) }, fakePool{fakeRow{val: "100"}}, ""},
-		{"missing file", func(string) error { return nil }, fakePool{fakeRow{val: "100"}}, "no such file"},
-		{"unreadable file (a directory)", func(p string) error { return os.Mkdir(p, 0o700) }, fakePool{fakeRow{val: "100"}}, "read history"},
-		{"oversize file", func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("#", historyMaxBytes+1)), 0o600) }, fakePool{fakeRow{val: "100"}}, "larger than"},
+		{"ok", func(p string) error { return os.WriteFile(p, []byte(good), 0o600) }, fakePool{}, ""},
+		{"missing file", func(string) error { return nil }, fakePool{}, "no such file"},
+		{"unreadable file (a directory)", func(p string) error { return os.Mkdir(p, 0o700) }, fakePool{}, "read history"},
+		{"oversize file", func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("#", historyMaxBytes+1)), 0o600) }, fakePool{}, "larger than"},
 		{"exactly at the bound", func(p string) error {
 			return os.WriteFile(p, []byte(good+strings.Repeat("#", historyMaxBytes-len(good))), 0o600)
-		}, fakePool{fakeRow{val: "100"}}, ""},
-		{"malformed file", func(p string) error { return os.WriteFile(p, []byte("junk\n"), 0o600) }, fakePool{fakeRow{val: "100"}}, "syntax error"},
-		{"server error", func(p string) error { return os.WriteFile(p, []byte(good), 0o600) }, fakePool{fakeRow{err: errors.New("down")}}, "read end of WAL"},
-		{"end not a number", func(p string) error { return os.WriteFile(p, []byte(good), 0o600) }, fakePool{fakeRow{val: "x"}}, "end of WAL"},
+		}, fakePool{}, ""},
+		{"malformed file", func(p string) error { return os.WriteFile(p, []byte("junk\n"), 0o600) }, fakePool{}, "syntax error"},
 	} {
 		dd := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
@@ -111,10 +109,10 @@ func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
 		if err := tc.setup(filepath.Join(dd, "pg_wal", "00000003.history")); err != nil {
 			t.Fatal(err)
 		}
-		l, err := readLineage(context.Background(), tc.pool, dd, 3)
+		l, err := readLineage(context.Background(), tc.pool, dd, 3, nil)
 		if tc.want == "" {
-			if err != nil || l == nil || l.End != 100 || l.Switch[2] != 0x5000000 {
-				t.Errorf("%s: lineage = %+v, %v; want end 100, switch[2] 0x5000000", tc.name, l, err)
+			if err != nil || l == nil || l.Max != 3 || l.Switch[2] != 0x5000000 {
+				t.Errorf("%s: lineage = %+v, %v; want max 3, switch[2] 0x5000000", tc.name, l, err)
 			}
 			continue
 		}
@@ -124,44 +122,151 @@ func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
 	}
 }
 
-// admits is false for a zero lineage and for an unknown end, true only at or
-// before the switch point, and only when the scan of pg_wal finds no WAL.
+// admits rests on the scan of pg_wal alone: false for a zero lineage and an
+// unknown parent, false when the scan finds WAL, true when it finds none.
 func TestLineageAdmits_Table(t *testing.T) {
 	sw := map[uint32]uint64{2: 50}
 	if (lineage{}).admits(2) {
 		t.Error("zero lineage admitted")
 	}
-	if (lineage{Switch: sw, scan: noWAL}).admits(2) {
-		t.Error("unknown end admitted")
+	if !(lineage{Switch: sw, scan: noWAL}).admits(2) {
+		t.Error("no WAL past the switch point refused")
 	}
-	if !(lineage{Switch: sw, End: 50, scan: noWAL}).admits(2) {
-		t.Error("end at the switch point refused")
-	}
-	if (lineage{Switch: sw, End: 51, scan: noWAL}).admits(2) {
-		t.Error("end past the switch point admitted")
-	}
-	if (lineage{Switch: sw, End: 40, scan: noWAL}).admits(3) {
+	if (lineage{Switch: sw, scan: noWAL}).admits(3) {
 		t.Error("unknown parent admitted")
 	}
 	var got [3]uint64
-	l := lineage{Switch: sw, End: 40, Dir: "d", Geom: walGeom{Seg: 1 << 20, Blk: 8192}, scan: func(d string, tli uint32, s uint64, g walGeom) (bool, error) {
+	var gotDesc []uint32
+	l := lineage{Switch: sw, Max: 4, Dir: "d", Geom: walGeom{Seg: 1 << 20, Blk: 8192}, scan: func(d string, tli uint32, desc []uint32, s uint64, g walGeom) (bool, error) {
 		if d != "d" || g.Seg != 1<<20 {
 			t.Errorf("scan got dir %q geometry %+v", d, g)
 		}
 		got = [3]uint64{uint64(tli), s, 1}
+		gotDesc = desc
 		return true, nil
 	}}
 	if l.admits(2) {
-		t.Error("WAL on the parent timeline at or past S was admitted")
+		t.Error("WAL past S was admitted")
 	}
 	if got != [3]uint64{2, 50, 1} {
 		t.Errorf("scan called with %v", got)
 	}
-	l.scan = func(string, uint32, uint64, walGeom) (bool, error) { return false, errors.New("unreadable") }
+	if len(gotDesc) != 1 || gotDesc[0] != 4 {
+		t.Errorf("descendants = %v, want [4]", gotDesc)
+	}
+	l.scan = func(string, uint32, []uint32, uint64, walGeom) (bool, error) { return false, errors.New("unreadable") }
 	if l.admits(2) {
 		t.Error("an undecidable scan was admitted")
 	}
-	if (lineage{Switch: sw, End: 40}).admits(2) {
+	if (lineage{Switch: sw}).admits(2) {
 		t.Error("the default scan, on no directory, admitted")
+	}
+}
+
+func TestLineageDescendants(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		l    lineage
+		t    uint32
+		want []uint32
+	}{
+		{"history parents above T, then M", lineage{Switch: map[uint32]uint64{2: 10, 3: 20, 5: 30}, Max: 7}, 2, []uint32{3, 5, 7}},
+		{"M already a parent", lineage{Switch: map[uint32]uint64{2: 10, 3: 20}, Max: 3}, 2, []uint32{3}},
+		{"M equal to T adds nothing", lineage{Switch: map[uint32]uint64{2: 10}, Max: 2}, 2, nil},
+		{"parents at or below T excluded", lineage{Switch: map[uint32]uint64{1: 5, 2: 10, 3: 20}, Max: 4}, 3, []uint32{4}},
+		{"M below T adds nothing", lineage{Switch: map[uint32]uint64{2: 10}, Max: 1}, 2, nil},
+	} {
+		got := tc.l.descendants(tc.t)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	}
+}
+
+// A scan that cannot reach a verdict leaves the member not fresh AND raises an
+// ERROR alert on the controller logger; a clean verdict raises none.
+func TestLineageAdmits_AlertsWhenTheWALCannotBeRead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scan  func(string, uint32, []uint32, uint64, walGeom) (bool, error)
+		admit bool
+		alert bool
+	}{
+		{"cannot read", func(string, uint32, []uint32, uint64, walGeom) (bool, error) { return false, errWalShort }, false, true},
+		{"holds WAL", func(string, uint32, []uint32, uint64, walGeom) (bool, error) { return true, nil }, false, false},
+		{"no WAL", noWAL, true, false},
+	} {
+		var buf strings.Builder
+		log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		l := lineage{Switch: map[uint32]uint64{2: 50}, Log: log, scan: tc.scan}
+		if got := l.admits(2); got != tc.admit {
+			t.Errorf("%s: admits = %v", tc.name, got)
+		}
+		out := buf.String()
+		if has := strings.Contains(out, "level=ERROR"); has != tc.alert {
+			t.Errorf("%s: alert = %v, log %q", tc.name, has, out)
+		}
+		if tc.alert && !strings.Contains(out, "timeline=2") {
+			t.Errorf("%s: the alert does not name the timeline: %q", tc.name, out)
+		}
+	}
+}
+
+// Each cause of "cannot read", through the real scan on crafted files, is not
+// fresh and raises the alert.
+func TestLineageAdmits_EachCannotReadCauseAlerts(t *testing.T) {
+	const s = segS*(1<<20) + endOff
+	g := testGeom
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+	}{
+		{"short file at S", func(t *testing.T, dir string) {
+			writeSeg(t, dir, walFileName(tlT, segS, g.Seg), make([]byte, 10))
+		}},
+		{"short file past S", func(t *testing.T, dir string) {
+			writeSeg(t, dir, walFileName(tlT, segS+1, g.Seg), make([]byte, 10))
+		}},
+		{"record cut by the file end", func(t *testing.T, dir string) {
+			x := twoRecs(tlT, segS)
+			x.rec(3000)
+			writeSeg(t, dir, walFileName(tlT, segS, g.Seg), x.bytes()[:2000])
+		}},
+		{"unresolvable leading continuation", func(t *testing.T, dir string) {
+			x := newSeg(g, tlT, segS)
+			x.pageHdr(0, xlpFirstContrec, 5000)
+			put(t, dir, tlT, x, "")
+		}},
+		{"directory named as a segment", func(t *testing.T, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, walFileName(tlT, segS+1, g.Seg)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		dir := t.TempDir()
+		tc.setup(t, dir)
+		var buf strings.Builder
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		l := lineage{Switch: map[uint32]uint64{tlT: s}, Max: 3, Dir: dir, Geom: g, Log: log}
+		if l.admits(tlT) {
+			t.Errorf("%s: admitted", tc.name)
+		}
+		if !strings.Contains(buf.String(), "level=ERROR") {
+			t.Errorf("%s: no alert: %q", tc.name, buf.String())
+		}
+	}
+	// And the same lineage over a clean directory admits without an alert.
+	dir := t.TempDir()
+	put(t, dir, tlT, twoRecs(tlT, segS), "")
+	var buf strings.Builder
+	l := lineage{Switch: map[uint32]uint64{tlT: s}, Max: 3, Dir: dir, Geom: g, Log: slog.New(slog.NewTextHandler(&buf, nil))}
+	if !l.admits(tlT) || buf.Len() != 0 {
+		t.Errorf("clean directory: admitted false or alert %q", buf.String())
 	}
 }

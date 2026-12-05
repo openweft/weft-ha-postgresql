@@ -143,18 +143,15 @@ func TestTimeline_CachedValueDroppedOnRestoreUnderRunningAgent(t *testing.T) {
 	}
 }
 
-// admits must refuse, not panic, on a zero lineage and on an unknown end.
-func TestLineage_AdmitsZeroAndUnknownEnd(t *testing.T) {
+// admits must refuse, not panic, on a zero lineage and on an unknown parent.
+func TestLineage_AdmitsZeroAndUnknownParent(t *testing.T) {
 	if (lineage{}).admits(2) {
 		t.Error("a zero lineage admitted a timeline")
 	}
-	if (lineage{Switch: map[uint32]uint64{2: 100}, scan: noWAL}).admits(2) {
-		t.Error("an unknown end of WAL (0) admitted a timeline")
+	if (lineage{Switch: map[uint32]uint64{2: 100}, scan: noWAL}).admits(3) {
+		t.Error("a timeline that is not a parent in the history was admitted")
 	}
-	if !(lineage{Switch: map[uint32]uint64{2: 100}, End: 100, scan: noWAL}).admits(2) {
-		t.Error("an end at the switch point was refused")
-	}
-	if (lineage{Switch: map[uint32]uint64{2: 100}, End: 101, scan: noWAL}).admits(2) {
-		t.Error("an end past the switch point was admitted")
+	if !(lineage{Switch: map[uint32]uint64{2: 100}, scan: noWAL}).admits(2) {
+		t.Error("a parent whose files hold no WAL past S was refused")
 	}
 }

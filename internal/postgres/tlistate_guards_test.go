@@ -504,12 +504,15 @@ func TestParseHistory(t *testing.T) {
 	}
 }
 
-// A member is admitted on T only while its end of WAL is at or before the switch
-// point the higher timeline's history records for T; past it, or with nothing
-// known, it is refused.
+// A member is admitted on T only while the files of pg_wal hold no valid WAL
+// past the switch point the higher timeline's history records for T; with WAL
+// there, with a scan that cannot decide, or with nothing known, it is refused.
 func TestLowerBound_AncestorTimelineAdmission(t *testing.T) {
-	mk := func(end uint64, sw map[uint32]uint64) controlFacts {
-		return controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2, WaldirMaxTLI: 3, Lineage: lineage{Switch: sw, End: end, scan: noWAL}}
+	mk := func(sw map[uint32]uint64) controlFacts {
+		return controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2, WaldirMaxTLI: 3, Lineage: lineage{Switch: sw, scan: noWAL}}
+	}
+	scanning := func(holds bool, err error) controlFacts {
+		return controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2, WaldirMaxTLI: 3, Lineage: lineage{Switch: map[uint32]uint64{2: 50}, scan: func(string, uint32, []uint32, uint64, walGeom) (bool, error) { return holds, err }}}
 	}
 	for _, tc := range []struct {
 		name  string
@@ -517,15 +520,13 @@ func TestLowerBound_AncestorTimelineAdmission(t *testing.T) {
 		tli   uint32
 		ok    bool
 	}{
-		{"end before the switch point", mk(40, map[uint32]uint64{2: 50}), 2, true},
-		{"end exactly at the switch point", mk(50, map[uint32]uint64{2: 50}), 2, true},
-		{"end past the switch point", mk(51, map[uint32]uint64{2: 50}), 2, false},
-		{"end unknown", mk(0, map[uint32]uint64{2: 50}), 2, false},
-		{"T is not a parent in the history", mk(40, map[uint32]uint64{1: 50}), 2, false},
+		{"no WAL past the switch point", mk(map[uint32]uint64{2: 50}), 2, true},
+		{"T is not a parent in the history", mk(map[uint32]uint64{1: 50}), 2, false},
 		{"no lineage", controlFacts{SystemID: ctlSysID, CheckpointTLI: 2, WaldirMaxTLI: 3}, 2, false},
-		{"still refused below the checkpoint", controlFacts{CheckpointTLI: 3, WaldirMaxTLI: 4, Lineage: lineage{Switch: map[uint32]uint64{2: 50}, End: 1, scan: noWAL}}, 2, false},
-		{"WAL of T at or after the switch point", controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2, WaldirMaxTLI: 3, Lineage: lineage{Switch: map[uint32]uint64{2: 50}, End: 40, scan: func(string, uint32, uint64, walGeom) (bool, error) { return true, nil }}}, 2, false},
-		{"the highest timeline needs no proof", mk(99, nil), 3, true},
+		{"still refused below the checkpoint", controlFacts{CheckpointTLI: 3, WaldirMaxTLI: 4, Lineage: lineage{Switch: map[uint32]uint64{2: 50}, scan: noWAL}}, 2, false},
+		{"WAL past the switch point", scanning(true, nil), 2, false},
+		{"a scan that cannot decide", scanning(false, errWalShort), 2, false},
+		{"the highest timeline needs no proof", mk(nil), 3, true},
 	} {
 		if err := tc.facts.lowerBound(tc.tli); (err == nil) != tc.ok {
 			t.Errorf("%s: lowerBound(%d) = %v; want ok=%v", tc.name, tc.tli, err, tc.ok)
@@ -533,33 +534,34 @@ func TestLowerBound_AncestorTimelineAdmission(t *testing.T) {
 	}
 }
 
-// End to end: the history file is read from pg_wal under the data directory and
-// the end of WAL from the server. A segment on T+1 without its history file stays
-// refused. A file of T past S in pg_wal refuses the member although its received
-// and replayed positions are before S.
+// End to end: the history file and the WAL files are read from pg_wal under the
+// data directory. A segment on T+1 without its history file stays refused. A
+// valid file of T (rule 1) or of T+1 (rule 0) past S refuses the member; S is
+// here at the start of segment 5, so segment 5 is already at or after S and
+// segment 4 is below it.
 func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t *testing.T) {
 	const history = "2\t0/5000000\tno recovery target specified\n"
 	for _, tc := range []struct {
 		name    string
-		history string // "" = no file
-		end     string
-		later   bool // a valid first page of segment 6 of timeline 2
+		history string      // "" = no file
+		files   [][2]uint64 // {timeline named, segment}: a valid first page of that timeline
 		want    uint32
 	}{
-		{"parent, end before S", history, "67108864", false, 2}, // 0x4000000 <= 0x5000000
-		{"parent, end past S", history, "100663296", false, 0},  // 0x6000000 > 0x5000000
-		{"end unknown", history, "0", false, 0},
-		{"segment on T+1 without T+1.history", "", "67108864", false, 0},
-		{"unreadable history", "garbage\n", "67108864", false, 0},
-		{"parent, end before S, WAL of T past S on disk", history, "67108864", true, 0},
+		{"parent, no WAL past S", history, nil, 2},
+		{"parent, a T file below S", history, [][2]uint64{{2, 4}}, 2},
+		{"parent, a T file at S", history, [][2]uint64{{2, 5}}, 0},
+		{"parent, a T file past S", history, [][2]uint64{{2, 6}}, 0},
+		{"parent, a T+1 file past S", history, [][2]uint64{{3, 6}}, 0},
+		{"segment on T+1 without T+1.history", "", nil, 0},
+		{"unreadable history", "garbage\n", nil, 0},
 	} {
 		dd := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if tc.later {
+		for _, f := range tc.files {
 			g := walGeom{Seg: 16 << 20, Blk: 8192}
-			if err := os.WriteFile(filepath.Join(dd, "pg_wal", walFileName(2, 6, g.Seg)), newSeg(g, 2, 6).bytes(), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dd, "pg_wal", walFileName(uint32(f[0]), f[1], g.Seg)), newSeg(g, uint32(f[0]), f[1]).bytes(), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -573,7 +575,6 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 			t.Fatal(err)
 		}
 		c := NewLocalController(startMockPostgres(t, []mockQuery{
-			{match: "weft-end-of-wal", colName: "e", colOID: 25, value: tc.end},
 			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: "16777216 8192"},
 			walGate("t"), ctlAnswer(ctlSysID, 100, 2, 2, 3),
 			{match: "data_directory", colName: "d", colOID: 25, value: dd},
@@ -586,23 +587,8 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 	}
 }
 
-// The end of WAL E compared with the switch point is the greater of the receive
-// and the replay position, and nothing derived from the NAMES of the files in
-// pg_wal: PostgreSQL recycles old segments under future names, so the highest
-// name over-states what the member holds (the files are read by walscan.go
-// instead). The mock cannot run SQL, so the terms are pinned in the text and the
-// recycled-file case is measured on a real server (pgintegration).
-func TestEndOfWALQuery_HasEveryTerm(t *testing.T) {
-	for _, term := range []string{"pg_last_wal_receive_lsn()", "pg_last_wal_replay_lsn()", "GREATEST"} {
-		if !strings.Contains(endOfWALQuery, term) {
-			t.Errorf("endOfWALQuery lacks %q", term)
-		}
-	}
-	for _, term := range []string{"pg_ls_waldir", "wal_segment_size", "{24}", "max("} {
-		if strings.Contains(endOfWALQuery, term) {
-			t.Errorf("endOfWALQuery uses %q: a recycled segment's future name would refuse a fresh member", term)
-		}
-	}
+// The geometry the scan reads the files with comes from the server.
+func TestWalGeometryQuery_HasEveryTerm(t *testing.T) {
 	for _, term := range []string{"wal_segment_size", "wal_block_size", "pg_size_bytes"} {
 		if !strings.Contains(walGeometryQuery, term) {
 			t.Errorf("walGeometryQuery lacks %q", term)

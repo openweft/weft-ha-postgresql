@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,6 +207,11 @@ func (c *LocalController) Role(ctx context.Context) (Role, error) {
 // A standby still replaying its LOCAL pg_wal announces 0 (a refusal): it has
 // not yet reached the end of its own WAL, so its replay position is below what
 // the node holds (see walEnded).
+//
+// A standby's answer is further raised to walpos (see filePosition), the end of
+// the WAL held by ALL the timelines in pg_wal (a superset of "T and every
+// descendant"). This is for ranking only. Each call costs a CRC walk over up to
+// one segment.
 func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	pool, err := c.connect(ctx)
 	if err != nil {
@@ -242,7 +248,34 @@ func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	if lsn < 0 {
 		return 0, fmt.Errorf("flush lsn negative: %d", lsn)
 	}
-	return uint64(lsn), nil
+	return max(uint64(lsn), c.filePosition(ctx, pool)), nil
+}
+
+// filePosition is walpos, the third term of E = max(flushed_lsn, replay, walpos),
+// which RANKS members and never admits one (admission is lineage.admits alone):
+// the end of the WAL the files of pg_wal hold, for a standby only. A standby that
+// restarted can hold WAL its flushed and replay positions do not show, and WAL of
+// a later timeline sits in the files of that timeline. 0 on a primary and on any
+// failure: the SQL positions then stand alone.
+func (c *LocalController) filePosition(ctx context.Context, pool rowQuerier) uint64 {
+	var inRecovery bool
+	if err := pool.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&inRecovery); err != nil || !inRecovery {
+		return 0
+	}
+	dd, err := dataDir(ctx, pool)
+	var g walGeom
+	if err == nil {
+		g, err = readWalGeometry(ctx, pool)
+	}
+	var pos uint64
+	if err == nil {
+		pos, err = walEndPosition(filepath.Join(dd, "pg_wal"), g)
+	}
+	if err != nil {
+		c.log.Debug("no file position for the ranking: the SQL positions stand", "err", err)
+		return 0
+	}
+	return pos
 }
 
 // walEndedQuery is true on a primary, on a standby that has ever received WAL

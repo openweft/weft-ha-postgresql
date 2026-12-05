@@ -80,7 +80,7 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 	s, g := switchPointOf(t, b)
 	waldir := filepath.Join(b.dir, "pg_wal")
 	for _, n := range []*pgNode{b, c} {
-		present, err := scanTimelineWAL(filepath.Join(n.dir, "pg_wal"), 1, s, g)
+		present, err := scanParentWAL(filepath.Join(n.dir, "pg_wal"), 1, nil, s, g)
 		if err != nil || present {
 			t.Fatalf("%s: scan before recycling = %v, %v; want false, nil", n.name, present, err)
 		}
@@ -98,9 +98,17 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 	if recycledFiles(t, waldir, g) == 0 {
 		t.Fatal("no recycled file with stale bytes appeared: the positive case would prove nothing")
 	}
-	present, err := scanTimelineWAL(waldir, 1, s, g)
+	present, err := scanParentWAL(waldir, 1, nil, s, g)
 	if err != nil || present {
 		t.Fatalf("scan with recycled files = %v, %v; want false, nil", present, err)
+	}
+	// Rule 0 on the real files: b runs on timeline 2 and holds valid timeline 2
+	// WAL past S, so a scan that names timeline 2 as a descendant refuses it.
+	// (A timeline 3 variant is not drivable here: the cluster has no third
+	// timeline, and the T+2 case is covered on crafted files in walscan_test.go.)
+	present, err = scanParentWAL(waldir, 1, []uint32{2}, s, g)
+	if err != nil || !present {
+		t.Fatalf("scan naming timeline 2 as descendant = %v, %v; want true, nil", present, err)
 	}
 	// Negative: WAL of timeline 1 past S.
 	seg := s / g.Seg
@@ -108,7 +116,7 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(c.dir, "pg_wal", walFileName(1, seg+1, g.Seg)), img.bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	present, err = scanTimelineWAL(filepath.Join(c.dir, "pg_wal"), 1, s, g)
+	present, err = scanParentWAL(filepath.Join(c.dir, "pg_wal"), 1, nil, s, g)
 	if err != nil || !present {
 		t.Fatalf("scan with a timeline 1 segment past S = %v, %v; want true, nil", present, err)
 	}
@@ -119,8 +127,19 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := readLineage(context.Background(), pool, b.dir, 2)
-	if err != nil || l.Geom != g || l.Switch[1] != s {
+	l, err := readLineage(context.Background(), pool, b.dir, 2, nil)
+	if err != nil || l.Geom != g || l.Switch[1] != s || l.Max != 2 {
 		t.Fatalf("readLineage = %+v, %v; want geometry %+v and switch %d", l, err, g, s)
 	}
+}
+
+// TestPG_TwoDescendantsFirstPageTimelineOnRealWAL is the pinned T -> T+1 -> T+2
+// layout (T+1's files removed, seg(S_{T+1}) > seg(S_T), T+2's WAL only in its
+// first file, whose first page must say T+1, then REFUSE). It is NOT driven:
+// buildCluster yields two timelines only, and a third needs a second promotion
+// whose switch lands mid-segment past seg(S_T), which the harness cannot place.
+// The skip is the record that this case runs on crafted files only
+// (TestRule0a_DescendantFilesPastTheSwitchSegment), never a silent pass.
+func TestPG_TwoDescendantsFirstPageTimelineOnRealWAL(t *testing.T) {
+	t.Skip("not drivable: the pgintegration harness builds two timelines; the T+2 first-page case is covered on crafted files only")
 }

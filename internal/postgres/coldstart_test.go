@@ -4,6 +4,9 @@
 package postgres
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,6 +38,47 @@ func TestFlushLSN_WALEndedAnnouncesPosition(t *testing.T) {
 	t.Cleanup(c.Close)
 	if got, err := c.FlushLSN(newCtx(t)); err != nil || got != 4242 {
 		t.Fatalf("FlushLSN = %d, %v; want 4242", got, err)
+	}
+}
+
+// walpos, the end of the WAL the files of pg_wal hold, raises the announced
+// position of a standby above its SQL positions (ranking only), and never
+// lowers it; a primary ignores it.
+func TestFlushLSN_FilePositionRanksAStandby(t *testing.T) {
+	g := testGeom
+	dir := t.TempDir()
+	put(t, dir, tlT, twoRecs(tlT, segS), "")
+	filePos, err := walEndPosition(dir, g)
+	if err != nil || filePos <= 4242 {
+		t.Fatalf("walEndPosition = %d, %v; want a position above 4242", filePos, err)
+	}
+	for _, tc := range []struct {
+		name, recovery, lsn string
+		want                uint64
+	}{
+		{"standby, files ahead of SQL", "t", "4242", filePos},
+		{"standby, SQL ahead of files", "t", strconv.FormatUint(filePos+10, 10), filePos + 10},
+		{"primary ignores the files", "f", "4242", 4242},
+	} {
+		dd := t.TempDir()
+		if err := os.Rename(dir, filepath.Join(dd, "pg_wal")); err != nil {
+			t.Fatal(err)
+		}
+		c := NewLocalController(startMockPostgres(t, []mockQuery{
+			walGate("t"),
+			{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: tc.lsn},
+			{match: "pg_is_in_recovery", colName: "r", colOID: 16, value: tc.recovery},
+			{match: "data_directory", colName: "d", colOID: 25, value: dd},
+			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: strconv.FormatUint(g.Seg, 10) + " " + strconv.FormatUint(g.Blk, 10)},
+		}), slogDiscard())
+		got, err := c.FlushLSN(newCtx(t))
+		c.Close()
+		if err != nil || got != tc.want {
+			t.Errorf("%s: FlushLSN = %d, %v; want %d", tc.name, got, err, tc.want)
+		}
+		if err := os.Rename(filepath.Join(dd, "pg_wal"), dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

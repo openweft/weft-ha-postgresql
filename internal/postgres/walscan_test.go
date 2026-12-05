@@ -14,7 +14,7 @@ import (
 // others, records MAXALIGNed, continuation pages flagged with the bytes left.
 type segImg struct {
 	g      walGeom
-	tli    uint32
+	tli    uint32 // the xlp_tli written in every page header
 	segno  uint64
 	b      []byte
 	pos    uint64 // where the next record starts (before any page header)
@@ -97,6 +97,15 @@ func (s *segImg) recWith(tot uint32, prev uint64, goodCRC bool) uint64 {
 
 var testGeom = walGeom{Seg: 1 << 20, Blk: 1024}
 
+// The timeline of the member and the file layout of the scenarios below: T = 2
+// switched to T+1 = 3 and T+2 = 4, mid-way in segment 3.
+const (
+	tlT      = 2
+	segS     = 3
+	endOff   = 444 // two records: [40,140) and [144,444); a third one starts at 448
+	thirdOff = 448
+)
+
 func writeSeg(t *testing.T, dir, name string, b []byte) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
@@ -104,274 +113,404 @@ func writeSeg(t *testing.T, dir, name string, b []byte) {
 	}
 }
 
-func scanOf(t *testing.T, dir string, tli uint32, s uint64) (bool, error) {
+// put writes the image under the name of timeline named, segment img.segno.
+func put(t *testing.T, dir string, named uint32, img *segImg, suffix string) {
 	t.Helper()
-	return scanTimelineWAL(dir, tli, s, testGeom)
+	writeSeg(t, dir, walFileName(named, img.segno, testGeom.Seg)+suffix, img.bytes())
 }
 
-// A segment with records ending at endOff; the switch point is just there.
-func twoRecords(segno uint64) (*segImg, uint64) {
-	s := newSeg(testGeom, 2, segno)
+// twoRecs is a segment of timeline tli holding two records, ending at endOff.
+func twoRecs(tli uint32, segno uint64) *segImg {
+	s := newSeg(testGeom, tli, segno)
 	s.rec(100)
 	s.rec(300)
-	return s, s.end
+	return s
 }
 
-func TestScan_WhatFollowsTheSwitchPoint(t *testing.T) {
-	const segno = 3
-	for _, tc := range []struct {
-		name    string
-		build   func(s *segImg, endOff uint64)
-		trunc   int // 0 = whole file
-		present bool
-		fails   bool
-	}{
-		{"zeros after S", func(*segImg, uint64) {}, 0, false, false},
-		{"stale header with another prev-link", func(s *segImg, _ uint64) { s.recWith(200, 12345, true) }, 0, false, false},
-		{"record chained to P, good CRC", func(s *segImg, _ uint64) { s.rec(200) }, 0, true, false},
-		{"record chained to P, bad CRC", func(s *segImg, _ uint64) { s.recWith(200, s.prev, false) }, 0, false, false},
-		{"record chained to P, a continuation page is not one", func(s *segImg, _ uint64) {
-			s.rec(3000)
-			clear(s.b[1024 : 1024+walShortHdrSize])
-		}, 0, true, false},
-		{"record chained to P, file cut short", func(s *segImg, _ uint64) { s.rec(3000) }, 2048, true, false},
-		{"record with a length below the header", func(s *segImg, _ uint64) {
-			s.rec(200)
-			binary.LittleEndian.PutUint32(s.b[s.prev-s.base():], 5)
-		}, 0, false, false},
-	} {
-		dir := t.TempDir()
-		s, endOff := twoRecords(segno)
-		tc.build(s, endOff)
-		b := s.bytes()
-		if tc.trunc != 0 {
-			b = b[:tc.trunc]
-		}
-		writeSeg(t, dir, walFileName(2, segno, testGeom.Seg), b)
-		got, err := scanOf(t, dir, 2, s.base()+endOff)
-		if got != tc.present || (err != nil) != tc.fails {
-			t.Errorf("%s: present = %v, err = %v; want present %v, fails %v", tc.name, got, err, tc.present, tc.fails)
-		}
-	}
+func scanT(dir string, desc []uint32, sOff uint64) (bool, error) {
+	return scanParentWAL(dir, tlT, desc, segS*testGeom.Seg+sOff, testGeom)
 }
 
-func TestScan_PartialFileIsRead(t *testing.T) {
-	dir := t.TempDir()
-	s, endOff := twoRecords(3)
-	s.rec(200)
-	writeSeg(t, dir, walFileName(2, 3, testGeom.Seg)+".partial", s.bytes())
-	if got, err := scanOf(t, dir, 2, s.base()+endOff); !got || err != nil {
-		t.Errorf("present = %v, err = %v", got, err)
-	}
-}
-
-func TestScan_FilesAfterTheSwitchSegment(t *testing.T) {
-	sw, endOff := twoRecords(3)
-	S := sw.base() + endOff
-	hdrAt := func(tli uint32, _, addrSeg uint64) []byte { return newSeg(testGeom, tli, addrSeg).bytes() }
-	for _, tc := range []struct {
-		name    string
-		file    string
-		content []byte
-		present bool
-	}{
-		{"valid first page of the next segment", walFileName(2, 4, testGeom.Seg), hdrAt(2, 4, 4), true},
-		{"valid first page of a later segment, partial", walFileName(2, 9, testGeom.Seg) + ".partial", hdrAt(2, 9, 9), true},
-		{"recycled: the header's address is another segment's", walFileName(2, 4, testGeom.Seg), hdrAt(2, 4, 1), false},
-		{"header of another timeline", walFileName(2, 4, testGeom.Seg), hdrAt(3, 4, 4), false},
-		{"a file of another timeline is not looked at", walFileName(3, 4, testGeom.Seg), hdrAt(3, 4, 4), false},
-		{"zero-filled", walFileName(2, 4, testGeom.Seg), make([]byte, testGeom.Seg), false},
-		{"shorter than a header", walFileName(2, 4, testGeom.Seg), []byte{0xD1, 0x16}, false},
-		{"a segment before the switch segment holds nothing at S", walFileName(2, 2, testGeom.Seg), hdrAt(2, 2, 2), false},
-		{"not a segment name", "00000002000000000000000G", hdrAt(2, 4, 4), false},
-		{"name in lower case", "00000002000000000000000a", hdrAt(2, 10, 10), false},
-		{"history file", "00000002.history", hdrAt(2, 4, 4), false},
-	} {
-		dir := t.TempDir()
-		writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), sw.bytes())
-		writeSeg(t, dir, tc.file, tc.content)
-		if got, err := scanOf(t, dir, 2, S); got != tc.present || err != nil {
-			t.Errorf("%s: present = %v, err = %v; want %v", tc.name, got, err, tc.present)
-		}
-	}
-}
-
-func TestScan_SwitchPointOnASegmentStart(t *testing.T) {
-	S := 3 * testGeom.Seg
-	dir := t.TempDir()
-	if got, err := scanOf(t, dir, 2, S); got || err != nil {
-		t.Errorf("no file: present = %v, err = %v", got, err)
-	}
-	writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), newSeg(testGeom, 2, 3).bytes())
-	if got, err := scanOf(t, dir, 2, S); !got || err != nil {
-		t.Errorf("a valid first page at S: present = %v, err = %v", got, err)
-	}
-	dir = t.TempDir()
-	writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), newSeg(testGeom, 2, 1).bytes())
-	if got, err := scanOf(t, dir, 2, S); got || err != nil {
-		t.Errorf("a recycled file at S: present = %v, err = %v", got, err)
-	}
-}
-
-func TestScan_SwitchPointOnAPageBoundary(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		build   func(s *segImg)
-		present bool
-	}{
-		{"no page header after S", func(*segImg) {}, false},
-		{"a page header, no record", func(s *segImg) { s.pageHdr(1, 0, 0) }, false},
-		{"a page header and a chained record", func(s *segImg) { s.rec(100) }, true},
-		{"a page header that continues a record", func(s *segImg) { s.pageHdr(1, xlpFirstContrec, 50) }, true},
-		{"a page header with bytes of a previous record left", func(s *segImg) { s.pageHdr(1, 0, 50) }, true},
-		{"a page header of another timeline", func(s *segImg) { s.pageHdr(1, 0, 0); s.b[1024+4] = 9 }, false},
-	} {
-		dir := t.TempDir()
-		s := newSeg(testGeom, 2, 3)
-		s.rec(984) // 40 + 984 = 1024: ends on the page boundary
-		S := s.base() + s.end
-		if s.end != 1024 {
-			t.Fatalf("end = %d", s.end)
-		}
-		tc.build(s)
-		writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), s.bytes())
-		if got, err := scanOf(t, dir, 2, S); got != tc.present || err != nil {
-			t.Errorf("%s: present = %v, err = %v; want %v", tc.name, got, err, tc.present)
-		}
-	}
-}
-
-func TestScan_SwitchPointInTheLastBytesOfASegment(t *testing.T) {
-	dir := t.TempDir()
-	s := newSeg(testGeom, 2, 3)
-	s.rec(uint32(testGeom.Seg - 4 - walLongHdrSize - (testGeom.Seg/testGeom.Blk-1)*walShortHdrSize))
-	if s.end != testGeom.Seg-4 {
-		t.Fatalf("end = %d, want %d", s.end, testGeom.Seg-4)
-	}
-	writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), s.bytes())
-	if got, err := scanOf(t, dir, 2, s.base()+s.end); got || err != nil {
-		t.Errorf("present = %v, err = %v", got, err)
-	}
-	writeSeg(t, dir, walFileName(2, 4, testGeom.Seg), newSeg(testGeom, 2, 4).bytes())
-	if got, err := scanOf(t, dir, 2, s.base()+s.end); !got || err != nil {
-		t.Errorf("with the next segment: present = %v, err = %v", got, err)
-	}
-}
-
-func TestScan_WalkAcrossPagesAndContinuationAtTheStart(t *testing.T) {
-	dir := t.TempDir()
-	s := newSeg(testGeom, 2, 3)
-	// The segment starts with the tail of a record of the previous segment.
-	s.b[2] = byte(xlpFirstContrec | xlpLongHeader)
-	binary.LittleEndian.PutUint32(s.b[16:], 100)
-	s.pos = walLongHdrSize + align8(100)
-	s.rec(5000)
-	s.rec(70)
-	S := s.base() + s.end
-	s.rec(64)
-	writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), s.bytes())
-	if got, err := scanOf(t, dir, 2, S); !got || err != nil {
-		t.Errorf("present = %v, err = %v", got, err)
-	}
-	// A continuation of more than a page.
-	s = newSeg(testGeom, 2, 3)
-	s.b[2] = byte(xlpFirstContrec | xlpLongHeader)
-	binary.LittleEndian.PutUint32(s.b[16:], 1500)
-	s.pageHdr(1, xlpFirstContrec, 1500-uint32(testGeom.Blk-walLongHdrSize))
-	s.pos = testGeom.Blk + walShortHdrSize + align8(uint64(1500-(testGeom.Blk-walLongHdrSize)))
-	s.rec(80)
-	writeSeg(t, dir, walFileName(2, 3, testGeom.Seg), s.bytes())
-	if got, err := scanOf(t, dir, 2, s.base()+s.end); got || err != nil {
-		t.Errorf("long continuation: present = %v, err = %v", got, err)
-	}
-}
-
-// Whatever cannot be decided is an error: the member is not fresh.
-func TestScan_Undecidable(t *testing.T) {
-	const segno = 3
+func TestRule2_WalkOfTheSwitchSegment(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		build func(s *segImg) (b []byte, sOff uint64)
+		build func(s *segImg)
+		sOff  uint64
+		want  bool
 	}{
-		{"no record ends at S", func(s *segImg) ([]byte, uint64) { s.rec(100); return s.b, s.end + 3 }},
-		{"S inside the first record", func(s *segImg) ([]byte, uint64) { s.rec(100); return s.b, 60 }},
-		{"S beyond the records", func(s *segImg) ([]byte, uint64) { s.rec(100); return s.b, 5000 }},
-		{"a broken prev-link on the way", func(s *segImg) ([]byte, uint64) {
-			s.rec(100)
-			s.recWith(100, 777, true)
-			return s.b, s.end
-		}},
-		{"an invalid page header on the way", func(s *segImg) ([]byte, uint64) {
+		{"zeros after the chain", func(*segImg) {}, endOff, false},
+		{"stale record with another prev-link", func(s *segImg) { s.recWith(200, 12345, true) }, endOff, false},
+		{"record chained to P, bad CRC", func(s *segImg) { s.recWith(200, s.prev, false) }, endOff, false},
+		{"record chained to P, good CRC, after S", func(s *segImg) { s.rec(200) }, endOff, true},
+		{"record starting exactly at MAXALIGN(S)", func(s *segImg) { s.rec(200) }, thirdOff, true},
+		{"record crossing S", func(s *segImg) { s.rec(200) }, thirdOff + 1, true},
+		{"record ending exactly at S", func(s *segImg) { s.rec(200) }, thirdOff + 200, false},
+		{"record ending one byte after S", func(s *segImg) { s.rec(200) }, thirdOff + 199, true},
+		{"chain ends below S", func(*segImg) {}, 600, false},
+		{"S inside the last record of the chain", func(*segImg) {}, 300, true},
+		{"S exactly at the end of the first record", func(*segImg) {}, 140, true},
+		{"S one byte after the end of the second record's start", func(*segImg) {}, 145, true},
+		{"a crossing record whose continuation page is not one", func(s *segImg) {
 			s.rec(3000)
-			s.rec(100)
-			s.b[1024] = 0
-			return s.b, s.end
-		}},
-		{"a continuation covering S", func(s *segImg) ([]byte, uint64) { s.rec(3000); return s.b, 1100 }},
-		{"a file shorter than a page", func(s *segImg) ([]byte, uint64) { s.rec(100); return s.b[:500], 200 }},
-		{"first page not a long header", func(s *segImg) ([]byte, uint64) { s.rec(100); s.b[2] = 0; return s.b, s.end }},
-		{"first page continuation of length 0", func(s *segImg) ([]byte, uint64) {
-			s.rec(100)
-			s.b[2] = byte(xlpFirstContrec | xlpLongHeader)
-			return s.b, s.end
-		}},
-		{"first page continuation breaks on the next page", func(s *segImg) ([]byte, uint64) {
-			s.rec(100)
-			s.b[2] = byte(xlpFirstContrec | xlpLongHeader)
-			binary.LittleEndian.PutUint32(s.b[16:], 2000)
-			return s.b, s.end
-		}},
-		{"a page after a record that continues a record", func(s *segImg) ([]byte, uint64) {
-			s.rec(984)
-			s.rec(100)
-			s.pageHdr(1, xlpFirstContrec, 10)
-			return s.b, s.end
-		}},
+			clear(s.b[1024 : 1024+walShortHdrSize])
+		}, endOff, false},
+		{"a crossing record with its continuation pages", func(s *segImg) { s.rec(3000) }, endOff, true},
+		{"stale non-zero bytes at S, no record", func(s *segImg) {
+			for i := thirdOff; i < thirdOff+64; i++ {
+				s.b[i] = 0xAA
+			}
+		}, endOff, false},
 	} {
 		dir := t.TempDir()
-		s := newSeg(testGeom, 2, segno)
-		b, sOff := tc.build(s)
-		writeSeg(t, dir, walFileName(2, segno, testGeom.Seg), b)
-		if got, err := scanOf(t, dir, 2, s.base()+sOff); err == nil || got {
-			t.Errorf("%s: present = %v, err = %v; want an error", tc.name, got, err)
+		s := twoRecs(tlT, segS)
+		tc.build(s)
+		put(t, dir, tlT, s, "")
+		got, err := scanT(dir, nil, tc.sOff)
+		if got != tc.want || err != nil {
+			t.Errorf("%s: holds = %v, err = %v", tc.name, got, err)
+		}
+		// The same file as a .partial is the same WAL.
+		dir = t.TempDir()
+		put(t, dir, tlT, s, ".partial")
+		if got, err := scanT(dir, nil, tc.sOff); got != tc.want || err != nil {
+			t.Errorf("%s (.partial): holds = %v, err = %v", tc.name, got, err)
 		}
 	}
 }
 
-func TestScan_Errors(t *testing.T) {
-	if _, err := scanTimelineWAL(t.TempDir(), 2, 100, walGeom{Seg: 3, Blk: 1}); !errors.Is(err, errWalGeometry) {
-		t.Errorf("bad geometry: %v", err)
+func TestRule2_NoFileAtTheSwitchSegmentAdmits(t *testing.T) {
+	dir := t.TempDir()
+	put(t, dir, tlT, twoRecs(tlT, segS-1), "")
+	if got, err := scanT(dir, nil, endOff); got || err != nil {
+		t.Errorf("holds = %v, err = %v", got, err)
 	}
-	if _, err := scanOf(t, t.TempDir(), 2, 0); err == nil {
-		t.Error("switch point 0 gave a verdict")
+	if got, err := scanT(t.TempDir(), nil, endOff); got || err != nil {
+		t.Errorf("empty dir: holds = %v, err = %v", got, err)
 	}
-	if _, err := scanOf(t, filepath.Join(t.TempDir(), "absent"), 2, 100); err == nil {
-		t.Error("a missing directory gave a verdict")
+}
+
+func TestRule2_AFirstPageThatContinuesTheParent(t *testing.T) {
+	// The file's first page continues a record of the previous segment (100 bytes
+	// after the header), the chain starts after it.
+	s := newSeg(testGeom, tlT, segS)
+	s.pageHdr(0, xlpFirstContrec, 100)
+	s.pos = walLongHdrSize + 104
+	s.rec(200) // [144, 344)
+	dir := t.TempDir()
+	put(t, dir, tlT, s, "")
+	for _, tc := range []struct {
+		sOff uint64
+		want bool
+	}{{344, false}, {343, true}, {144, true}, {500, false}} {
+		if got, err := scanT(dir, nil, tc.sOff); got != tc.want || err != nil {
+			t.Errorf("S at %d: holds = %v, err = %v", tc.sOff, got, err)
+		}
 	}
-	// A directory named like a later segment, and one named like the switch segment.
-	for _, segno := range []uint64{4, 3} {
+	// A continuation that runs past S cannot be told from WAL after S: it is
+	// undecided, not an admission.
+	if _, err := scanT(dir, nil, 120); err == nil {
+		t.Error("a leading continuation running past S was decided")
+	}
+}
+
+func TestRule1_TimelineFilesPastTheSwitchSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		img    func() *segImg
+		suffix string
+		want   bool
+	}{
+		{"valid first page of T", func() *segImg { return newSeg(testGeom, tlT, segS+1) }, "", true},
+		{"valid first page of T, .partial", func() *segImg { return newSeg(testGeom, tlT, segS+1) }, ".partial", true},
+		{"valid first page of T far past S", func() *segImg { return newSeg(testGeom, tlT, segS+9) }, "", true},
+		{"zeros", func() *segImg { return &segImg{g: testGeom, b: make([]byte, testGeom.Seg)} }, "", false},
+		{"page of another timeline in a T file", func() *segImg { return newSeg(testGeom, tlT+1, segS+1) }, "", false},
+		{"page of an older timeline in a T file", func() *segImg { return newSeg(testGeom, tlT-1, segS+1) }, "", false},
+		{"page address of another segment", func() *segImg {
+			s := newSeg(testGeom, tlT, segS+2)
+			s.segno = segS + 1
+			return s
+		}, "", false},
+	} {
 		dir := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dir, walFileName(2, segno, testGeom.Seg)), 0o700); err != nil {
+		img := tc.img()
+		img.segno = max(img.segno, segS+1)
+		if tc.name == "page address of another segment" {
+			img.segno = segS + 1
+		}
+		writeSeg(t, dir, walFileName(tlT, img.segno, testGeom.Seg)+tc.suffix, img.bytes())
+		if got, err := scanT(dir, nil, endOff); got != tc.want || err != nil {
+			t.Errorf("%s: holds = %v, err = %v", tc.name, got, err)
+		}
+	}
+	// A T file at segment S itself is rule 2's, not rule 1's: its first page alone
+	// is no evidence of WAL past S.
+	dir := t.TempDir()
+	put(t, dir, tlT, twoRecs(tlT, segS), "")
+	if got, err := scanT(dir, nil, endOff); got || err != nil {
+		t.Errorf("file at S: holds = %v, err = %v", got, err)
+	}
+	// S at the very start of its segment: the whole file is at or after S.
+	dir = t.TempDir()
+	put(t, dir, tlT, newSeg(testGeom, tlT, segS), "")
+	if got, err := scanParentWAL(dir, tlT, nil, segS*testGeom.Seg, testGeom); !got || err != nil {
+		t.Errorf("S on a segment boundary, file present: holds = %v, err = %v", got, err)
+	}
+	if got, err := scanParentWAL(t.TempDir(), tlT, nil, segS*testGeom.Seg, testGeom); got || err != nil {
+		t.Errorf("S on a segment boundary, no file: holds = %v, err = %v", got, err)
+	}
+	// ... and a file of segment S-1 is below it.
+	dir = t.TempDir()
+	put(t, dir, tlT, newSeg(testGeom, tlT, segS-1), "")
+	if got, err := scanParentWAL(dir, tlT, nil, segS*testGeom.Seg, testGeom); got || err != nil {
+		t.Errorf("S on a segment boundary, file below: holds = %v, err = %v", got, err)
+	}
+}
+
+func TestRule0a_DescendantFilesPastTheSwitchSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		desc  []uint32
+		named uint32
+		page  uint32 // xlp_tli of the file's first page
+		segno uint64
+		want  bool
+	}{
+		{"T+1 file, page T+1", []uint32{3}, 3, 3, segS + 1, true},
+		{"T+1 file, page T (a copy of the parent)", []uint32{3}, 3, 2, segS + 1, false},
+		{"T+2 file, page T+2", []uint32{3, 4}, 4, 4, segS + 1, true},
+		// The first file named U after a mid-segment switch is a copy of the
+		// parent's segment: its pages can still say an earlier timeline of (T, U].
+		{"T+2 file, page T+1, the T+1 files removed", []uint32{3, 4}, 4, 3, segS + 1, true},
+		{"T+2 file, page above its name", []uint32{3, 4}, 4, 5, segS + 1, false},
+		{"T+2 file, page T", []uint32{3, 4}, 4, 2, segS + 1, false},
+		{"T+2 file at S itself is rule 0(b)'s, not 0(a)'s", []uint32{3, 4}, 4, 4, segS, false},
+		{"a timeline not in the history", []uint32{3}, 4, 4, segS + 1, false},
+	} {
+		dir := t.TempDir()
+		img := newSeg(testGeom, tc.page, tc.segno)
+		put(t, dir, tc.named, img, "")
+		if got, err := scanT(dir, tc.desc, endOff); got != tc.want || err != nil {
+			t.Errorf("%s: holds = %v, err = %v", tc.name, got, err)
+		}
+	}
+	// T -> T+1 -> T+2 with the T+1 files kept.
+	dir := t.TempDir()
+	put(t, dir, 3, newSeg(testGeom, 3, segS+1), "")
+	put(t, dir, 4, newSeg(testGeom, 4, segS+2), "")
+	if got, err := scanT(dir, []uint32{3, 4}, endOff); !got || err != nil {
+		t.Errorf("T+1 files kept: holds = %v, err = %v", got, err)
+	}
+	// The same, .partial.
+	dir = t.TempDir()
+	put(t, dir, 4, newSeg(testGeom, 3, segS+1), ".partial")
+	if got, err := scanT(dir, []uint32{3, 4}, endOff); !got || err != nil {
+		t.Errorf("T+2 partial: holds = %v, err = %v", got, err)
+	}
+}
+
+func TestRule0b_DescendantFileAtTheSwitchSegment(t *testing.T) {
+	// T's own file ends at S; the file of T+1 for the same segment is a copy of the
+	// parent's bytes (pages say T) that goes on after S.
+	for _, tc := range []struct {
+		name string
+		page uint32
+		more func(s *segImg)
+		want bool
+	}{
+		{"copy of T that goes on after S", tlT, func(s *segImg) { s.rec(200) }, true},
+		{"page of T+1 that goes on after S", 3, func(s *segImg) { s.rec(200) }, true},
+		{"copy of T that ends at S", tlT, func(*segImg) {}, false},
+		{"page of an older timeline", tlT - 1, func(s *segImg) { s.rec(200) }, false},
+		{"page above U", 4, func(s *segImg) { s.rec(200) }, false},
+	} {
+		dir := t.TempDir()
+		put(t, dir, tlT, twoRecs(tlT, segS), "")
+		u := twoRecs(tc.page, segS)
+		tc.more(u)
+		put(t, dir, 3, u, "")
+		if got, err := scanT(dir, []uint32{3}, endOff); got != tc.want || err != nil {
+			t.Errorf("%s: holds = %v, err = %v", tc.name, got, err)
+		}
+	}
+}
+
+func TestScan_NoDescendantNoFalseAlarm(t *testing.T) {
+	// WAL of a timeline that is not T or a descendant is not the parent's.
+	dir := t.TempDir()
+	put(t, dir, 7, twoRecs(7, segS+1), "")
+	put(t, dir, 7, newSeg(testGeom, 7, segS+2), "")
+	if got, err := scanT(dir, []uint32{3}, endOff); got || err != nil {
+		t.Errorf("holds = %v, err = %v", got, err)
+	}
+}
+
+func TestScan_CannotRead(t *testing.T) {
+	good := func(t *testing.T) string {
+		dir := t.TempDir()
+		put(t, dir, tlT, twoRecs(tlT, segS), "")
+		return dir
+	}
+	run := func(name string, dir string, desc []uint32, sOff uint64) {
+		t.Helper()
+		got, err := scanT(dir, desc, sOff)
+		if err == nil || got {
+			t.Errorf("%s: holds = %v, err = %v", name, got, err)
+		}
+	}
+	// A file at S shorter than a page header.
+	dir := t.TempDir()
+	writeSeg(t, dir, walFileName(tlT, segS, testGeom.Seg), make([]byte, 10))
+	run("short file at S", dir, nil, endOff)
+	// A file past S shorter than a page.
+	dir = t.TempDir()
+	writeSeg(t, dir, walFileName(tlT, segS+1, testGeom.Seg), make([]byte, 10))
+	run("short file past S", dir, nil, endOff)
+	// A descendant's file past S shorter than a page.
+	dir = t.TempDir()
+	writeSeg(t, dir, walFileName(3, segS+1, testGeom.Seg), make([]byte, 10))
+	run("short descendant file", dir, []uint32{3}, endOff)
+	// A record cut by the end of the file.
+	dir = t.TempDir()
+	s := twoRecs(tlT, segS)
+	s.rec(3000)
+	writeSeg(t, dir, walFileName(tlT, segS, testGeom.Seg), s.bytes()[:2000])
+	run("record cut by the end of the file", dir, nil, endOff)
+	// A leading continuation whose next page is not a continuation.
+	dir = t.TempDir()
+	c := newSeg(testGeom, tlT, segS)
+	c.pageHdr(0, xlpFirstContrec, 5000)
+	put(t, dir, tlT, c, "")
+	run("unresolvable leading continuation", dir, nil, endOff)
+	// A leading continuation of length 0.
+	dir = t.TempDir()
+	z := newSeg(testGeom, tlT, segS)
+	z.pageHdr(0, xlpFirstContrec, 0)
+	put(t, dir, tlT, z, "")
+	run("leading continuation of length 0", dir, nil, endOff)
+	// A directory where a file is expected.
+	dir = good(t)
+	if err := os.Mkdir(filepath.Join(dir, walFileName(tlT, segS+1, testGeom.Seg)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run("directory named as a segment", dir, nil, endOff)
+	// A directory that is not one.
+	if _, err := scanT(filepath.Join(t.TempDir(), "absent"), nil, endOff); err == nil {
+		t.Error("absent directory decided")
+	}
+	// An unopenable file.
+	if os.Geteuid() != 0 {
+		dir = good(t)
+		p := filepath.Join(dir, walFileName(tlT, segS, testGeom.Seg))
+		if err := os.Chmod(p, 0); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := scanOf(t, dir, 2, 3*testGeom.Seg+500); got || err == nil {
-			t.Errorf("a directory for segment %d: present = %v, err = %v", segno, got, err)
+		run("unopenable file", dir, nil, endOff)
+		_ = os.Chmod(p, 0o600)
+	}
+	// Too many directory entries.
+	old := walMaxDirEntries
+	walMaxDirEntries = 2
+	defer func() { walMaxDirEntries = old }()
+	dir = t.TempDir()
+	for i := uint64(0); i < 3; i++ {
+		put(t, dir, tlT, newSeg(testGeom, tlT, 10+i), "")
+	}
+	run("too many entries", dir, nil, endOff)
+	if _, err := walEndPosition(dir, testGeom); err == nil {
+		t.Error("walEndPosition read too many entries")
+	}
+	walMaxDirEntries = old
+	// Arguments.
+	if _, err := scanParentWAL(t.TempDir(), tlT, nil, 100, walGeom{Seg: 3, Blk: 1}); !errors.Is(err, errWalGeometry) {
+		t.Errorf("geometry: %v", err)
+	}
+	if _, err := scanParentWAL(t.TempDir(), tlT, nil, 0, testGeom); err == nil {
+		t.Error("switch point 0 decided")
+	}
+	for _, d := range [][]uint32{{2}, {1}, {3, 2}} {
+		if _, err := scanParentWAL(t.TempDir(), tlT, d, 100, testGeom); err == nil {
+			t.Errorf("descendants %v accepted", d)
 		}
 	}
-	// Too many entries.
-	defer func(n int) { walMaxDirEntries = n }(walMaxDirEntries)
-	walMaxDirEntries = 3
+}
+
+func TestScan_StableAcrossDirectoryOrder(t *testing.T) {
+	// Whatever the order of the entries, the verdict is the same: both a refusing
+	// file and an unreadable one are present, and the refusal must always win or
+	// the error always must, never one or the other by luck.
 	dir := t.TempDir()
-	for _, n := range []string{"a", "b", "c", "d"} {
-		writeSeg(t, dir, n, nil)
+	put(t, dir, tlT, newSeg(testGeom, tlT, segS+1), "")
+	writeSeg(t, dir, walFileName(tlT, segS+2, testGeom.Seg), make([]byte, 10))
+	first, firstErr := scanT(dir, nil, endOff)
+	for i := 0; i < 20; i++ {
+		got, err := scanT(dir, nil, endOff)
+		if got != first || (err == nil) != (firstErr == nil) {
+			t.Fatalf("verdict moved: %v/%v then %v/%v", first, firstErr, got, err)
+		}
 	}
-	if got, err := scanOf(t, dir, 2, 100); got || err == nil {
-		t.Errorf("more entries than the bound: present = %v, err = %v", got, err)
+}
+
+func TestWalEndPosition(t *testing.T) {
+	// No file: 0.
+	if got, err := walEndPosition(t.TempDir(), testGeom); got != 0 || err != nil {
+		t.Errorf("empty: %d %v", got, err)
 	}
-	writeSeg(t, dir, "e", nil)
-	walMaxDirEntries = 5
-	if _, err := scanOf(t, dir, 2, 100); err != nil {
-		t.Errorf("exactly at the bound: %v", err)
+	if _, err := walEndPosition(t.TempDir(), walGeom{}); !errors.Is(err, errWalGeometry) {
+		t.Errorf("geometry: %v", err)
+	}
+	if _, err := walEndPosition(filepath.Join(t.TempDir(), "absent"), testGeom); err == nil {
+		t.Error("absent directory read")
+	}
+	// The end of the last record of the highest segment with a valid first page.
+	dir := t.TempDir()
+	put(t, dir, 1, twoRecs(1, 2), "")
+	hi := twoRecs(2, 5)
+	hi.rec(200)
+	put(t, dir, 2, hi, "")
+	if got, err := walEndPosition(dir, testGeom); err != nil || got != 5*testGeom.Seg+thirdOff+200 {
+		t.Errorf("highest segment: %d %v", got, err)
+	}
+	// A higher file with no valid page header is skipped.
+	writeSeg(t, dir, walFileName(2, 9, testGeom.Seg), make([]byte, testGeom.Seg))
+	if got, err := walEndPosition(dir, testGeom); err != nil || got != 5*testGeom.Seg+thirdOff+200 {
+		t.Errorf("zero file above: %d %v", got, err)
+	}
+	// A short file above is skipped too.
+	writeSeg(t, dir, walFileName(2, 10, testGeom.Seg), make([]byte, 10))
+	if got, err := walEndPosition(dir, testGeom); err != nil || got != 5*testGeom.Seg+thirdOff+200 {
+		t.Errorf("short file above: %d %v", got, err)
+	}
+	// Two timelines for the same segment: the larger end.
+	hi2 := twoRecs(3, 5)
+	hi2.rec(200)
+	hi2.rec(400)
+	put(t, dir, 3, hi2, "")
+	if got, err := walEndPosition(dir, testGeom); err != nil || got != 5*testGeom.Seg+hi2.end {
+		t.Errorf("two timelines: %d %v, want %d", got, err, 5*testGeom.Seg+hi2.end)
+	}
+	// A file holding only a header ends after the header.
+	dir = t.TempDir()
+	put(t, dir, 1, newSeg(testGeom, 1, 4), "")
+	if got, err := walEndPosition(dir, testGeom); err != nil || got != 4*testGeom.Seg+walLongHdrSize {
+		t.Errorf("header only: %d %v", got, err)
+	}
+	// A record running off the file does not make the file unreadable: ranking
+	// takes what validated.
+	dir = t.TempDir()
+	cut := twoRecs(1, 4)
+	cut.rec(3000)
+	writeSeg(t, dir, walFileName(1, 4, testGeom.Seg), cut.bytes()[:2000])
+	if got, err := walEndPosition(dir, testGeom); err != nil || got != 4*testGeom.Seg+endOff {
+		t.Errorf("cut file: %d %v", got, err)
+	}
+	// A leading continuation that never resolves: the file is skipped.
+	dir = t.TempDir()
+	c := newSeg(testGeom, 1, 4)
+	c.pageHdr(0, xlpFirstContrec, 5000)
+	put(t, dir, 1, c, "")
+	if got, err := walEndPosition(dir, testGeom); got != 0 {
+		t.Errorf("unresolvable continuation: %d %v", got, err)
 	}
 }
 
@@ -414,28 +553,33 @@ func TestParsePageHeader(t *testing.T) {
 	good := newSeg(g, 2, 3).bytes()[:g.Blk]
 	mut := func(f func(b []byte)) []byte { b := append([]byte(nil), good...); f(b); return b }
 	le := binary.LittleEndian
+	const a = 3 * (1 << 20)
 	for _, tc := range []struct {
 		name  string
 		b     []byte
-		tli   uint32
+		r     tliRange
 		addr  uint64
 		first bool
 		ok    bool
 	}{
-		{"good", good, 2, 3 * g.Seg, true, true},
-		{"wrong timeline", good, 3, 3 * g.Seg, true, false},
-		{"wrong address", good, 2, 4 * g.Seg, true, false},
-		{"short", good[:19], 2, 3 * g.Seg, true, false},
-		{"magic", mut(func(b []byte) { b[0] ^= 1 }), 2, 3 * g.Seg, true, false},
-		{"unknown flag", mut(func(b []byte) { le.PutUint16(b[2:], 0x13) }), 2, 3 * g.Seg, true, false},
-		{"every known flag", mut(func(b []byte) { le.PutUint16(b[2:], xlpAllFlags) }), 2, 3 * g.Seg, true, true},
-		{"segment size", mut(func(b []byte) { le.PutUint32(b[32:], 1<<21) }), 2, 3 * g.Seg, true, false},
-		{"block size", mut(func(b []byte) { le.PutUint32(b[36:], 2048) }), 2, 3 * g.Seg, true, false},
-		{"long header cut", good[:39], 2, 3 * g.Seg, true, false},
-		{"first page must be long", mut(func(b []byte) { le.PutUint16(b[2:], 0) }), 2, 3 * g.Seg, true, false},
-		{"short header elsewhere", mut(func(b []byte) { le.PutUint16(b[2:], 0) }), 2, 3 * g.Seg, false, true},
+		{"good", good, exactTLI(2), a, true, true},
+		{"range low end", good, tliRange{2, 5}, a, true, true},
+		{"range high end", good, tliRange{1, 2}, a, true, true},
+		{"below the range", good, tliRange{3, 5}, a, true, false},
+		{"above the range", good, tliRange{0, 1}, a, true, false},
+		{"wrong timeline", good, exactTLI(3), a, true, false},
+		{"wrong address", good, exactTLI(2), 4 * g.Seg, true, false},
+		{"short", good[:19], exactTLI(2), a, true, false},
+		{"magic", mut(func(b []byte) { b[0] ^= 1 }), exactTLI(2), a, true, false},
+		{"unknown flag", mut(func(b []byte) { le.PutUint16(b[2:], 0x13) }), exactTLI(2), a, true, false},
+		{"every known flag", mut(func(b []byte) { le.PutUint16(b[2:], xlpAllFlags) }), exactTLI(2), a, true, true},
+		{"segment size", mut(func(b []byte) { le.PutUint32(b[32:], 1<<21) }), exactTLI(2), a, true, false},
+		{"block size", mut(func(b []byte) { le.PutUint32(b[36:], 2048) }), exactTLI(2), a, true, false},
+		{"long header cut", good[:39], exactTLI(2), a, true, false},
+		{"first page must be long", mut(func(b []byte) { le.PutUint16(b[2:], 0) }), exactTLI(2), a, true, false},
+		{"short header elsewhere", mut(func(b []byte) { le.PutUint16(b[2:], 0) }), exactTLI(2), a, false, true},
 	} {
-		h, ok := parsePageHeader(tc.b, tc.tli, tc.addr, g, tc.first)
+		h, ok := parsePageHeader(tc.b, tc.r, tc.addr, g, tc.first)
 		if ok != tc.ok {
 			t.Errorf("%s: ok = %v", tc.name, ok)
 		}
@@ -445,6 +589,18 @@ func TestParsePageHeader(t *testing.T) {
 		if ok && tc.name == "short header elsewhere" && h.size != walShortHdrSize {
 			t.Errorf("header = %+v", h)
 		}
+	}
+}
+
+func TestTliRange(t *testing.T) {
+	r := tliRange{3, 5}
+	for tli, want := range map[uint32]bool{2: false, 3: true, 4: true, 5: true, 6: false} {
+		if r.has(tli) != want {
+			t.Errorf("has(%d) = %v", tli, !want)
+		}
+	}
+	if e := exactTLI(4); !e.has(4) || e.has(3) || e.has(5) {
+		t.Errorf("exactTLI(4) = %+v", e)
 	}
 }
 
@@ -475,7 +631,7 @@ func FuzzParsePageHeader(f *testing.F) {
 	f.Add(newSeg(testGeom, 2, 3).bytes()[:64], uint32(2), uint64(3<<20), true)
 	f.Add([]byte{}, uint32(0), uint64(0), false)
 	f.Fuzz(func(t *testing.T, b []byte, tli uint32, addr uint64, first bool) {
-		h, ok := parsePageHeader(b, tli, addr, testGeom, first)
+		h, ok := parsePageHeader(b, tliRange{tli, tli}, addr, testGeom, first)
 		if !ok {
 			return
 		}
@@ -493,9 +649,9 @@ func FuzzParsePageHeader(f *testing.F) {
 
 // Whatever the file holds, the scan returns and never reads more than the segment.
 func FuzzScanSegment(f *testing.F) {
-	s, endOff := twoRecords(3)
+	s := twoRecs(2, 3)
 	s.rec(200)
-	f.Add(s.bytes()[:4096], endOff)
+	f.Add(s.bytes()[:4096], uint64(endOff))
 	f.Add([]byte{}, uint64(0))
 	f.Add(newSeg(testGeom, 2, 3).bytes()[:2048], uint64(40))
 	f.Fuzz(func(t *testing.T, data []byte, off uint64) {
@@ -503,6 +659,27 @@ func FuzzScanSegment(f *testing.F) {
 		if err := os.WriteFile(filepath.Join(dir, walFileName(2, 3, testGeom.Seg)), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, _ = scanTimelineWAL(dir, 2, 3*testGeom.Seg+1+off%(testGeom.Seg-1), testGeom)
+		_, _ = scanParentWAL(dir, 2, nil, 3*testGeom.Seg+1+off%(testGeom.Seg-1), testGeom)
+		_, _ = walEndPosition(dir, testGeom)
+	})
+}
+
+// The same bytes as the file of a descendant, past and at the switch segment.
+func FuzzScanDescendant(f *testing.F) {
+	s := twoRecs(3, 3)
+	s.rec(200)
+	f.Add(s.bytes()[:4096], uint64(endOff), true)
+	f.Add(newSeg(testGeom, 3, 4).bytes()[:2048], uint64(40), false)
+	f.Add([]byte{}, uint64(0), true)
+	f.Fuzz(func(t *testing.T, data []byte, off uint64, atS bool) {
+		dir := t.TempDir()
+		segno := uint64(4)
+		if atS {
+			segno = 3
+		}
+		if err := os.WriteFile(filepath.Join(dir, walFileName(4, segno, testGeom.Seg)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = scanParentWAL(dir, 2, []uint32{3, 4}, 3*testGeom.Seg+1+off%(testGeom.Seg-1), testGeom)
 	})
 }

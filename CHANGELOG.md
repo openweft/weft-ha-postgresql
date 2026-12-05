@@ -47,9 +47,13 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 - Ancestor admission, local to one member: a member recorded on timeline T is
   admitted if `<data_directory>/pg_wal/<T+1>.history` names T as a parent and
   its end of WAL (`max(received, replayed)`) is at or before the switch point
-  and a scan of the member's own `pg_wal` finds no WAL of T at or after it
-  (valid first pages of later segments; a CRC-checked walk of the switch
-  segment, so recycled files with stale bytes are ignored). An unreadable
+  and a scan of the member's own `pg_wal` finds no WAL of T or of a descendant
+  at or after it (go-supervise#10 at 9f853b4: valid first pages of later
+  segments of T and of descendants, whose `xlp_tli` must be in the history
+  lineage; a CRC-checked walk of T's file and `.partial`, and of each
+  descendant's file, for the switch segment, so recycled files with stale bytes
+  are ignored). The announced position of a standby is raised to the end of the
+  WAL held in `pg_wal` (ranking only; admission is unchanged by it). An unreadable
   history, or a scan that cannot decide (no record ends at the switch point, a
   record continues over it, an invalid page, a short file), leaves it refused.
 - A standby whose own LSN or timeline cannot be read after fencing no longer

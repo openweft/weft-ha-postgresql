@@ -8,22 +8,26 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-// Does a member hold WAL of timeline T at or after the switch point S?
+// Does a member hold WAL of a timeline T past the switch point S_T that a higher
+// timeline's history file records for T?
 //
-// A member that stopped on timeline T before the switch point S that a higher
-// timeline's history records for T may keep announcing T, provided it holds no
-// WAL on T at or after S: such WAL is acknowledged work that the election would
-// not see. The end of WAL as SQL reports it cannot answer that (the replay
-// position ignores WAL on T past S that a T+1 file shadows, see
-// XLogFileReadAnyTLI in xlogrecovery.c, and the name of the highest segment is
-// wrong because PostgreSQL recycles old segments under FUTURE names, xlog.c
-// around :3200 and :3994), so the files are read here.
+// A member that stopped on timeline T before S_T may keep announcing T, provided
+// it holds no valid WAL past S_T on T, nor on any timeline U with T < U <= h
+// that follows T in its own history (h is the highest timeline of its pg_wal):
+// such WAL is acknowledged work that the election would not see. The end of WAL
+// as SQL reports it cannot answer that (the replay position ignores WAL on T past
+// S_T that a later file shadows, and the name of the highest segment is wrong
+// because PostgreSQL recycles old segments under FUTURE names), so the files are
+// read here. This is the provisional rule set of go-supervise#10 round 20, head
+// 9f853b4; the wording may still move, which is why validators and walker are
+// parameterised (timeline range and lineage set, segment, switch offset).
 //
-// Layout and rules read from REL_17_STABLE 9ae6f45:
+// Layout and checks read from REL_17_STABLE 9ae6f45:
 //   - xlog_internal.h: XLogPageHeaderData (magic, info, tli, pageaddr, rem_len),
 //     the long header (sysid, seg_size, xlog_blcksz) of a file's first page, the
 //     flags XLP_FIRST_IS_CONTRECORD 0x1 and XLP_LONG_HEADER 0x2, XLOG_PAGE_MAGIC
@@ -32,31 +36,43 @@ import (
 //     xl_rmid, xl_crc);
 //   - xlogreader.c: ValidXLogRecordHeader :1144-1189 (length, prev-link must be
 //     the previous record's position), ValidXLogRecord :1206-1228 (CRC-32C of the
-//     body, then of the header up to xl_crc), the page address check :1326, the
-//     continuation cross-check of xlp_rem_len :771.
+//     body, then of the header up to xl_crc), the page address check :1326.
 //
 // The on-disk integers are native-endian; little-endian is assumed (amd64, arm64).
 //
-// Two rules, both read-only and bounded:
-//  1. A file named for T (also .partial) with a segment number above the one
-//     holding S, whose first page has a valid long header (magic, XLP_LONG_HEADER,
-//     tli = T, pageaddr = the segment's start), holds WAL on T past S. A recycled
-//     file carries another address and a zero-filled one no magic: both are ignored.
-//  2. In T's file at the segment holding S, the records are walked from the
-//     segment's start until one ends exactly at S (S is the end of the last
-//     complete record): its position is P. The record position after S is
-//     MAXALIGN(S) (after the page header when that is a page start). WAL is
-//     present there only if a record header validates: xl_tot_len >= 24 and xl_prev
-//     = P; a record that is complete must also carry a correct CRC-32C, an
-//     incomplete (torn) one counts as present. Stale bytes with another xl_prev,
-//     which a recycled file and a walreceiver that writes only what it received
-//     leave behind, are not WAL.
+// Rules (S = S_T, seg(S) = S / wal_segment_size, files may be .partial):
 //
-// Whatever cannot be decided (no record ends at S, an invalid page on the way, a
-// short or unreadable file, a bound exceeded) is an error: the member is not
-// fresh. That costs liveness only. A member whose WAL on T ends in a record that
-// continues over S, or whose file lost its start, is refused until an operator
-// runs timeline-override or the member is re-cloned.
+//	0. Refuse if, for a timeline U with T < U <= h, (a) a file named for U past
+//	   seg(S) has a valid first page header: magic, long header, xlp_tli in
+//	   (T, U] AND a timeline of the history file (the range, not U alone,
+//	   because the first file named U after a switch in mid segment is a COPY of
+//	   its parent's segment and carries the parent's timeline in its first page;
+//	   the range alone is not enough: the value must appear in the history),
+//	   xlp_pageaddr = the segment's start; or (b) U's file for seg(S) holds a
+//	   validated record starting at or after MAXALIGN(S), or crossing S (the walk
+//	   of rule 2, where each page's xlp_tli is T or a timeline of the history,
+//	   at most U, and never lower than the previous page's: the walk stops there).
+//	1. Refuse if a file named T past seg(S) has a valid first page header (xlp_tli
+//	   = T).
+//	2. Walk the records of T's file for seg(S), and of its .partial when both
+//	   exist (StartupXLOG, xlog.c:5288-5312 at 9ae6f45: at promotion, with
+//	   archiving on, the old timeline's last segment is archived as
+//	   <name>.partial, so a regular file and a .partial can coexist; refuse if
+//	   EITHER refuses), from its first page: each record
+//	   must have xl_tot_len >= 24, an xl_prev equal to the previous record's
+//	   position (the first record has no predecessor in the file), and a correct
+//	   CRC-32C. Refuse if a validated record starts at MAXALIGN(S) (after the page
+//	   header when that is a page start) or crosses S. Admit if the WAL ends or
+//	   the chain breaks below S, or if T has no file for seg(S): stale bytes at S
+//	   are not WAL.
+//
+// "Past seg(S)" means a segment number above seg(S), or at or above it when S
+// starts a segment (the whole file is then at or after S).
+//
+// Whatever cannot be decided is an error, which makes the member not fresh and
+// raises an alert: an I/O error, a file shorter than a page, a leading
+// continuation that cannot be resolved, a record that runs off its segment, a
+// bound exceeded. That costs liveness only.
 
 const (
 	xlogPageMagic   = 0xD116
@@ -79,6 +95,10 @@ var (
 	errWalPage     = errors.New("invalid WAL page header")
 	errWalNotRec   = errors.New("not a record header")
 	errWalGeometry = errors.New("unusable WAL geometry")
+	errWalBound    = errors.New("record walk bound exceeded")
+	// errWalCont: a VALID page header after a record's end carries data of its
+	// own (a continuation), which no chain of records explains.
+	errWalCont = errors.New("valid page after the last record continues a record")
 )
 
 // walGeom is wal_segment_size and wal_block_size in bytes.
@@ -93,26 +113,37 @@ func (g walGeom) valid() bool {
 
 func align8(x uint64) uint64 { return (x + 7) &^ 7 }
 
+// tliRange is the set of timelines a page header may carry: Lo <= xlp_tli <= Hi.
+type tliRange struct{ Lo, Hi uint32 }
+
+func (r tliRange) has(t uint32) bool { return r.Lo <= t && t <= r.Hi }
+
+func exactTLI(t uint32) tliRange { return tliRange{t, t} }
+
 // pageHdr is the part of a validated page header the walker uses.
 type pageHdr struct {
 	info   uint16
+	tli    uint32
 	remLen uint32
 	size   uint64 // header size: 40 when long, else 24
 }
 
+// inLineage: a nil set admits every timeline; otherwise xlp_tli must be a member.
+func inLineage(set map[uint32]bool, tli uint32) bool { return set == nil || set[tli] }
+
 // parsePageHeader validates the header at the start of b for the page that must
-// be at pageaddr on timeline tli. first requires the long header of a file's
+// be at pageaddr on a timeline of r. first requires the long header of a file's
 // first page. A long header must also carry this server's segment and block size.
-func parsePageHeader(b []byte, tli uint32, addr uint64, g walGeom, first bool) (pageHdr, bool) {
+func parsePageHeader(b []byte, r tliRange, addr uint64, g walGeom, first bool) (pageHdr, bool) {
 	if len(b) < 20 {
 		return pageHdr{}, false
 	}
 	le := binary.LittleEndian
 	info := le.Uint16(b[2:])
-	if le.Uint16(b[0:]) != xlogPageMagic || info&^xlpAllFlags != 0 || le.Uint32(b[4:]) != tli || le.Uint64(b[8:]) != addr {
+	if le.Uint16(b[0:]) != xlogPageMagic || info&^xlpAllFlags != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
 		return pageHdr{}, false
 	}
-	h := pageHdr{info: info, remLen: le.Uint32(b[16:]), size: walShortHdrSize}
+	h := pageHdr{info: info, tli: le.Uint32(b[4:]), remLen: le.Uint32(b[16:]), size: walShortHdrSize}
 	if info&xlpLongHeader != 0 {
 		if len(b) < walLongHdrSize || uint64(le.Uint32(b[32:])) != g.Seg || uint64(le.Uint32(b[36:])) != g.Blk {
 			return pageHdr{}, false
@@ -129,14 +160,16 @@ type walSeg struct {
 	r      io.ReaderAt
 	size   uint64
 	g      walGeom
-	tli    uint32
-	base   uint64 // LSN of the segment's first byte
+	tli    tliRange
+	in     map[uint32]bool // when non-nil, xlp_tli must also be a member (the history's lineage)
+	last   uint32          // xlp_tli of the previous page read: it never goes down
+	base   uint64          // LSN of the segment's first byte
 	buf    []byte
 	bufIdx uint64
 	have   bool
 }
 
-func newWalSeg(r io.ReaderAt, size uint64, g walGeom, tli uint32, base uint64) *walSeg {
+func newWalSeg(r io.ReaderAt, size uint64, g walGeom, tli tliRange, base uint64) *walSeg {
 	return &walSeg{r: r, size: min(size, g.Seg), g: g, tli: tli, base: base}
 }
 
@@ -171,9 +204,10 @@ func (w *walSeg) hdr(idx uint64) (pageHdr, error) {
 		return pageHdr{}, err
 	}
 	h, ok := parsePageHeader(b, w.tli, w.base+idx*w.g.Blk, w.g, idx == 0)
-	if !ok {
+	if !ok || !inLineage(w.in, h.tli) || h.tli < w.last {
 		return pageHdr{}, fmt.Errorf("%w: page %d", errWalPage, idx)
 	}
+	w.last = h.tli
 	return h, nil
 }
 
@@ -247,8 +281,9 @@ func (w *walSeg) readRecord(pos uint64, wantCRC bool) (rec walRecord, err error)
 }
 
 // nextStart is where the record after one ending at end begins: MAXALIGN(end),
-// and past the page header when that is a page start (which must then be valid and
-// not a continuation). A result at or past the segment's end is returned as is.
+// and past the page header when that is a page start (which must then be valid;
+// a valid page that continues a record is errWalCont). A result at or past the
+// segment's end is returned as is.
 func (w *walSeg) nextStart(end uint64) (uint64, error) {
 	e := align8(end)
 	if e >= w.g.Seg || e%w.g.Blk != 0 {
@@ -259,23 +294,33 @@ func (w *walSeg) nextStart(end uint64) (uint64, error) {
 		return 0, err
 	}
 	if h.info&xlpFirstContrec != 0 || h.remLen != 0 {
-		return 0, fmt.Errorf("%w: page at %d continues a record", errWalPage, e)
+		return 0, errWalCont
 	}
 	return e + h.size, nil
 }
 
-// predecessor walks the records of the segment from its start until one ends
-// exactly at sOff, and returns that record's offset.
-func (w *walSeg) predecessor(sOff uint64) (uint64, error) {
+// walkChain walks the validated records of the segment from its first page and
+// calls visit(offset, record) for each; visit returns true to stop. The chain
+// ends, with a nil error, where the first page is invalid, a record fails
+// validation (length, prev-link to the previous record, CRC-32C, an invalid
+// continuation page), or the segment ends. A first page that continues a record
+// of the previous file is skipped: it must resolve within limit bytes into the
+// segment, else the walk cannot be decided. It returns the offset of the first
+// record's position (after the header and that continuation). Errors: I/O, a
+// short file, a record that runs off the segment, errWalCont, errWalBound.
+func (w *walSeg) walkChain(limit uint64, visit func(cur uint64, rec walRecord) bool) (uint64, error) {
 	h, err := w.hdr(0)
 	if err != nil {
+		if errors.Is(err, errWalPage) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	cur := h.size
 	if h.info&xlpFirstContrec != 0 {
 		rem := uint64(h.remLen)
 		if rem == 0 {
-			return 0, fmt.Errorf("%w: continuation of length 0", errWalPage)
+			return 0, fmt.Errorf("leading continuation of length 0: %w", errWalPage)
 		}
 		for pg := uint64(0); ; {
 			if left := (pg+1)*w.g.Blk - cur; rem <= left {
@@ -286,81 +331,84 @@ func (w *walSeg) predecessor(sOff uint64) (uint64, error) {
 			}
 			pg++
 			ph, err := w.hdr(pg)
-			if err != nil {
-				return 0, err
+			if err == nil && (ph.info&xlpFirstContrec == 0 || uint64(ph.remLen) != rem) {
+				err = errWalPage
 			}
-			if ph.info&xlpFirstContrec == 0 || uint64(ph.remLen) != rem {
-				return 0, fmt.Errorf("%w: continuation at page %d", errWalPage, pg)
+			if err != nil {
+				return 0, fmt.Errorf("leading continuation cannot be resolved at page %d: %w", pg, err)
 			}
 			cur = pg*w.g.Blk + ph.size
 		}
+		if cur > limit {
+			return 0, fmt.Errorf("leading continuation runs to %d, past %d", cur, limit)
+		}
 	}
-	if cur, err = w.nextStart(cur); err != nil {
-		return 0, err
+	start := cur
+	step := func(end uint64) (uint64, bool, error) {
+		n, err := w.nextStart(end)
+		if errors.Is(err, errWalPage) {
+			return 0, true, nil
+		}
+		return n, false, err
+	}
+	cur, done, err := step(cur)
+	if done || err != nil {
+		return start, err
 	}
 	var prev uint64
 	for i := uint64(0); i <= w.g.Seg/walRecHdrSize; i++ {
-		if cur >= sOff {
-			return 0, fmt.Errorf("no record ends at the switch point: the next starts at %d, past %d", cur, sOff)
+		if cur >= w.g.Seg {
+			return start, nil
 		}
-		rec, err := w.readRecord(cur, false)
-		if err != nil {
-			return 0, fmt.Errorf("walking to the switch point at %d: %w", cur, err)
+		rec, err := w.readRecord(cur, true)
+		switch {
+		case errors.Is(err, errWalNotRec), errors.Is(err, errWalPage):
+			return start, nil
+		case err != nil:
+			return start, err
+		case !rec.CRCOK || (i > 0 && rec.Prev != prev):
+			return start, nil
 		}
-		if i > 0 && rec.Prev != prev {
-			return 0, fmt.Errorf("record at %d has prev-link %d, want %d", cur, rec.Prev, prev)
-		}
-		if rec.End == sOff {
-			return cur, nil
-		}
-		if rec.End > sOff {
-			return 0, fmt.Errorf("the record at %d continues over the switch point (ends at %d, switch point %d)", cur, rec.End, sOff)
+		if visit(cur, rec) {
+			return start, nil
 		}
 		prev = w.base + cur
-		if cur, err = w.nextStart(rec.End); err != nil {
-			return 0, err
+		if cur, done, err = step(rec.End); done || err != nil {
+			return start, err
 		}
 	}
-	return 0, errors.New("record walk bound exceeded")
+	return start, errWalBound
 }
 
-// afterSwitch reports whether a record follows the predecessor ending at sOff.
-func (w *walSeg) afterSwitch(sOff, pAbs uint64) (bool, error) {
-	p := align8(sOff)
-	if p >= w.g.Seg {
-		return false, nil // the next segment's first page: rule 1 reads it
+// holdsAtS applies rule 2 to this file: a validated record starting at or after
+// the switch offset sOff (> 0), or crossing it, is WAL; where the chain ends or
+// breaks below sOff there is none.
+func (w *walSeg) holdsAtS(sOff uint64) (bool, error) {
+	holds := false
+	_, err := w.walkChain(sOff, func(cur uint64, rec walRecord) bool {
+		holds = rec.End > sOff || cur >= sOff
+		return holds
+	})
+	if errors.Is(err, errWalCont) {
+		return true, nil
 	}
-	pos := p
-	if p%w.g.Blk == 0 {
-		h, err := w.hdr(p / w.g.Blk)
-		if errors.Is(err, errWalPage) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if h.info&xlpFirstContrec != 0 || h.remLen != 0 {
-			return true, nil // a valid page that follows S with data of its own
-		}
-		pos = p + h.size
+	return holds, err
+}
+
+// lastEnd is the position just after the last validated record of the file (or
+// after its first page header and leading continuation when it holds none), as an
+// offset. It tolerates what holdsAtS must refuse: a record that runs off the
+// segment simply ends the walk. Ranking only.
+func (w *walSeg) lastEnd() (uint64, error) {
+	var last uint64
+	first, err := w.walkChain(w.g.Seg, func(_ uint64, rec walRecord) bool {
+		last = rec.End
+		return false
+	})
+	if errors.Is(err, errWalCont) || errors.Is(err, errWalShort) {
+		err = nil
 	}
-	rec, err := w.readRecord(pos, true)
-	switch {
-	case errors.Is(err, errWalNotRec):
-		return false, nil
-	case !rec.HavePrev:
-		if err == nil {
-			err = errors.New("record header unreadable")
-		}
-		return false, err
-	case rec.Prev != pAbs:
-		return false, nil
-	case err == nil:
-		return rec.CRCOK, nil
-	case errors.Is(err, errWalShort) || errors.Is(err, errWalPage):
-		return true, nil // torn: a header chained to P with its body missing
-	}
-	return false, err
+	return max(first, last), err
 }
 
 // walFileName is the name of a segment file of timeline tli.
@@ -392,8 +440,9 @@ func parseWalName(name string, segSize uint64) (tli uint32, segno uint64, ok boo
 }
 
 // firstPageValid reports whether the file starts with a valid long page header
-// for (tli, segno): one page is read.
-func firstPageValid(path string, tli uint32, segno uint64, g walGeom) (bool, error) {
+// for segment segno on a timeline of r: one page is read. A file shorter than a
+// page cannot be judged (errWalShort).
+func firstPageValid(path string, r tliRange, in map[uint32]bool, segno uint64, g walGeom) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -411,14 +460,70 @@ func firstPageValid(path string, tli uint32, segno uint64, g walGeom) (bool, err
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
-	_, ok := parsePageHeader(buf[:n], tli, segno*g.Seg, g, true)
-	return ok, nil
+	if uint64(n) < g.Blk {
+		return false, fmt.Errorf("%s: %w", filepath.Base(path), errWalShort)
+	}
+	h, ok := parsePageHeader(buf[:n], r, segno*g.Seg, g, true)
+	return ok && inLineage(in, h.tli), nil
 }
 
-// scanTimelineWAL applies the two rules of the file comment to <dir> for
-// timeline tli and switch point s. present = the member holds WAL on tli at or
-// after s; a non-nil error = it cannot be decided (not fresh).
-func scanTimelineWAL(dir string, tli uint32, s uint64, g walGeom) (present bool, err error) {
+// walFile is one segment file of pg_wal.
+type walFile struct {
+	name  string
+	tli   uint32
+	segno uint64
+}
+
+// listWalFiles reads the directory, bounded by walMaxDirEntries, and returns the
+// segment files for which keep(tli, segno) is true.
+func listWalFiles(dir string, g walGeom, keep func(tli uint32, segno uint64) bool) ([]walFile, error) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = d.Close() }()
+	var out []walFile
+	for seen := 0; ; {
+		names, rerr := d.Readdirnames(256)
+		seen += len(names)
+		if seen > walMaxDirEntries {
+			return nil, fmt.Errorf("more than %d entries in %s", walMaxDirEntries, dir)
+		}
+		for _, n := range names {
+			if t, segno, ok := parseWalName(n, g.Seg); ok && keep(t, segno) {
+				out = append(out, walFile{n, t, segno})
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			return out, nil
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+	}
+}
+
+// openWalSeg opens a segment file for walking.
+func openWalSeg(dir string, f walFile, g walGeom, r tliRange, in map[uint32]bool) (*walSeg, func(), error) {
+	fh, err := os.Open(filepath.Join(dir, f.name))
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := fh.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		_ = fh.Close()
+		return nil, nil, fmt.Errorf("%s: not a regular file (%v)", f.name, err)
+	}
+	w := newWalSeg(fh, uint64(st.Size()), g, r, f.segno*g.Seg)
+	w.in = in
+	return w, func() { _ = fh.Close() }, nil
+}
+
+// scanParentWAL applies rules 0-2 of the file comment to <dir> for the member's
+// timeline t, the timelines desc that follow t in its history (each in (t, h]),
+// and the switch point s of t. holds = the member holds valid WAL past s on t or
+// on a timeline of desc; a non-nil error = it cannot be decided (not fresh).
+func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (holds bool, err error) {
 	if !g.valid() {
 		return false, errWalGeometry
 	}
@@ -430,38 +535,43 @@ func scanTimelineWAL(dir string, tli uint32, s uint64, g walGeom) (present bool,
 	if s%g.Seg == 0 {
 		low = segS // S starts the segment: the whole file is at or after S
 	}
-	d, err := os.Open(dir)
+	want := make(map[uint32]bool, len(desc)+1) // t and its descendants: the files to read
+	want[t] = true
+	below := make(map[uint32]bool, len(desc)) // the descendants alone: valid xlp_tli of rule 0(a)
+	for _, u := range desc {
+		if u <= t {
+			return false, fmt.Errorf("descendant timeline %d is not above %d", u, t)
+		}
+		want[u] = true
+		below[u] = true
+	}
+	files, err := listWalFiles(dir, g, func(x uint32, segno uint64) bool { return want[x] && segno >= segS })
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = d.Close() }()
-	var atS, later []string
-	for seen := 0; ; {
-		names, rerr := d.Readdirnames(256)
-		seen += len(names)
-		if seen > walMaxDirEntries {
-			return false, fmt.Errorf("more than %d entries in %s", walMaxDirEntries, dir)
+	// A stable order, so that a verdict never depends on the directory's.
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].tli != files[j].tli {
+			return files[i].tli < files[j].tli
 		}
-		for _, n := range names {
-			t, segno, ok := parseWalName(n, g.Seg)
-			switch {
-			case !ok || t != tli:
-			case segno >= low:
-				later = append(later, n)
-			case segno == segS:
-				atS = append(atS, n)
-			}
+		if files[i].segno != files[j].segno {
+			return files[i].segno < files[j].segno
 		}
-		if errors.Is(rerr, io.EOF) {
-			break
+		return files[i].name < files[j].name
+	})
+	for _, f := range files { // rules 1 and 0(a)
+		if f.segno < low {
+			continue
 		}
-		if rerr != nil {
-			return false, rerr
+		r := exactTLI(t)
+		if f.tli != t {
+			r = tliRange{t + 1, f.tli}
 		}
-	}
-	for _, n := range later {
-		_, segno, _ := parseWalName(n, g.Seg)
-		ok, err := firstPageValid(filepath.Join(dir, n), tli, segno, g)
+		var in map[uint32]bool
+		if f.tli != t {
+			in = below // the value must appear in the history file, not only in the range
+		}
+		ok, err := firstPageValid(filepath.Join(dir, f.name), r, in, f.segno, g)
 		if err != nil {
 			return false, err
 		}
@@ -469,30 +579,110 @@ func scanTimelineWAL(dir string, tli uint32, s uint64, g walGeom) (present bool,
 			return true, nil
 		}
 	}
-	for _, n := range atS {
-		f, err := os.Open(filepath.Join(dir, n))
+	if s%g.Seg == 0 {
+		return false, nil
+	}
+	sOff := s - segS*g.Seg
+	for _, f := range files { // rules 2 and 0(b)
+		if f.segno != segS {
+			continue
+		}
+		var in map[uint32]bool
+		if f.tli != t {
+			in = want // T (a copy's first page) or a timeline of the history, never lower than the page before
+		}
+		w, closeFn, err := openWalSeg(dir, f, g, tliRange{t, f.tli}, in)
 		if err != nil {
 			return false, err
 		}
-		st, err := f.Stat()
-		if err != nil || !st.Mode().IsRegular() {
-			_ = f.Close()
-			return false, fmt.Errorf("%s: not a regular file (%v)", n, err)
-		}
-		w := newWalSeg(f, uint64(st.Size()), g, tli, segS*g.Seg)
-		sOff := s - segS*g.Seg
-		var pOff uint64
-		pOff, err = w.predecessor(sOff)
-		if err == nil {
-			present, err = w.afterSwitch(sOff, w.base+pOff)
-		}
-		_ = f.Close()
+		ok, err := w.holdsAtS(sOff)
+		closeFn()
 		if err != nil {
-			return false, fmt.Errorf("%s: %w", n, err)
+			return false, fmt.Errorf("%s: %w", f.name, err)
 		}
-		if present {
+		if ok {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// walEndPosition is the end of the WAL the files of pg_wal hold, for RANKING
+// only (admission never uses it): the end of the last validated record of the
+// highest segment that has a valid first page, on any timeline. 0 when no file
+// has one. A file that cannot be read is skipped, and a timeline without a file
+// (a standby that holds U's history file but no WAL of U) contributes nothing:
+// it is never an error here. Regular files and .partial files both count.
+//
+// With the history file of M, the highest timeline in the directory, a file of U
+// counts only from segment seg(S_{U-1}), where S_{U-1} is the switch point at
+// which U left its predecessor (the scan of a descendant starts at
+// max(S_T, S_{U-1}) and S_{U-1} >= S_T): below it a file of U is a copy or
+// stale. That covers T and every descendant, and also the ancestors of T (a
+// superset, harmless for a ranking). A timeline absent from that history is
+// skipped; when the history cannot be read, every file counts.
+func walEndPosition(dir string, g walGeom) (uint64, error) {
+	if !g.valid() {
+		return 0, errWalGeometry
+	}
+	files, err := listWalFiles(dir, g, func(uint32, uint64) bool { return true })
+	if err != nil {
+		return 0, err
+	}
+	var top uint32
+	for _, f := range files {
+		top = max(top, f.tli)
+	}
+	var from map[uint32]uint64 // timeline -> first segment that counts; nil = all
+	if top > 1 {
+		if data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%08X.history", top))); err == nil && len(data) <= historyMaxBytes {
+			if h, err := parseHistory(data, top); err == nil && len(h) > 0 {
+				from = map[uint32]uint64{h[0].TLI: 0}
+				for i := range h {
+					next := top
+					if i+1 < len(h) {
+						next = h[i+1].TLI
+					}
+					from[next] = h[i].Switch / g.Seg
+				}
+			}
+		}
+	}
+	if from != nil {
+		kept := files[:0]
+		for _, f := range files {
+			if lo, ok := from[f.tli]; ok && f.segno >= lo {
+				kept = append(kept, f)
+			}
+		}
+		files = kept
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].segno > files[j].segno })
+	var best uint64
+	for i := 0; i < len(files); {
+		j := i
+		for j < len(files) && files[j].segno == files[i].segno {
+			j++
+		}
+		for _, f := range files[i:j] {
+			ok, err := firstPageValid(filepath.Join(dir, f.name), tliRange{1, f.tli}, nil, f.segno, g)
+			if err != nil || !ok {
+				continue
+			}
+			w, closeFn, err := openWalSeg(dir, f, g, tliRange{1, f.tli}, nil)
+			if err != nil {
+				continue
+			}
+			end, err := w.lastEnd()
+			closeFn()
+			if err == nil {
+				best = max(best, f.segno*g.Seg+end)
+			}
+		}
+		if best != 0 {
+			return best, nil
+		}
+		i = j
+	}
+	return 0, nil
 }

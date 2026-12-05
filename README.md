@@ -180,10 +180,20 @@ so a hostile member name cannot alter the list.
   is at or before that switch point (`readTimeLineHistory`, `timeline.c`) and
   the member's own `pg_wal` holds no WAL of T at or after the switch point S
   (after a restart received and replayed alone can under-state what was
-  flushed). That is read from the files: valid first pages (magic, timeline,
-  page address) of later segments of T, then a CRC-checked walk of the switch
-  segment to the record ending exactly at S and a check for a record chained
-  after S, so stale bytes of a recycled file are not mistaken for WAL. A history
+  flushed). That is read from the files (rules of go-supervise#10 at 9f853b4,
+  `xlog.c:5288-5312` at 9ae6f45): (0) a file or `.partial` of a descendant U
+  of T (the history's timelines above T) past seg(S) with a valid first page
+  (magic, page address, `xlp_tli` in (T,U] AND in the history lineage), and a
+  CRC-checked walk of U's file for seg(S) that refuses on a record at or after
+  MAXALIGN(S) or crossing S, stopping at a page whose timeline is outside the
+  lineage or lower than the page before; (1) a file or `.partial` of T past
+  seg(S) with a valid first page; (2) the same walk over T's file AND T's
+  `.partial` for seg(S). Stale bytes of a recycled file are not mistaken for
+  WAL. Admission rests on these rules alone. The announced position of a
+  standby (`FlushLSN`) is raised, for ranking only, to the end of the WAL held
+  in `pg_wal` for the timelines of the lineage (a superset of T and its
+  descendants; a missing file of a descendant means no records, never not
+  fresh); each call costs a CRC walk over up to one segment. A history
   that cannot be read, an unknown end of WAL, or a scan that cannot decide
   (no record ends at S, a record continues over S, an invalid page, a short
   file, more than 65536 directory entries) leaves it refused. The scan reads
