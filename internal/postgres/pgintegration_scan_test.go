@@ -101,11 +101,43 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 		b.sql(t, "CHECKPOINT")
 	}
 	if recycledFiles(t, waldir, g) == 0 {
-		ents, _ := os.ReadDir(waldir)
+		// PostgreSQL 17 did not recycle here (it removed old segments). Do what
+		// recycling does: rename a real, older segment of timeline 2 to a
+		// future name, bytes untouched, so the first page carries an older
+		// address under a valid magic.
+		ents, err := os.ReadDir(waldir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var oldest, newest uint64
+		var have bool
 		for _, e := range ents {
 			t.Logf("pg_wal: %s", e.Name())
+			tli, segno, ok := parseWalName(e.Name(), g.Seg)
+			if !ok || tli != 2 || strings.HasSuffix(e.Name(), ".partial") {
+				continue
+			}
+			if !have || segno < oldest {
+				oldest = segno
+			}
+			if !have || segno > newest {
+				newest = segno
+			}
+			have = true
 		}
-		t.Fatal("no recycled file with stale bytes appeared: the positive case would prove nothing")
+		if !have {
+			t.Fatal("no segment of timeline 2 in pg_wal")
+		}
+		data, err := os.ReadFile(filepath.Join(waldir, walFileName(2, oldest, g.Seg)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(waldir, walFileName(2, newest+5, g.Seg)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if recycledFiles(t, waldir, g) == 0 {
+			t.Fatal("the crafted recycled file is not seen as stale: the positive case would prove nothing")
+		}
 	}
 	present, err := scanParentWAL(waldir, 1, nil, s, g)
 	if err != nil || present {
