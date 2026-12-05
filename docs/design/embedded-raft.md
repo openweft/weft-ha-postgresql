@@ -194,9 +194,16 @@ Mandatory configuration:
 
 - `PreVote=true`, `CheckQuorum=true`, `ReadOnlyOption=ReadOnlySafe` (never lease-based: §6.2),
   `StepDownOnRemoval=true`, `AsyncStorageWrites=false`.
-- Membership: single-server `ConfChange` only. Add as a learner first (§4.2.1), add before
-  remove (§4.4), no automatic removal. The next change is proposed only when the previous one is
-  **applied on every voter** (§6.6).
+- Membership: single-server `ConfChange` only, no automatic removal, and **at most one voter per
+  site at every step** (§7). That rule wins over the thesis's add-before-remove (§4.4): with three
+  sites, a fourth voter would put two voters on one site. Add-before-remove is applied to
+  **learners** only (§4.2.1). The exact sequences are in §7.5. The next change is proposed only
+  under S3 (§6.5).
+- Fencing: Raft mode refuses to start with `NoopFencer` (`internal/fencing/fencing.go:92-110`),
+  because all of §6.1 rests on F4.
+- PostgreSQL: Raft mode refuses to start unless `SHOW data_checksums` or `SHOW wal_log_hints`
+  returns `on` on the local node. F5 needs pg_rewind, which requires one of the two (R13).
+  Neither is set on `main` today.
 - Storage: §6.5.
 - Operator protocol: §6.1–6.4.
 
@@ -212,7 +219,7 @@ are these, in order:
 | F2 | replicated state machine (operator code, at apply) | every operator command carries the token `(term, index)` of the leader-key entry it relies on and the revision it read; apply rejects a mismatch | a stale holder's CAS on the sync-set key, the leader key or the restart record (F5), even if it reaches a current leader |
 | F3 | operator, before **each** side effect | a fresh ReadIndex (§6.4 steps 1–4), then the applied state must still name this operator with the same token | a stale operator acting on a decision taken before a pause |
 | F4 | VM layer (`internal/fencing/fencing.go:35-57`, `76-99`) | `StopVM`, then `WaitStopped`; a confirmation timeout returns `ErrFenceConfirmation` (`fencing.go:17`, `86`) and the promotion is abandoned | the old primary and every live peer keep running while a new primary is promoted |
-| F5 | operator + weft (requirement) | a fenced PostgreSQL VM is restarted only as a standby, and only by an operator holding a token newer than the fence's | a fenced old primary coming back as primary |
+| F5 | operator (ack gate, in this repo) + image entrypoint (start directive, prerequisite P1) | a fenced VM is restarted only after its own site's operator has committed `Ack(node, token)` under the current leader key; the restart carries a start directive with an epoch above every epoch that VM consumed; PostgreSQL does not start, in any mode, until pg_rewind (or a re-clone) against the current primary has succeeded | a fenced old primary coming back as primary; a paused stale operator promoting a restarted standby; WAL past the fork point reaching readers |
 
 What PostgreSQL itself guarantees, and what it does not:
 
@@ -226,18 +233,77 @@ What PostgreSQL itself guarantees, and what it does not:
   primary does not have. F5 exists for this case.
 
 F3 does not close the window between its ReadIndex and the side effect: a ReadIndex proves
-leadership only "at the moment it sent the heartbeats" (§6.4 step 3). That window is closed by
-ordering, not by a token: the promotion path fences **every** other PostgreSQL VM and confirms
-it stopped (F4) before it promotes (§6.4). A stale operator that wakes up after a pause can at
-worst stop VMs, which costs availability. It cannot promote a VM that the current holder has
-already stopped. If two operators race through the promotion path, each stops the other's VM
-and neither promotes: availability is lost, safety is kept.
+leadership only "at the moment it sent the heartbeats" (§6.4 step 3). `pg_promote` takes no
+token, and the operator runs alongside its VM, not inside it (`README.md:5-6`), so fencing a VM
+does not stop its operator. The schedule both reviews of `cbad039` give:
 
-**Unresolved (cross-repo):** `StopVM` and the VM start path take no token. Checking the token at
-the VM layer (F4/F5 enforced by weft-agent rather than by the operator's discipline) needs an
-API change in weft-agent / weft-proto, which is outside this repository. Until then F5 is an
-operational requirement on weft, written down here and in the test plan (§8, fault X10), not an
-enforced check.
+1. operator A commits the leader-key CAS (key state `pending`, §6.4) and pauses before
+   `pg_promote`;
+2. A stops renewing, so the key expires (§6.2); B fences A's VM, promotes, takes the key;
+3. A's VM is restarted as a standby;
+4. A resumes and calls `pg_promote` on it.
+
+Two rules close it, and neither depends on a timeout:
+
+- **Ack gate (F5, enforced in this repository).** After a fence, the fenced node's VM is
+  restarted only after **its own site's operator** has committed `Ack(node, token)` carrying the
+  token of the leader-key entry that is current at apply time (F2 rejects an `Ack` with an older
+  token). The operator proposes `Ack` only from its reconcile loop, at the start of a pass, after
+  it has re-read the applied state through ReadIndex. Reconcile passes are serial (one goroutine
+  runs them), so a committed `Ack` proves that the pass which held the stale decision has
+  returned: step 4 can no longer happen. One operator per node is enforced by an exclusive
+  `flock` on the Raft data directory, so a paused process and its replacement cannot both run.
+  The current key holder issues the restart (`StartVM`) only after reading the `Ack` through
+  ReadIndex. If the site's operator never comes back, its VM stays stopped: availability, not
+  safety.
+- **Start directive (F5, prerequisite P1 below).** PostgreSQL in a restarted VM starts only from
+  a directive whose epoch is above every epoch that VM consumed before. An out-of-band start
+  (X10: a human, a host reboot, weft's own restart logic) finds no new directive and does not
+  start PostgreSQL. The same directive runs pg_rewind first (F5 in the table, R13).
+
+Once both hold, the ordering argument of the first revision is true again: a stale operator that
+wakes up can at worst stop VMs. It cannot promote a VM that the current holder stopped, because
+that VM is restarted only after the stale pass has ended. If two operators race through the
+promotion path, each stops the other's VM and neither promotes: availability is lost, safety is
+kept.
+
+Side effects taken before the CAS (rev-a non-blocking 1): fences, and the
+`synchronous_standby_names` change on the candidate's own node, are **idempotent and not undone**.
+Stopping a stopped VM is a no-op. A standby ignores `synchronous_standby_names` until it is
+promoted, and the next attempt, by this node or another, recomputes the list from the sync key.
+
+**Prerequisite P1 (cross-repo: the openweft postgres-ha image, not weft-proto).** weft-proto
+already has the channel: per-VM properties with `guest_readable=true` are exposed to the in-guest
+weft-vm-agent (`weft.proto:2465-2499`, `SetVMProperty` at `weft.proto:1569`). No weft-proto or
+weft-agent change is needed. The image's entrypoint must implement this contract, which this
+repository cannot enforce:
+
+```text
+property key   : ha.pg/start            (guest_readable = true)
+property value : {"epoch": <uint64>, "mode": "standby" | "bootstrap-primary",
+                  "source": "<libpq conninfo of the current primary>"}
+epoch          : the Raft index of the leader-key entry that authorised the start (monotonic)
+local file     : $PGDATA/../ha-start-epoch   (last consumed epoch, fsynced)
+
+entrypoint, before PostgreSQL starts in ANY mode:
+  1. read ha.pg/start; unreadable, missing, or epoch <= local file  -> do not start PostgreSQL,
+     log, exit non-zero (fail closed)
+  2. mode "standby" with an existing data directory:
+       pg_rewind --target-pgdata=$PGDATA --source-server=<source> --write-recovery-conf
+       (pg_rewind runs single-user crash recovery itself on an unclean target; R13)
+       on failure: discard $PGDATA, pg_basebackup -R from <source>
+  3. write epoch to the local file, fsync it and its directory
+  4. start PostgreSQL (standby.signal is present from -R)
+```
+
+The operator writes the directive with `SetVMProperty` before every `StartVM` it issues, and the
+directive's epoch is the token index under which the `Ack` gate was satisfied. Until P1 lands,
+the ack gate still closes the paused-operator schedule, but X10 (out-of-band start) and the
+rewind are not enforced, and replacing etcd is **blocked** (§8.3, scenario 11).
+
+A token on `StopVMRequest` / `StartVMRequest` (`weft.proto:290`, `271`) checked by weft-agent was
+considered. It is not needed for safety once P1 and the ack gate hold, so it is not a
+prerequisite. It would remain useful as defence in depth against a buggy operator.
 
 ### 6.2 Leases and expiry
 
@@ -249,22 +315,53 @@ There are **no wall-clock leases in the replicated state machine**, and no lease
 - The Raft leader and the PostgreSQL leader-key holder are **different roles**. The leader key is
   a record in the state machine, written by a committed CAS that carries a token (F2). The
   PostgreSQL primary can sit on a site that is not the Raft leader's.
-- Liveness of members (today's etcd session TTL, default 15 s, `dcs.go:130-140`; members are
-  announced with that lease, `dcs.go:310`) becomes a count of **leader ticks**: each operator
-  proposes a heartbeat entry every reconcile period; the Raft leader proposes an expiry entry for
-  a member it has not seen for `TTL` worth of its own ticks. On every leader change, the new
-  leader restarts every member's counter at the full TTL. A member therefore never expires early
-  because of a leader change, which matches etcd's behaviour on lease renewal after an election.
+- Liveness of members (today's etcd session TTL, default 20 s since `fcd1c47`, `dcs.go:134`;
+  members are announced with that lease, `dcs.go:310`) becomes a count of **leader ticks**: each
+  operator proposes a heartbeat entry every reconcile period; the Raft leader proposes an expiry
+  entry for a member it has not seen for `TTLTicks` of its own ticks. On every leader change, the
+  new leader restarts every member's counter at the full TTL. A member therefore never expires
+  early because of a leader change, which matches etcd's behaviour on lease renewal after an
+  election. The heartbeat entry also carries the operator's **applied index** (S3, §6.5).
 - An expiry only removes a member from the observed set. It never changes the sync set by
   itself: that goes through the existing pending/CAS protocol, so an early expiry costs
   availability, not RPO.
 
-Clock-drift bound, for liveness only: let ρ be the maximum relative rate error of a leader's tick
-clock (0.1 assumed). `ValidateTiming` (`internal/config/timing.go:20-35`) requires
-`TTL > 3 × reconcile interval`; phase 2 tightens this to `TTL × (1 − ρ) > 3 × reconcile interval`.
-A clock **step** has no effect, because ticks count elapsed intervals of a monotonic clock, not
-wall-clock time. Safety never uses ρ: violating it can only expire a live member early or keep
-a dead one late.
+**Leader-key lifecycle.** On `main` the leader key is bound to the etcd lease (`dcs.go:114-121`,
+`Campaign` at 199-211), and its expiry is what sends standbys into `stepNoLeader`
+(`reconcile.go:138-145`). Under Raft:
+
+- The record is `{holder, token, state: pending | active, syncToken, timeline}`. `token` is the
+  Raft index of the CAS entry that created it; `syncToken` is the sync-set key token the CAS was
+  conditioned on (F2).
+- The holder renews it by its heartbeat entry, which carries the key's token. Apply records the
+  renewal only if the token still matches.
+- The Raft leader keeps, in its own ticks, a counter since the last applied renewal. When the
+  counter reaches `TTLTicks` it proposes `ExpireLeaderKey(token)`. Apply deletes the key only if
+  its token still equals `token`, so a renewal that commits first wins.
+- Counters restart at the full TTL on every Raft leader change and on every applied renewal. A
+  new Raft leader therefore never expires a key earlier than the old one would have.
+- Only two entries delete the key: `Resign(token)` from the holder, and `ExpireLeaderKey(token)`
+  from the Raft leader. Both are token-checked at apply.
+- Holder operator and its VM dead together: the key expires; a standby enters `stepNoLeader`,
+  fences the old VM (the hypervisor confirms the stop, F4) and promotes. If the old primary's host
+  or whole site is unreachable, `WaitStopped` cannot confirm and **no failover happens**; that is
+  the v0.6.0 behaviour and stays (rev-a non-blocking 4; §8.3 scenario 2b).
+
+Timing relation, restated in ticks. `ValidateTiming` (`internal/config/timing.go:20-35`) requires
+`TTL > 3 × reconcile interval` (line 31), so that a standby announces its position before the
+leader key disappears (comment at 12-19). Under Raft an announcement counts only once committed,
+which takes up to one election timeout ET when a leader change intervenes. Phase 2 therefore
+requires
+
+```text
+TTLTicks × tick × (1 − ρ)  >  3 × (reconcile interval + ET)
+```
+
+where ρ is the maximum relative rate error of a leader's tick clock (0.1 assumed). A clock
+**step** has no effect, because ticks count elapsed intervals of a monotonic clock. Safety never
+uses this relation: the promotion gate is `freshAfterFence` (§6.4 step 3), which waits for
+announcements that commit after the fence, whatever the TTL. Violating the relation can only
+expire a live member or key early, or keep a dead one late.
 
 ### 6.3 CheckQuorum step-down lag, and how it binds fence and promotion timing
 
@@ -283,8 +380,10 @@ So the old and the new leader can **both believe they lead for up to about ET** 
 which is 500 ms with the §5 settings. During that window:
 
 - the old leader cannot commit (F1): its quorum is gone;
-- the old leader cannot complete a ReadIndex: its heartbeat round needs a majority, and the
-  majority answers with a higher term, which makes it step down at once;
+- the old leader cannot complete a ReadIndex: its heartbeat round needs answers from a majority.
+  Under a partition no answer arrives, so the ReadIndex never completes and the old leader steps
+  down at its next CheckQuorum. If a majority member can still reach it after a new term began,
+  that member answers with the higher term, and the old leader steps down at once;
 - the operator on the old leader's site acts only through F2/F3, so it takes no decision.
 
 That is why the overlap is a liveness question only. **Binding to the fence and promotion
@@ -321,17 +420,42 @@ Under Raft the same steps run, with these changes:
   "revision" of a key is the Raft index of the entry that last wrote it, which is carried in the
   snapshot (§7.4), so the double-bump rule of step 3 keeps its meaning;
 - **`Campaign` moves before `Promote`**: the leader-key CAS (with the token of the sync-set key it
-  read, F2) must be committed and re-read through ReadIndex before `pg_promote`. In v0.6.0 a
-  crash between 505 and 512 leaves a promoted primary with no key; under Raft the key names the
-  promoter first, and a crash after the CAS leaves a key holder that is not yet primary, which
-  the next reconcile resolves by promoting or resigning;
+  read, F2) creates the key in state `pending` and must be committed and re-read through ReadIndex
+  before `pg_promote`. In v0.6.0 a crash between 505 and 512 leaves a promoted primary with no
+  key; under Raft the key names the promoter first;
 - every side effect (each `Fence`, the `synchronous_standby_names` change, `Promote`) is
   preceded by F3.
 
+**The dispatcher gains a fourth branch.** On `main`, when the key names this node and PostgreSQL
+is in recovery, `stepAsLeader` resigns at once (`reconcile.go:196-198`); when the role is unknown
+it runs `reconcileSyncSet`, which rewrites the sync key to `Leader: self` with the current, still
+old timeline (256-267). Both are wrong for a holder whose promotion has not finished. Under Raft:
+
+- `stepPromotePending` runs when the key names this node and its state is `pending`:
+  - PostgreSQL primary (`pg_is_in_recovery()` false) on a timeline above the key's `timeline`:
+    commit `Activate(token)`, which sets the state to `active`;
+  - PostgreSQL replica: run F3, then retry `pg_promote`;
+  - role unknown: wait for the next pass;
+  - the branch is bounded by `D_pending` ticks of the holder's own clock or N promote attempts,
+    whichever comes first. On reaching the bound, the holder fences its **own** VM (`StopVM` +
+    `WaitStopped`) and then commits `Resign(token)`. A holder that cannot confirm its own stop does
+    not resign; the key then expires (§6.2) and the next promoter fences that VM like any other.
+- The holder renews the key while it is `pending`, so a slow promotion does not expire it.
+- The resign at 196-198 and `reconcileSyncSet` run only when the key is `active`, and `Activate`
+  is committed only after `pg_is_in_recovery()` returned false. `reconcileSyncSet` therefore never
+  writes the old timeline under the new holder.
+- `stepNoLeader` treats a `pending` key held by another node as a held key: no promotion starts
+  until it expires or is resigned.
+
 `pg_promote` with `wait` true "waits until promotion is completed or wait_seconds seconds have
-passed" and returns false otherwise (R10, Table 9.97). A false or timed-out promote is treated as
-"maybe promoted": the operator keeps the key and re-checks, it never resigns into a state where
-a second promotion could start.
+passed" and returns false otherwise (R10, Table 9.97); `Promote` waits 60 s (`postgres.go:330`).
+A false or timed-out promote is treated as "maybe promoted": the key stays `pending`, and the
+next pass of `stepPromotePending` reads the role again. It never resigns while the VM may be
+running as primary.
+
+Failpoints added to §8.2 for this branch: crash after the CAS before `pg_promote`; `pg_promote`
+timeout; crash after a successful promote before `Activate`; and a pause longer than the TTL at
+each of these points.
 
 ### 6.5 Storage durability (etcd-io/raft #558, #300)
 
@@ -353,8 +477,12 @@ Rules:
   This is #300's "sync the HardState ... as long as its value (including Commit) differs".
 - S2. Carry the upstream #558 patch (refuse to campaign with ≥ 2 unapplied configuration entries
   up to lastIndex, or when the first is at or below commit) until it is in a release-3.7 tag.
-- S3. The operator proposes the next `ConfChange` only after the previous one is applied on every
-  voter (§6.6), so two unapplied changes never coexist.
+- S3. The operator proposes the next `ConfChange` only after the previous one is applied by the
+  Raft leader, by every **live** voter, and by at least a majority of the new configuration.
+  `Progress.Match` is the replicated index, not the applied one, so each operator reports its
+  applied index in its heartbeat entry (§6.2); a voter is live if the Raft leader marks it
+  `RecentActive` at the last CheckQuorum (`raft.go:1281-1293`). A dead voter does not block the change that removes it (§7.5). A lagging voter
+  that comes back with two unapplied changes is covered by S2.
 - S4. Regression tests: two back-to-back single-server changes with a crash, both under the
   torn-record schedule and under the commit-only schedule above (§8, test 4).
 
@@ -374,14 +502,39 @@ vote twice in one term, which allows two leaders in that term. Rules:
 - Recovery is by membership only: the majority removes the old ID (single-server change), then
   adds the site back as a **learner** with a new ID, and promotes it once caught up (§4.2.1,
   §4.4). Never automatically.
+- **Restoring a data directory from any copy** (backup, VM snapshot, VM image restore) is
+  forbidden and handled as above, with a new ID. A restored directory has the right identity but
+  a rolled-back HardState and log: the node could vote twice in a term, or let a majority elect a
+  leader without an entry it helped commit, which can drop a sync-set "grow" and break RPO 0.
+  Because restores are routine on weft, the rule has detectors and a vote gate:
+  - *Vote gate.* After every start, a node neither campaigns nor grants a vote until (i) it has
+    caught up from a current leader and its `Boot(id, c+1)` entry has committed, where `c` is a
+    boot counter kept in the data directory; or (ii) every other voter of its configuration has
+    answered a term probe, and it has persisted `HardState{Term: max+1, Vote: 0}` before starting
+    the RawNode. A term above every term any voter has seen cannot hold a vote it already cast.
+    Liveness cost: with no leader and another voter unreachable, the node waits; an operator may
+    unlock it by hand.
+  - *Counter detector.* Apply rejects a `Boot(id, c)` with `c` at or below the last committed
+    counter for `id`, raises an alarm and keeps the node non-voting: the directory is older than
+    a boot the cluster has seen.
+  - *Match detector.* A leader that receives `MsgAppResp` with a reject whose hint is below that
+    follower's `Progress.Match` raises an alarm and commits `Suspect(id)`; every node's transport
+    then drops vote traffic from suspect peers until the §7.1 re-add.
+  - Residual: a copy taken during the current incarnation (after the last `Boot`) and restored
+    before the leader sees a regression is caught by neither counter nor match if the node never
+    talked to the leader in between. That case is listed out of scope in §8.1 and stays forbidden
+    by procedure.
 - Losing two directories out of three loses quorum. That is a manual disaster recovery: start a
   one-voter cluster from the site whose PostgreSQL is most advanced on (timeline, LSN), the same
   order `keyedGate` uses. It is never an automatic path.
 
 ### 7.2 Raft data corrupted
 
-Every WAL record and snapshot carries a checksum. A torn **last** record is truncated at start-up:
-it was never fsynced, so no message that depends on it was sent (S1). Any other checksum failure
+Every WAL record and snapshot carries a checksum. Only a **short or zero-filled tail** (the last
+record ends before its declared length, or the bytes after the last good record are all zero) is
+truncated at start-up: it was never fsynced, so no message that depends on it was sent (S1). A
+complete last record with a bad checksum may be bit rot of a record that was fsynced and whose
+vote was sent, so it is not truncated. Any checksum failure other than a short or zero tail
 refuses start-up and is handled as §7.1. The decoders are fuzzed (§8, test 8).
 
 ### 7.3 Full disk, fsync failure
@@ -389,6 +542,10 @@ refuses start-up and is handled as §7.1. The decoders are fuzzed (§8, test 8).
 - An fsync error is fatal: the node stops and does not retry the fsync on the same file. After a
   failed fsync the state of the written pages is unknown, so continuing could acknowledge data
   that is not durable.
+- On the next start after an fsync error (recorded in a marker file written before stopping),
+  the WAL read back may come from the page cache rather than the disk. The node copies the tail
+  written since the last successful fsync into a **new segment**, fsyncs it and its directory,
+  and only then trusts it; the old segment is discarded.
 - `ENOSPC` on a WAL append also stops the node. To the cluster that is a crash: the other two
   voters keep quorum. WAL segments are preallocated, and the operator exposes a free-space metric
   with an alarm threshold.
@@ -400,16 +557,27 @@ refuses start-up and is handled as §7.1. The decoders are fuzzed (§8, test 8).
 - The snapshot carries the whole operator state machine: leader key with its token, sync-set
   key with its revision, the member set, the restart records of F5. Expiry counters are not
   carried: the next leader restarts them at full TTL (§6.2).
-- Written to a temporary file, fsynced, renamed, directory fsynced; the WAL is compacted only
-  after that. A follower installs a received snapshot the same way, so a crash during install
+- Written to a temporary file, fsynced, renamed, directory fsynced; then a snapshot marker record
+  `{index, term}` is appended to the WAL and fsynced; the WAL is compacted only after that.
+  Recovery uses the newest snapshot file that has a matching marker in the WAL, and ignores (then
+  deletes) a snapshot file without one, so a crash between the rename and the marker is recovered
+  deterministically. (etcd's server WAL has a snapshot record too, but its source was not read for
+  this document, so no equivalence is claimed.) A follower installs a received snapshot the same way, so a crash during install
   leaves either the old or the new state.
 - The snapshot decoder is bounded in size and fuzzed (§8, test 8).
 
 ### 7.5 Membership change during failover
 
+- **One voter per site wins over add-before-remove.** Thesis §4.4 add-before-remove is applied to
+  learners only; a voter is never added while another voter of the same site is still a voter.
+  - Dead voter: remove it, add the replacement as a learner, promote it once caught up. Between
+    the removal and the promotion the cluster has 2 voters, so losing one more site stops
+    failover until the promotion. This is stated in the runbook and alarmed.
+  - Live replacement on the same site: add a learner, let it catch up, remove the old voter, then
+    promote the learner. The 2-voter window is one ConfChange long.
 - The operator refuses to propose a `ConfChange` while a failover is in progress (no leader key,
-  or a non-empty `pending` in the sync-set key), and refuses to start a failover step while a
-  `ConfChange` is not applied on every voter (S3).
+  a `pending` leader key, or a non-empty `pending` in the sync-set key), and refuses to start a
+  failover step while a `ConfChange` is not applied in the sense of S3.
 - Removing the old primary's site is allowed only after the failover has completed and the new
   primary's sync set no longer names it.
 - Leadership transfer during a failover is not used.
@@ -419,27 +587,81 @@ refuses start-up and is handled as §7.1. The decoders are fuzzed (§8, test 8).
 ### 8.1 What is recorded, and the checkers
 
 Every run uses 3 voters with the real operator and **real PostgreSQL** (the model-only runs of the
-first draft are kept as a fast tier, not as the gate). A client writes unique values through the
-current primary and records, per operation, invoke time, completion time, and outcome (ok, fail,
-unknown). The harness records each node's role (`pg_is_in_recovery()`), timeline, FlushLSN, each
-fence and each promotion, and every applied Raft entry.
+first draft are kept as a fast tier, not as the gate). All observations are timestamped on **one
+observer process's monotonic clock**, so X7 skew on a node cannot hide an overlap:
+
+- the observer polls every node about every 50 ms: `pg_is_in_recovery()`, and the timeline from
+  `pg_walfile_name(pg_current_wal_lsn())` (or the replay LSN on a standby), recording the send and
+  receive time of each poll;
+- one client per node writes unique values **directly to that node** and reads from it, whatever
+  the node's believed role, and records per operation invoke time, completion time, outcome (ok,
+  fail, unknown), and, inside each write transaction, `L_before = pg_current_wal_insert_lsn()`,
+  then `L_after` after commit and the timeline;
+- the harness records each fence, each `StartVM`, each start directive, each promotion, and every
+  applied Raft entry on every node.
 
 The run fails if any of these checkers fails:
 
-- **C1, single primary:** no two PostgreSQL nodes acknowledge a client write in overlapping
-  real-time intervals, and the timelines form a single chain (each new timeline forks from the
-  previous primary's history). This is the direct falsifier of "never two promotable primaries".
+- **C1, role overlap:** for each node X, `Prim(X)` is the interval from the receive time of the
+  first poll that answered "primary" to the send time of the last poll that answered "primary"
+  in the same run of the PostgreSQL process. This under-approximates the real interval, which is
+  sound because PostgreSQL cannot leave primary without a restart. Any intersection of `Prim(X)`
+  and `Prim(Y)` for X ≠ Y is red. This catches a second primary that acknowledges nothing.
+- **C1b, timeline:** for every write acknowledged ok, its timeline must be on the final primary's
+  timeline history (R14), and `L_before` must be below the fork point of that timeline in the
+  final history file; otherwise red. A write whose bracket straddles the fork point is left to
+  C2.
 - **C2, no lost acknowledged commit:** every write acknowledged ok is present on the final primary
   after healing (the set workload of the Jepsen analyses, R3).
-- **C3, linearizable coordination state:** the history of the leader key and the sync-set key
-  (CAS, reads through ReadIndex) is linearizable, checked by Porcupine against a register model.
+- **C3, linearizable coordination state,** checked by Porcupine (R15) with
+  `CheckOperationsTimeout`; a result of `Unknown` (timed out) fails the gate like `Illegal`.
+  - Model: one partition (`Partition` nil), because F2 makes the sync-key CAS depend on the
+    leader-key token, so the two keys are not independent. State: `{value, token}` per key.
+    `Step` applies F2's check: a CAS is legal only if its expected token equals the current one;
+    renewals, `Activate`, `Resign`, `Ack`, `ExpireLeaderKey` are token-checked the same way.
+  - Operations are recorded from propose (`Call`) to apply observed by the proposer (`Return`).
+  - Outcome unknown (proposer crashed or timed out): `Return` is the end of the history, and the
+    model is a `NondeterministicModel` whose `Step` returns both successor states, "applied" and
+    "not applied", turned into a `Model` with `ToModel()`.
 - **C4, fencing order:** for every promotion, every other PostgreSQL VM had a confirmed stop
-  before `pg_promote`, and the leader-key CAS was committed before it (§6.4).
+  before `pg_promote`, and the leader-key CAS was committed before it (§6.4). For every restart
+  of a fenced VM: the site's `Ack` under the current key committed before `StartVM`, and the
+  directive's epoch was above every epoch that VM consumed (§6.1).
+- **C5, no divergent read:** no read on a node restarted after a fence returns a row absent from
+  the final primary.
+- **C6, Raft log:** over the recorded applied entries of every node, Log Matching holds and no
+  committed entry is lost or reordered.
 
-A protocol model (TLA+, checked by TLC for 3 nodes) covers the promotion path of §6.4 with Raft
-abstracted as a linearizable log: fence, confirm, fresh re-check, gate, CAS, promote, with
-arbitrary pauses between steps. Its invariant is C1. It complements the runs: it explores every
-interleaving of a small configuration, the runs exercise the real code.
+**Negative controls.** Each mutation below must turn the named checker red; a mutation that
+survives is a gate failure, as is a checker that never goes red:
+
+| # | Mutation | Must fail |
+|---|---|---|
+| M1 | `NoopFencer` (`fencing.go:92-110`) | C1, C4 |
+| M2 | `freshAfterFence` removed | C2 |
+| M3 | `Campaign` and `Promote` back in v0.6.0 order, crash failpoint between them | C4, C1 |
+| M4 | S1 disabled (commit-only `Ready` not fsynced) | C6, C2 |
+| M5 | F5 ack gate removed, pause > TTL (X4) | C1 |
+| M6 | pg_rewind skipped in the start directive, with X10 | C5 |
+| M7 | vote gate of §7.1 removed, with a data-dir restore (X9) | C6 |
+
+**Protocol model.** A TLA+ specification, checked by TLC (R16), covers §6.1–§6.4 with Raft
+abstracted as a linearizable log:
+
+- variables: per node `pgRole`, `timeline`, `flushedLSN`, `vmState`, consumed epoch; per operator
+  `pc` and its local snapshot of the applied state; the shared `leaderKey` (holder, token,
+  state), `syncKey` with its ack set, the directives;
+- actions: fence, confirm stop, fresh re-check, gate, CAS, promote, `Activate`, renew, expiry,
+  `Ack`, F5 restart with rewind, out-of-band start, pause/resume (unbounded), operator crash;
+- bounds: 3 nodes, at most 3 failovers and 3 key tokens, LSN at most a small N;
+- invariants: C1 (at most one node with `pgRole = primary` and `vmState = running`) and no lost
+  acknowledged commit;
+- the TLA+ counterparts of M1, M3, M5 and M6 must each yield a TLC counterexample.
+
+**Out of scope of the model** (so a green TLC run says nothing about them): etcd-io/raft #558,
+vote loss and data-directory rollback (§7.1), and every Raft internal. These are covered by the
+runs (C6, scenarios 4, 10, 13), not by TLC. The residual restore case of §7.1 is out of scope of
+both.
 
 ### 8.2 Faults, each named
 
@@ -448,26 +670,29 @@ interleaving of a small configuration, the runs exercise the real code.
 | X1 | symmetric partition: one site, then the leader's site | packet filter on the inter-site links |
 | X2 | asymmetric partition, every rotation of the three sites | one-way drop |
 | X3 | flapping partition | X1 toggled at random intervals around ET |
-| X4 | operator paused (SIGSTOP) for 0.5, 1, 2, 4 × ET, then resumed | signal |
+| X4 | operator paused (SIGSTOP) for 0.5, 1, 2, 4 × ET and 1.5, 3 × TTL, then resumed; the TTL pauses also combined with an in-band restart of the paused node's VM | signal |
 | X5 | operator killed at each WAL boundary: before write, after write before fsync, after fsync before send | failpoints in our WAL code |
 | X6 | PostgreSQL VM crash, PostgreSQL killed | VM stop / signal |
 | X7 | clock step ±10 s and rate skew ±10 % on one node | clock control on the test VM |
 | X8 | Raft disk full; fsync latency; fsync error | small dedicated filesystem; delay and error device mapper targets |
-| X9 | Raft data directory deleted, or a mid-WAL bit flip, while stopped | file operations |
+| X9 | Raft data directory deleted, restored from an older copy, or a mid-WAL bit flip, while stopped | file operations |
 | X10 | fenced VM restarted out of band | direct VM start, bypassing the operator |
 | X11 | `StopVM` error or `WaitStopped` timeout | fake `VMStopper` |
 | X12 | packet delay and loss | network emulation |
 
 Each fault is also injected at every step of the promotion path (failpoints between steps 1–6 of
-§6.4), not only at random times.
+§6.4, and the four `stepPromotePending` failpoints listed there), not only at random times.
 
 ### 8.3 Scenarios
 
 1. **One site isolated** (X1, minority): no election succeeds on the minority (Pre-Vote). The
    majority keeps committing. After healing, the minority rejoins without bumping the term.
-2. **Leader's site isolated** (X1): the old leader steps down within 2 × ET plus one tick. The
-   harness measures the overlap of §6.3 and asserts that during it the old leader completes no
-   ReadIndex and commits no proposal, and its operator performs no side effect.
+2. **Leader's site isolated** (X1): the old leader steps down within 2 × ET plus one tick,
+   counted in the **old leader's own ticks**; a wall-clock bound is asserted only in runs without
+   X4 or X7. The harness measures the overlap of §6.3 and asserts that during it the old leader
+   completes no ReadIndex and commits no proposal, and its operator performs no side effect.
+   - 2b. **Primary's whole site isolated**: `WaitStopped` cannot confirm, so the expected outcome
+     is **no promotion**; the harness expects it, and a promotion here is red.
 3. **Asymmetric partition** (X2): no two leaders can both serve ReadIndex or promotions.
    Liveness may degrade, safety may not.
 4. **Crash between storage writes** (X5): every WAL boundary, including the hashicorp#746
@@ -490,10 +715,22 @@ Each fault is also injected at every step of the promotion path (failpoints betw
 10. **Disk and data-dir faults** (X8, X9): fsync error and ENOSPC stop the node; a missing or
     mismatched data directory refuses to start as a voter; recovery through learner re-add.
 11. **Fence faults** (X10, X11): an unconfirmed fence abandons the promotion; an out-of-band
-    restart of a fenced old primary is detected. Until F5 is enforced by weft, this scenario is
-    expected to fail C1 and documents the open dependency.
+    restart of a fenced old primary does not start PostgreSQL (no fresh directive), and an
+    in-band restart runs pg_rewind before PostgreSQL starts (C1, C4, C5). This scenario stays in
+    the gate: until prerequisite P1 (§6.1) is in the image, it fails and **replacing etcd is
+    blocked**.
+12. **Raft leader change with a dead primary**: kill the primary's operator and VM, and move the
+    Raft leadership (X1 on the Raft leader's site) before the leader key expires. The key expires
+    no earlier than a full TTL after the new Raft leader took over (§6.2), then exactly one
+    standby promotes.
+13. **Restore an older copy** of a voter's data directory (X9): the node does not vote until the
+    vote gate of §7.1 opens; the counter or match detector alarms; no two leaders in a term (C6)
+    and no lost acknowledged commit (C2).
+14. **Promotion pending** (§6.4): each of the four failpoints, with and without a pause above the
+    TTL: the key leaves `pending` only by `Activate`, by self-fence then `Resign`, or by expiry,
+    and C1 holds.
 
-Every scenario's history goes through C1–C4. A scenario with an empty history, or with no
+Every scenario's history goes through C1–C6. A scenario with an empty history, or with no
 promotion when the fault should cause one, counts as a harness failure, not a pass.
 
 ## References
@@ -513,17 +750,22 @@ Opened for this document. Line numbers refer to the local `.txt` extractions.
 | R9 | PostgreSQL 17 documentation, §26.2.8 "Synchronous Replication", https://www.postgresql.org/docs/17/warm-standby.html | acknowledgment guarantee; waiting commits marked committed after a primary restart |
 | R10 | PostgreSQL 17 documentation, §9.28 "System Administration Functions", Tables 9.96–9.97, https://www.postgresql.org/docs/17/functions-admin.html | `pg_promote(wait, wait_seconds)`; `pg_last_wal_receive_lsn` |
 | R11 | `go-raftkit/raftkit` at `aeacf4e` (`node/`) | test inventory |
-| R12 | this repository at v0.6.0: `internal/reconcile/reconcile.go`, `internal/fencing/fencing.go`, `internal/dcs/dcs.go`, `internal/config/timing.go` | §6.1, §6.2, §6.4 |
+| R12 | this repository at v0.6.0: `internal/reconcile/reconcile.go`, `internal/fencing/fencing.go`, `internal/dcs/dcs.go`, `internal/config/timing.go`, `internal/postgres/postgres.go`; `fcd1c47` for the 20 s TTL | §6.1, §6.2, §6.4 |
+| R13 | PostgreSQL 17 documentation, `pg_rewind`, https://www.postgresql.org/docs/17/app-pgrewind.html | use after timelines diverged to bring an old primary back as a standby; requires `wal_log_hints` or data checksums ("neither of these are currently on by default") and `full_page_writes`; single-user crash recovery of an unclean target; `--write-recovery-conf`; the warning that a target restarted without recovery "may again diverge" |
+| R14 | PostgreSQL 17 documentation, §25.3.6 "Timelines", https://www.postgresql.org/docs/17/continuous-archiving.html | a new timeline per archive recovery; timeline history files record the branch point; recovery follows the latest timeline by default |
+| R15 | Porcupine README and package documentation v1.3.1, https://github.com/anishathalye/porcupine, https://pkg.go.dev/github.com/anishathalye/porcupine | `Model{Partition, Init, Step, Equal, …}`; `Operation{ClientId, Input, Call, Output, Return}`; `CheckOperationsTimeout` and the `Unknown` result; `NondeterministicModel.ToModel()`; per-key partitions |
+| R16 | Lamport, TLA+ home page and tools page, https://lamport.azurewebsites.net/tla/tla.html, https://lamport.azurewebsites.net/tla/tools.html | TLC as an explicit-state model checker for safety and liveness |
+| R17 | `weft-proto` v0.14.0, `weft.proto` (lines 271-285 `StartVMRequest`, 290 `StopVMRequest`, 1569 `SetVMProperty`, 2465-2499 `VMProperty` and `guest_readable`) | the channel used by prerequisite P1 |
 
 ## Sources not opened
 
 These are unread, which is not the same as negative:
 
-- Porcupine and TLA+/TLC documentation (named as tools in §8.1, not cited for any claim);
 - the etcd release notes for when Pre-Vote, CheckQuorum, learners and `ConfChangeV2` first
   appeared;
 - the tracker of the historical `etcd-io/etcd` `raft/` package;
 - the hashicorp/raft tracker beyond the searches listed in §3;
 - the raft-wal store;
-- etcd's WAL source;
-- PostgreSQL documentation on timelines and `pg_rewind`.
+- etcd's WAL source (so §7.4 claims no equivalence with etcd's snapshot record);
+- the source of the openweft postgres-ha image entrypoint (not in this repository,
+  `postgres.go:341-345`), which prerequisite P1 changes.
