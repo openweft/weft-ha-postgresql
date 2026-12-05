@@ -39,9 +39,32 @@ type fakePG struct {
 	overrides   int // per-role/database overrides below on
 	auditErr    error
 	auditCalls  int
+
+	timeline     uint32   // value Timeline returns
+	timelineErr  error    // Timeline fails with it
+	notStreaming []string // standbys with no pg_stat_replication row in 'streaming'
+	streamErr    error    // StreamingAmong fails with it
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
+
+func (f *fakePG) Timeline(ctx context.Context) (uint32, error) {
+	return f.timeline, f.timelineErr
+}
+
+// StreamingAmong returns the names not listed in notStreaming.
+func (f *fakePG) StreamingAmong(ctx context.Context, names []string) ([]string, error) {
+	if f.streamErr != nil {
+		return nil, f.streamErr
+	}
+	var out []string
+	for _, n := range names {
+		if !contains(f.notStreaming, n) {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
 
 // EnsureSyncCommit counts the calls; commitWeak makes it fail to take effect.
 func (f *fakePG) EnsureSyncCommit(ctx context.Context) error {
@@ -127,6 +150,8 @@ type fakeDCS struct {
 	campaigned int
 	resigned   int
 	announced  int
+	epoch      int64           // store revision, +1 per Members call
+	frozen     map[string]bool // members whose announcement never advances
 
 	sync     *dcs.SyncState
 	syncRev  int64
@@ -180,8 +205,23 @@ func (f *fakeDCS) Leader(ctx context.Context) (dcs.Member, bool, error) {
 func (f *fakeDCS) Observe(ctx context.Context) (<-chan dcs.Member, error) {
 	return nil, nil
 }
+
+// Members models a cluster whose members re-announce between two reads: every
+// call advances the store revision and stamps it on each member, except the
+// names in frozen, whose announcement never moves (a member that stopped
+// announcing). The returned slice is a copy.
 func (f *fakeDCS) Members(ctx context.Context) ([]dcs.Member, error) {
-	return f.members, nil
+	f.epoch++
+	out := make([]dcs.Member, len(f.members))
+	copy(out, f.members)
+	for i := range out {
+		if f.frozen[out[i].Name] {
+			out[i].Version = 1
+		} else {
+			out[i].Version = f.epoch + 1
+		}
+	}
+	return out, nil
 }
 func (f *fakeDCS) AnnounceMember(ctx context.Context, self dcs.Member) error {
 	f.announced++

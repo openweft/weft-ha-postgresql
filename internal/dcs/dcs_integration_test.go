@@ -136,8 +136,26 @@ func TestEtcdDCS_AnnounceMemberRoundtrip(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("Members = %d, want 1", len(got))
 	}
+	v1 := got[0].Version
+	if v1 <= 0 {
+		t.Errorf("Version = %d, want the etcd ModRevision (> 0)", v1)
+	}
+	got[0].Version = 0
 	if got[0] != want {
 		t.Errorf("Members[0] = %+v ; want %+v", got[0], want)
+	}
+
+	// The freshness wait of a failover relies on every re-announcement, even
+	// an identical one, moving Version forward.
+	if err := store.AnnounceMember(context.Background(), want); err != nil {
+		t.Fatalf("AnnounceMember again: %v", err)
+	}
+	again, err := store.Members(context.Background())
+	if err != nil || len(again) != 1 {
+		t.Fatalf("Members again: %v, %d", err, len(again))
+	}
+	if again[0].Version <= v1 {
+		t.Errorf("Version after re-announcement = %d, not above %d", again[0].Version, v1)
 	}
 }
 

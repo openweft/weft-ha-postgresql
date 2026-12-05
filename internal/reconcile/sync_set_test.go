@@ -21,6 +21,7 @@ func replicaNode(self string, lsn uint64, store *fakeDCS) (*Reconciler, *fakePG,
 	pg := &fakePG{role: postgres.RoleReplica, lsn: lsn}
 	f := &fakeFencer{}
 	r := New(pg, store, f, time.Second, quietLog())
+	r.sleep = func(context.Context, time.Duration) {} // no real waiting in tests
 	r.SetSelfFn(func() dcs.Member { return dcs.Member{Name: self, DC: "dc-" + self} })
 	return r, pg, f
 }
@@ -94,8 +95,8 @@ func TestStepNoLeader_FencesKeyLeader(t *testing.T) {
 	if !pg.promoted {
 		t.Fatal("did not promote")
 	}
-	if got := strings.Join(f.names, ","); got != "b,old" {
-		t.Fatalf("fenced %q, want the live peer b and the key's leader old", got)
+	if got := strings.Join(f.names, ","); got != "old,b" {
+		t.Fatalf("fenced %q, want the key's leader old first, then the live peer b", got)
 	}
 }
 

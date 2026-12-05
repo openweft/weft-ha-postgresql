@@ -39,6 +39,15 @@ type Member struct {
 	// node-name as the tie-breaker only when LSNs are equal. Zero on
 	// startup before the first observation completes.
 	LSN uint64 `json:"lsn,omitempty"`
+	// Timeline is the member's WAL timeline (postgres.Controller.Timeline),
+	// announced together with LSN: positions on different timelines are not
+	// comparable, so failover compares (Timeline, LSN). Zero means unknown.
+	Timeline uint32 `json:"timeline,omitempty"`
+	// Version is the etcd ModRevision of the member's record, filled by Members
+	// and never written. The store revision only grows (the per-key version
+	// restarts at 1 when a lease expiry deletes and re-creates the key), so a
+	// larger value proves the member announced after a given moment.
+	Version int64 `json:"-"`
 }
 
 // ErrSyncConflict is returned by WriteSync when the sync key changed since it
@@ -64,9 +73,12 @@ type SyncPending struct {
 // Invariant maintained by the leader: every name in synchronous_standby_names
 // is in Members.
 type SyncState struct {
-	Leader  string       `json:"leader"`
-	Members []string     `json:"members"`
-	Pending *SyncPending `json:"pending,omitempty"`
+	Leader  string   `json:"leader"`
+	Members []string `json:"members"`
+	// Timeline is the leader's timeline when it wrote the key; a candidate on
+	// another timeline cannot compare positions and refuses. Zero means unknown.
+	Timeline uint32       `json:"timeline,omitempty"`
+	Pending  *SyncPending `json:"pending,omitempty"`
 }
 
 // DCS abstracts the distributed store. The etcd implementation uses a lease so
@@ -318,6 +330,7 @@ func (d *EtcdDCS) Members(ctx context.Context) ([]Member, error) {
 			d.log.Warn("decode member", "key", string(kv.Key), "err", err)
 			continue
 		}
+		m.Version = kv.ModRevision
 		out = append(out, m)
 	}
 	return out, nil

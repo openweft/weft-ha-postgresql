@@ -184,6 +184,19 @@ so a hostile member name cannot alter the list.
   server setting can forbid that. Role and database defaults found in
   `pg_db_role_setting` below `on` are logged at ERROR and exported as the gauge
   `weft_ha_postgresql_sync_commit_overrides`; they never block the leader.
+- **The B/C gate is a policy check.** The `synchronous_commit` gate before
+  tick B and tick C proves the server-wide setting is `on` or `remote_apply`; it
+  is not proof that a given commit waited for a standby.
+- **Failover decision (RPO 0, 5/5).** The old primary (the key's leader) is
+  fenced first and alone; the candidate then requires a fresh announcement from
+  every sync member (waiting at most 2 x the reconcile interval), re-reads its
+  own position and re-runs the best-member rule on that final data. Positions
+  are compared as (timeline, LSN): a member on a different timeline than the
+  key's, or the candidate itself, refuses the promotion. Only off-DC members
+  whose walsender is `streaming` in `pg_stat_replication` enter the synchronous
+  set (PostgreSQL 17 docs, monitoring, `pg_stat_replication`). At start-up the
+  agent refuses an etcd session TTL that is not above 2 x the reconcile
+  interval.
 - Patroni's caveat applies too: a backend cancelled while waiting for the
   standby makes its not-yet-replicated commit visible locally.
 

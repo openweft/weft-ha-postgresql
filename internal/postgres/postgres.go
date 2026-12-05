@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"unicode"
@@ -51,6 +52,11 @@ type Controller interface {
 	// FlushLSN reports the latest durably received (or replayed, if greater)
 	// WAL position, used to pick the most-advanced standby during failover.
 	FlushLSN(ctx context.Context) (uint64, error)
+	// Timeline reports the WAL timeline (0 = unknown), announced with FlushLSN.
+	Timeline(ctx context.Context) (uint32, error)
+	// StreamingAmong returns the names, among the given ones, that are
+	// streaming from this primary per pg_stat_replication.
+	StreamingAmong(ctx context.Context, names []string) ([]string, error)
 	// Promote turns a standby into the primary.
 	Promote(ctx context.Context) error
 	// Demote reconfigures the instance to follow leaderConnURI as a standby.
@@ -214,6 +220,65 @@ func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 		return 0, fmt.Errorf("flush lsn negative: %d", lsn)
 	}
 	return uint64(lsn), nil
+}
+
+// Timeline returns the WAL timeline this server is on, announced next to
+// FlushLSN because byte positions on different timelines are not comparable.
+// A standby that is streaming reports pg_stat_wal_receiver.received_tli (the
+// timeline of the last WAL location received and flushed, PostgreSQL 17 docs,
+// monitoring-stats, Table 27.16); otherwise, and on a primary, the timeline_id
+// column of pg_control_checkpoint() (docs, functions-info, Table 9.87: the
+// checkpoint's timeline; the docs give no description of the column, so this is
+// our reading: a promotion's end-of-recovery checkpoint carries the new
+// timeline). 0 means unknown.
+func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return 0, err
+	}
+	const q = `SELECT COALESCE(` +
+		`(SELECT received_tli FROM pg_stat_wal_receiver), ` +
+		`(SELECT timeline_id FROM pg_control_checkpoint()), 0)::bigint`
+	var tli int64
+	if err := pool.QueryRow(ctx, q).Scan(&tli); err != nil {
+		return 0, fmt.Errorf("timeline: %w", err)
+	}
+	if tli < 0 || tli > math.MaxUint32 {
+		return 0, fmt.Errorf("timeline out of range: %d", tli)
+	}
+	return uint32(tli), nil
+}
+
+// StreamingAmong returns those of names that currently have a walsender on THIS
+// primary in state 'streaming' (pg_stat_replication.state: "streaming: This
+// WAL sender is streaming changes after its connected standby server has caught
+// up with the primary"; startup, catchup, backup and stopping are not). A name
+// absent from the view is not streaming from this primary, whatever the member
+// directory says. Names match with ASCII-only folding like SyncStandbysSettled.
+func (c *LocalController) StreamingAmong(ctx context.Context, names []string) ([]string, error) {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	const q = `SELECT COALESCE(string_agg(lower(application_name COLLATE "C"), chr(1)), '') ` +
+		`FROM pg_stat_replication WHERE state = 'streaming'`
+	var agg string
+	if err := pool.QueryRow(ctx, q).Scan(&agg); err != nil {
+		return nil, fmt.Errorf("read pg_stat_replication: %w", err)
+	}
+	streaming := map[string]bool{}
+	for s := range strings.SplitSeq(agg, "\x01") {
+		if s != "" {
+			streaming[s] = true
+		}
+	}
+	var out []string
+	for _, n := range names {
+		if streaming[asciiLower(n)] {
+			out = append(out, n)
+		}
+	}
+	return out, nil
 }
 
 // Promote calls pg_promote() with wait=true so the function only returns once
