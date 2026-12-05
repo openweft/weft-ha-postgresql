@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/openweft/weft-ha-postgresql/internal/config"
 )
 
 // The agent refuses, before it starts anything, an etcd session TTL that is not
@@ -36,5 +39,31 @@ func TestAgentRefusesTTLNotAboveThreeIntervals(t *testing.T) {
 			t.Errorf("ttl %s: the agent started instead of refusing the timing", ttl)
 		}
 		cancel()
+	}
+}
+
+// The shipped defaults must pass their own timing check: v0.6.0 raised the
+// bound to 3 x the interval while the default TTL stayed at 15 s (= 3 x 5 s), so
+// an agent started with no timing flags refused to start.
+func TestAgentDefaultTimingIsValid(t *testing.T) {
+	agent, _, err := rootCmd().Find([]string{"agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttlFlag := agent.Flags().Lookup("etcd-session-ttl")
+	intervalFlag := agent.Flags().Lookup("reconcile-interval")
+	if ttlFlag == nil || intervalFlag == nil {
+		t.Fatal("timing flags missing")
+	}
+	ttl, err := strconv.Atoi(ttlFlag.DefValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interval, err := time.ParseDuration(intervalFlag.DefValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ValidateTiming(ttl, interval); err != nil {
+		t.Fatalf("default --etcd-session-ttl %d with --reconcile-interval %s: %v", ttl, interval, err)
 	}
 }

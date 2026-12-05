@@ -131,7 +131,7 @@ type EtcdDCS struct {
 // failover, but tight on network jitter) and 30 (safe under WAN flapping).
 func NewEtcdDCS(endpoints []string, cluster string, sessionTTL int, log *slog.Logger) *EtcdDCS {
 	if sessionTTL <= 0 {
-		sessionTTL = 15
+		sessionTTL = 20 // above 3 x the default 5 s reconcile interval
 	}
 	return &EtcdDCS{
 		endpoints:  endpoints,
