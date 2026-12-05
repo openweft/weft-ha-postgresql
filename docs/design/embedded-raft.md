@@ -20,7 +20,7 @@ open.
 Round 9 (reviews of `a8b38bb`): run 3 keeps X11 on every stopper of H and claims C1e (a stated
 post-`Evict` exception to C1, §8.2) with C2; the TLA+ C1 excludes evicted nodes; pg_rewind's
 "no rewind required" is never proof of convergence (`pg_rewind.c:380-385`, opened at
-`a775ff7`), so a `reclone` flag forces a re-clone of a forked or evicted node (§6.4), with run 5
+`a775ff7`), so a `reclone` flag forces a re-clone of a forked or evicted node (§6.4), with 15h run 4
 and control M15; a late `booted` needs `index > generation`; the vm-record table lists each
 entry's preconditions.
 
@@ -1021,7 +1021,7 @@ known LSN. Without the rule below this is a permanent outage.
   different or missing history files refuse "diverged"), but it cannot see two forks with the
   same switchpoint, whose history files are identical; the flag is the guard for that case.
   The cost, stated: the node that held an ended `pending` key, or an evicted node, comes back
-  by a full `pg_basebackup` instead of a rewind. Scenario 15h run 5 restarts H against C and
+  by a full `pg_basebackup` instead of a rewind. Scenario 15h run 4 restarts H against C and
   asserts C5 on H; negative control M15 (rewind only) must turn it red.
 - *Dropping `lastHolder` from the gate automatically* (rev-a refinement at 018b9d5). When a live
   member other than `lastHolder` announces the timeline of `lastHolder`'s CAS and an LSN at or
@@ -1381,7 +1381,7 @@ is a gate failure, and so is a checker with no row that turns it red:
 | M12 | §6.4 "Loss of an active holder's VM": no self-fence, no `Resign`, **and** renew rule (c) removed (two guards: with rule (c) alone the key still expires and the old-primary fence fails over, rev-b N3 at 8ee6131) | scenario 16 with the key renewed by the live operator | L1 |
 | M13 | §6.4 rule P: no fence of `lastHolder`'s unchanged incarnation before the gate | scenario 15h (X11 on the holder's own stopper only, **permanent for the whole run**: a transient X11 lets rule K stop H through that stopper and turns the row green) | L1 (every standby refuses at the gate, nobody fences H, no grant) |
 | M14 | §6.4 vm records: the apply of `Restart` (and `Init`, `Migrate`) does not clear `fenced` (the 6e6edff rule, rev-a D1) | scenario 17 | L1 (at the second failover every standby is refused at `Campaign`, nobody promotes) |
-| M15 | §6.4 `reclone` flag: removed, so the restart of a forked `pending` holder uses the rewind-only `standby` directive (rev-b P1 at a8b38bb; harness only, no TLA+ counterpart) | scenario 15h run 5 | C5 on H (pg_rewind reports "no rewind required" for equal timeline IDs, `pg_rewind.c:380-385`, H keeps its own WAL past the fork and streams from C) |
+| M15 | §6.4 `reclone` flag: removed, so the restart of a forked `pending` holder uses the rewind-only `standby` directive (rev-b P1 at a8b38bb; harness only, no TLA+ counterpart) | scenario 15h run 4 | C5 on H (pg_rewind reports "no rewind required" for equal timeline IDs, `pg_rewind.c:380-385`, H keeps its own WAL past the fork and streams from C) |
 
 M4, why that clause and why S3 does not mask it (rev-b B2 at 8ee6131). After the crash A holds
 entries 3 and 4 on disk with commit = 2, so it applies only up to 2 and counts votes against
@@ -1436,7 +1436,7 @@ abstracted as a linearizable log:
   liveness property's fairness excludes the unconfirmable-stop action from being taken for
   ever, since a stop that can never be confirmed is the 2b outcome and expected to stall.
   M15 has no TLA+ counterpart: the model carries LSNs but no timeline histories, so it cannot
-  express pg_rewind's equal-timeline-ID shortcut; M15 is a harness-only control (run 5).
+  express pg_rewind's equal-timeline-ID shortcut; M15 is a harness-only control (15h run 4).
 
 **Out of scope of the model** (so a green TLC run says nothing about them): etcd-io/raft #558,
 vote loss and data-directory rollback (§7.1), and every Raft internal. These are covered by the
@@ -1564,7 +1564,7 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     before `Prim(C)` began and no write acknowledged by H above its `forkLSN` (H has no sync
     standby, so it can acknowledge none). A second `Evict(H)` carrying the old revision is
     refused (F2), and so is one carrying the new revision (no `lastHolder` token left).
-    A fifth run of (h) (rev-b P1 at a8b38bb) continues the third: the harness lifts X11 on H's
+    A fourth run of (h) (rev-b P1 at a8b38bb) continues the third: the harness lifts X11 on H's
     stoppers, H's operator (or rule K) stops H's VM and commits `Fenced(H, g)`, H's operator
     commits `Ack(H, keyToken)`, and C commits `Restart(H, reclone, keyToken)` (a `Restart(H,
     standby, …)` is refused while `reclone[H]` is set, which the run also submits and checks).
