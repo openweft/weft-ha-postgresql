@@ -73,6 +73,9 @@ func agentCmd() *cobra.Command {
 			if err := cfg.Validate(); err != nil {
 				return fmt.Errorf("invalid config: %w", err)
 			}
+			if err := config.ValidateTiming(cfg.EtcdSessionTTLSec, period); err != nil {
+				return fmt.Errorf("invalid config: %w", err)
+			}
 			return runAgent(cmd.Context(), cfg, period)
 		},
 	}

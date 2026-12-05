@@ -16,6 +16,21 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Fixed
 
+- RPO 0 (5/5). The failover decision was taken on announcements older than the
+  fence. The old primary is now fenced first and alone, every sync member must
+  announce twice after it (the first announcement may carry a position read
+  before the fence; bounded wait of 3 x the reconcile interval; etcd
+  `ModRevision` of the announcement is the witness), the candidate re-reads its
+  own position, and the best-member rule re-runs on that data. Members announce
+  their timeline, the key records the leader's, and positions compare as
+  (timeline, LSN); a different timeline refuses, and timeline 0 means unknown and
+  refuses. The leader rewrites the key when the current timeline differs (after
+  a promotion). Only members streaming per
+  `pg_stat_replication` enter the sync set. The agent refuses an etcd session
+  TTL not above 3 x the reconcile interval. `stepNoLeader` resets the overrides
+  gauge. The B/C `synchronous_commit` gate is documented as a policy check, not
+  proof that a given commit waited. `TestStepNoLeader_FencesKeyLeader` is
+  flipped to the new order.
 - RPO 0 (4/4). The list was trusted without checking `synchronous_commit`:
   `off`, `local` and `remote_write` acknowledge a commit before a standby has
   flushed it (PostgreSQL 17 docs 19.5.1), while promotion compares flush

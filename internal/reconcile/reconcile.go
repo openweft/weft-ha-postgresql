@@ -26,7 +26,8 @@ type Reconciler struct {
 	period   time.Duration
 	log      *slog.Logger
 	selfFn   func() dcs.Member
-	stepHook func(ctx context.Context, snap Snapshot) // test seam
+	stepHook func(ctx context.Context, snap Snapshot)   // test seam
+	sleep    func(ctx context.Context, d time.Duration) // test seam: wait between freshness polls
 
 	keptWarned bool // strict-mode "keeping previous set" WARN already logged
 }
@@ -60,6 +61,17 @@ func New(
 		fencer: fencer,
 		period: period,
 		log:    log,
+		sleep:  sleepCtx,
+	}
+}
+
+// sleepCtx waits d or until ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
 	}
 }
 
@@ -156,6 +168,13 @@ func (r *Reconciler) observe(ctx context.Context) (Snapshot, error) {
 		// can compare bytes-of-WAL instead of guessing by node name.
 		snap.Self.LSN = lsn
 	}
+	// The timeline is announced with the LSN: a position is only comparable
+	// within one timeline (PostgreSQL 17 docs, "Continuous Archiving and
+	// Point-in-Time Recovery", timelines: a promotion forks the history and
+	// the same LSN then names different WAL on each branch).
+	if tl, err := r.pg.Timeline(ctx); err == nil {
+		snap.Self.Timeline = tl
+	}
 	leader, has, err := r.store.Leader(ctx)
 	if err != nil && !errors.Is(err, dcs.ErrNoLeader) {
 		return snap, err
@@ -217,10 +236,21 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 		r.log.Warn("AuditSyncCommitOverrides failed (continuing)", "err", err)
 	}
 	self := snap.Self.Name
-	desired := sortedCopy(offDCStandbys(snap))
+	cands, err := r.offDCStandbys(ctx, snap)
+	if err != nil {
+		r.log.Warn("read pg_stat_replication failed — leaving synchronous_standby_names untouched", "err", err)
+		return nil
+	}
+	desired := sortedCopy(cands)
 	st, rev, ok, err := r.store.ReadSync(ctx)
 	if err != nil {
 		r.log.Warn("read sync state failed — leaving synchronous_standby_names untouched", "err", err)
+		return nil
+	}
+	// Timeline 0 means "not read": a key written with it would disable every
+	// timeline check of the failover gate, so nothing is written until it is known.
+	if snap.Self.Timeline == 0 {
+		r.log.Warn("own timeline unknown — leaving the sync key and synchronous_standby_names untouched")
 		return nil
 	}
 	if !ok || st.Leader != self {
@@ -231,13 +261,23 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 			base = without(st.Members, self)
 		}
 		members := union(base, desired)
-		if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: members}, rev); err != nil {
+		if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: members, Timeline: snap.Self.Timeline}, rev); err != nil {
 			return fmt.Errorf("write sync state: %w", err)
 		}
 		return r.configure(ctx, members)
 	}
+	// A promotion moves this primary to a new timeline while the key still names
+	// the one it replaced: rewrite it (Members and Pending kept), otherwise no
+	// candidate could ever match the key after this primary dies.
+	if st.Timeline != snap.Self.Timeline {
+		st.Timeline = snap.Self.Timeline
+		if err := r.store.WriteSync(ctx, st, rev); err != nil {
+			return fmt.Errorf("write sync state: %w", err)
+		}
+		return r.configure(ctx, st.Members)
+	}
 	if add := diff(desired, st.Members); len(add) > 0 {
-		next := dcs.SyncState{Leader: self, Members: union(st.Members, add)}
+		next := dcs.SyncState{Leader: self, Members: union(st.Members, add), Timeline: snap.Self.Timeline}
 		if err := r.store.WriteSync(ctx, next, rev); err != nil {
 			return fmt.Errorf("write sync state: %w", err)
 		}
@@ -315,7 +355,7 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 		// Tick C: finalise once a remaining member holds that position and the
 		// target list is still in force.
 		for _, m := range snap.Members {
-			if contains(target, m.Name) && m.LSN >= p.LSN {
+			if contains(target, m.Name) && m.Timeline == snap.Self.Timeline && m.LSN >= p.LSN {
 				if live, err := r.pg.SyncStandbysInForce(ctx, target); err != nil || !live {
 					r.log.Warn("shrink: target list not in force — key not shrunk", "err", err)
 					return r.configure(ctx, target)
@@ -328,7 +368,7 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 					r.log.Warn("shrink: synchronous_commit is not on/remote_apply — key not shrunk", "err", err)
 					return r.configure(ctx, target)
 				}
-				if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: target}, rev); err != nil {
+				if err := r.store.WriteSync(ctx, dcs.SyncState{Leader: self, Members: target, Timeline: snap.Self.Timeline}, rev); err != nil {
 					return fmt.Errorf("write sync state: %w", err)
 				}
 				break
@@ -377,6 +417,9 @@ func (r *Reconciler) stepAsFollower(ctx context.Context, snap Snapshot) error {
 // Each safety check that fails leaves us as a replica. Two ticks later we
 // re-evaluate ; the cluster converges.
 func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
+	// Not the leader: the override count is not audited on this path and must
+	// not keep reporting the last leader pass.
+	metrics.SyncCommitOverrides.Set(0)
 	if snap.LocalRole != postgres.RoleReplica {
 		// We're either primary (a split-brain corner case where the lease
 		// expired but our pg never demoted) or unknown. Don't campaign.
@@ -386,9 +429,35 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 	if !ok {
 		return nil
 	}
+	fenced := map[string]bool{}
+	if old := seen.state.Leader; seen.present && old != "" && old != snap.Self.Name {
+		// Fence the old primary FIRST and alone: it is the only node that can
+		// still acknowledge a commit, and stopping a standby before it would
+		// destroy the one copy of a commit only that standby acknowledged.
+		if err := r.fencer.Fence(ctx, old); err != nil {
+			r.log.Error("fence failed — REFUSING to promote", "peer", old, "err", err)
+			return err
+		}
+		fenced[old] = true
+		// Announcements read before the fence may predate commits the old
+		// primary acknowledged just before it stopped. Wait for every sync
+		// member to announce AFTER the fence, then decide again on that data.
+		fresh, ok := r.freshAfterFence(ctx, snap, seen.state)
+		if !ok {
+			return nil
+		}
+		snap = fresh
+		if !r.keyedGate(snap, seen.state) {
+			return nil
+		}
+		toFence = livePeers(snap)
+	}
 	// Fence every peer. If any fence fails, REFUSE to promote and try
 	// again next tick — never proceed on a maybe-stopped peer.
 	for _, name := range toFence {
+		if fenced[name] {
+			continue
+		}
 		if err := r.fencer.Fence(ctx, name); err != nil {
 			r.log.Error("fence failed — REFUSING to promote", "peer", name, "err", err)
 			return err
@@ -467,8 +536,7 @@ func (r *Reconciler) mayPromote(ctx context.Context, snap Snapshot) ([]string, s
 		r.log.Warn("not campaigning : cannot read the sync state", "err", err)
 		return nil, syncSeen{}, false
 	}
-	seen := syncSeen{rev: srev, present: ok}
-	self := snap.Self.Name
+	seen := syncSeen{rev: srev, present: ok, state: st}
 	if !ok {
 		if !r.isMostAdvanced(snap) {
 			r.log.Info("not campaigning : not the most-advanced standby (or a peer's LSN is unknown)", "self_lsn", snap.LocalLSN)
@@ -476,46 +544,180 @@ func (r *Reconciler) mayPromote(ctx context.Context, snap Snapshot) ([]string, s
 		}
 		return livePeers(snap), seen, true
 	}
+	if !r.keyedGate(snap, st) {
+		return nil, seen, false
+	}
+	fence := livePeers(snap)
+	if st.Leader != "" && st.Leader != snap.Self.Name && !contains(fence, st.Leader) {
+		fence = append(fence, st.Leader)
+	}
+	return fence, seen, true
+}
+
+// keyedGate is the durable-key promotion rule, see mayPromote. It is pure over
+// (snap, st) so stepNoLeader can run it again on the post-fence snapshot.
+//
+// Positions are compared as (timeline, LSN): an LSN means the same WAL only
+// within one timeline, so the key records the timeline its leader ran on
+// (dcs.SyncState.Timeline) and a node on any other timeline is refused, as
+// is a member that has not announced one.
+func (r *Reconciler) keyedGate(snap Snapshot, st dcs.SyncState) bool {
+	self := snap.Self.Name
 	if !contains(st.Members, self) && !(st.Leader == self && len(st.Members) == 0) {
 		r.log.Info("not campaigning : not a synchronous member", "members", st.Members)
-		return nil, seen, false
+		return false
 	}
 	if snap.Self.LSN == 0 {
 		r.log.Info("not campaigning : own LSN not yet observed")
-		return nil, seen, false
+		return false
+	}
+	// Timeline 0 is "unknown", never a value: like LSN 0 it refuses.
+	if snap.Self.Timeline == 0 {
+		r.log.Info("not campaigning : own timeline not yet observed")
+		return false
+	}
+	if st.Timeline != 0 && snap.Self.Timeline != st.Timeline {
+		r.log.Warn("not campaigning : own timeline differs from the sync key's", "own", snap.Self.Timeline, "key", st.Timeline)
+		return false
 	}
 	live := make(map[string]dcs.Member, len(snap.Members))
 	for _, m := range snap.Members {
 		live[m.Name] = m
 	}
-	var missing []string
+	var missing, diverged []string
 	best := snap.Self
 	for _, name := range st.Members {
 		if name == self {
 			continue
 		}
 		m, up := live[name]
-		if !up || m.LSN == 0 {
+		if !up || m.LSN == 0 || m.Timeline == 0 {
 			missing = append(missing, name)
 			continue
 		}
-		if m.LSN > best.LSN || (m.LSN == best.LSN && m.Name < best.Name) {
+		if st.Timeline != 0 && m.Timeline != st.Timeline {
+			diverged = append(diverged, name)
+			continue
+		}
+		if ahead(m, best) {
 			best = m
 		}
 	}
 	if len(missing) > 0 {
 		r.log.Warn("not campaigning : synchronous members not heard from — they may hold acknowledged commits", "missing", missing)
-		return nil, seen, false
+		return false
+	}
+	if len(diverged) > 0 {
+		r.log.Warn("not campaigning : synchronous members not on the sync key's timeline — positions are not comparable", "members", diverged, "key", st.Timeline)
+		return false
 	}
 	if best.Name != self {
 		r.log.Info("not campaigning : a synchronous member is more advanced", "best", best.Name)
-		return nil, seen, false
+		return false
 	}
-	fence := livePeers(snap)
-	if st.Leader != "" && st.Leader != self && !contains(fence, st.Leader) {
-		fence = append(fence, st.Leader)
+	return true
+}
+
+// ahead reports whether a holds strictly more WAL than b, as (timeline, LSN),
+// the name breaking exact ties so every node picks the same winner.
+func ahead(a, b dcs.Member) bool {
+	switch {
+	case a.Timeline != b.Timeline:
+		return a.Timeline > b.Timeline
+	case a.LSN != b.LSN:
+		return a.LSN > b.LSN
+	default:
+		return a.Name < b.Name
 	}
-	return fence, seen, true
+}
+
+// freshAfterFence re-reads the member list after the old primary was fenced
+// and waits until every other synchronous member has announced AFTER that
+// moment, for at most three reconcile periods, which ValidateTiming keeps below
+// the lease TTL.
+//
+// "After the fence" means a SECOND etcd ModRevision bump past the post-fence
+// base. observe reads the position before step announces it, so the first bump
+// after the base may carry a position read before the fence (the Put was in
+// flight). Steps are serial per node: the announcement after that one was read
+// by an observe that started after the first Put, hence after the base read,
+// hence after the fence. Only that second bump is trusted. It returns the snapshot rebuilt
+// from those announcements with this node's own position re-read: once the
+// old primary is stopped no commit can be acknowledged, so those positions are
+// final. It returns false when some member did not announce in time.
+func (r *Reconciler) freshAfterFence(ctx context.Context, snap Snapshot, st dcs.SyncState) (Snapshot, bool) {
+	base := map[string]int64{}
+	members, err := r.store.Members(ctx)
+	if err != nil {
+		r.log.Warn("not promoting : cannot read members after fencing", "err", err)
+		return snap, false
+	}
+	for _, m := range members {
+		base[m.Name] = m.Version
+	}
+	step := max(r.period/10, time.Millisecond)
+	// The loop bound is structural (polls reads, each followed by one step of
+	// sleep: about three periods in all), so no condition inside it can make the
+	// wait unbounded.
+	polls := int(3 * r.period / step)
+	first := map[string]int64{} // first bump seen past base: still possibly stale
+	var stale []string
+	fresh := false
+	for i := 0; i <= polls && ctx.Err() == nil; i++ {
+		members, err = r.store.Members(ctx)
+		if err != nil {
+			r.log.Warn("not promoting : cannot read members after fencing", "err", err)
+			return snap, false
+		}
+		stale = freshness(members, st.Members, snap.Self.Name, base, first)
+		if len(stale) == 0 {
+			fresh = true
+			break
+		}
+		r.sleep(ctx, step)
+	}
+	if !fresh {
+		r.log.Warn("not promoting : synchronous members did not announce since the old primary was fenced", "stale", stale)
+		return snap, false
+	}
+	out := snap
+	out.Members = members
+	if lsn, err := r.pg.FlushLSN(ctx); err == nil && lsn != 0 {
+		out.LocalLSN = lsn
+		out.Self.LSN = lsn
+	}
+	if tl, err := r.pg.Timeline(ctx); err == nil {
+		out.Self.Timeline = tl
+	}
+	return out, true
+}
+
+// freshness returns the members of want (except self) that are absent or whose
+// announcement has not advanced twice past base. The first version above base
+// is recorded in first (mutated) and still counts as stale; only a later one is
+// fresh.
+func freshness(members []dcs.Member, want []string, self string, base, first map[string]int64) []string {
+	have := map[string]int64{}
+	for _, m := range members {
+		have[m.Name] = m.Version
+	}
+	var stale []string
+	for _, n := range want {
+		if n == self {
+			continue
+		}
+		v, ok := have[n]
+		switch {
+		case !ok || v <= base[n]:
+			stale = append(stale, n)
+		case first[n] == 0:
+			first[n] = v
+			stale = append(stale, n)
+		case v <= first[n]:
+			stale = append(stale, n)
+		}
+	}
+	return stale
 }
 
 // syncSeen is the sync key as mayPromote read it: stepNoLeader re-reads the
@@ -523,6 +725,7 @@ func (r *Reconciler) mayPromote(ctx context.Context, snap Snapshot) ([]string, s
 type syncSeen struct {
 	rev     int64
 	present bool
+	state   dcs.SyncState
 }
 
 func livePeers(snap Snapshot) []string {
@@ -562,42 +765,38 @@ func livePeers(snap Snapshot) []string {
 // exists only during the first ticks before a reconciler has read pg_lsn, so
 // the block is brief.
 func (r *Reconciler) isMostAdvanced(snap Snapshot) bool {
-	var (
-		maxLSN     = snap.Self.LSN
-		bestName   = snap.Self.Name
-		peerExists bool
-	)
+	if snap.Self.Timeline == 0 {
+		return false
+	}
+	best := snap.Self
 	for _, m := range snap.Members {
 		if m.Name == snap.Self.Name {
 			continue
 		}
-		if m.LSN == 0 {
+		if m.LSN == 0 || m.Timeline == 0 {
 			return false
 		}
-		peerExists = true
-		switch {
-		case m.LSN > maxLSN:
-			maxLSN = m.LSN
-			bestName = m.Name
-		case m.LSN == maxLSN && m.Name < bestName:
-			// Tie-broken by name only when LSNs are equal — preserves
-			// the determinism property without giving lex order
-			// precedence over data freshness.
-			bestName = m.Name
+		// (timeline, LSN) order; the name breaks exact ties only, so lexical
+		// order never takes precedence over data freshness.
+		if ahead(m, best) {
+			best = m
 		}
 	}
-	if !peerExists {
-		// Sole healthy member — we're the most advanced by definition.
-		return true
-	}
-	// We win iff our LSN reached the top AND we hold the tie-break.
-	return snap.Self.LSN == maxLSN && snap.Self.Name == bestName
+	// Sole healthy member (no peer) wins by definition; otherwise we win iff
+	// nobody is ahead of us.
+	return best.Name == snap.Self.Name
 }
 
 // offDCStandbys returns the names of members in different DCs from us,
 // used as the synchronous_standby_names set. ANY 1 from this set covers
 // a DC-failure RPO-0 commitment.
-func offDCStandbys(snap Snapshot) []string {
+//
+// Only members that are streaming from THIS primary count
+// (pg_stat_replication.state = 'streaming', PostgreSQL 17 monitoring docs
+// Table 27.14): a member announced in etcd may be on another timeline or
+// disconnected, and naming it in synchronous_standby_names would let a commit
+// wait on a node that holds none of this primary's WAL.
+func (r *Reconciler) offDCStandbys(ctx context.Context, snap Snapshot) ([]string, error) {
 	out := make([]string, 0, len(snap.Members))
 	for _, m := range snap.Members {
 		if m.Name == snap.Self.Name {
@@ -607,7 +806,10 @@ func offDCStandbys(snap Snapshot) []string {
 			out = append(out, m.Name)
 		}
 	}
-	return out
+	if len(out) == 0 {
+		return out, nil
+	}
+	return r.pg.StreamingAmong(ctx, out)
 }
 
 func sortedCopy(in []string) []string {
