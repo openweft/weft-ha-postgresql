@@ -5,7 +5,10 @@ PR #15 (fencing, leases, storage durability, step-down timing, failure modes, fa
 and to match the v0.6.0 promotion path on `main`. Round 5 (reviews rev-a-15 and rev-b-15 of
 `018b9d5`): VM fence/start records and the restart-grant lifecycle, loss of an active holder's
 VM, the order in which `lastHolder` is fenced, the fork point of a partial promotion, timing
-defaults that pass their own check, and three negative controls made to bite.
+defaults that pass their own check, and three negative controls made to bite. Round 6 (reviews
+of `8ee6131`): rule P (fence `lastHolder`'s unchanged incarnation before the gate), rule K, the
+cover also lifts the freshness wait, `GrantDone(booted)` and a grant deadline that survives
+flapping, the down signal of an active holder, `D_down > W + interval`, and M2/M4/M12/M13.
 
 ## Context
 
@@ -265,18 +268,29 @@ not fence A's VM. What stops B on `main` is `keyedGate` (`reconcile.go:564-618`,
 member test at l.594): A is a sync member whose announcement is missing, and the gate requires
 every other sync member alive with a known LSN. Safety therefore rested on `keyedGate`, not on a
 fence. Phase 2 makes step 2 real: **the fence set also contains the `holder` of the last leader
-key that was deleted by `ExpireLeaderKey` or `Resign`**, recorded in the sync key as
-`lastHolder{node, token, timeline, lsn}` by the same apply (rev-a non-blocking 4, rev-b R4 at
-92c150b; `lsn` is the position its CAS carried, §6.2). B fences A's VM before it promotes, whatever A's
-operator is doing, and `keyedGate` stays as the second guard.
+key that was deleted by `ExpireLeaderKey` or `Resign`**, recorded beside the sync key as
+`lastHolder{node, token, timeline, lsn, generation}` by the same apply (rev-a non-blocking 4,
+rev-b R4 at 92c150b; `lsn` is the position its CAS carried, §6.2; `generation` is the VM
+generation of §6.4 at that apply). The record is part of the applied state, not a field of the
+sync-key value, so it exists even when the key expired before the first sync-key write (rev-b
+at 8ee6131). B fences A's VM before it promotes, whatever A's operator is doing, and `keyedGate`
+stays as the second guard.
 
-*Where in the promotion path* (rev-b B1 at 018b9d5, settled in §6.4 "Order of the fences"):
-`lastHolder` is **not** fenced together with the sync key's `Leader` before `freshAfterFence`. It
-is fenced at the peer-fence step, after `freshAfterFence` and the re-run of `keyedGate`
-(`reconcile.go:445-465`): Phase 2 computes `toFence = livePeers(snap) ∪ {lastHolder}` at the
-point where `main` assigns `toFence = livePeers(snap)` (l.453), so the overwrite there cannot
-drop it. The promotion step (l.505) still comes after every fence, so step 4 above is still
-impossible.
+*Where in the promotion path* (rev-b B1 at 018b9d5 and N1 at 8ee6131, settled in §6.4 "Order of
+the fences"). Two cases, told apart by the VM record:
+
+- `lastHolder`'s VM still runs the incarnation that took the key (`vm.generation ==
+  lastHolder.generation` and `fenced` clear): it is fenced at the **start** of `stepNoLeader`,
+  before `mayPromote`, like an old primary (§6.4 "Order of the fences", rule P).
+- `lastHolder`'s VM was fenced, or restarted since under a grant: it is fenced at the peer-fence
+  step, after `freshAfterFence` and the re-run of `keyedGate` (`reconcile.go:445-465`). Phase 2
+  computes `toFence = livePeers(snap) ∪ {lastHolder}` at the point where `main` assigns
+  `toFence = livePeers(snap)` (l.453), so the overwrite there cannot drop it, and adds
+  `lastHolder` to both fence sets `mayPromote` returns: the keyed one (l.550-553) and the
+  no-key one (`!ok`, l.540-545), which `stepNoLeader` uses as is when there is no old primary
+  to fence (l.433).
+
+The promotion step (l.505) still comes after every fence, so step 4 above is still impossible.
 
 Two rules close it, and neither depends on a timeout:
 
@@ -514,9 +528,12 @@ There are **no wall-clock leases in the replicated state machine**, and no lease
   one opportunity postpones an expiry by at most K terms; flapping with shorter terms does not
   expire anything early and leaves the ordinary counter, restarted per term, as the bound, which
   is the etcd behaviour this replaces. Scenario 12 covers both.
-- The apply of `ExpireLeaderKey` or `Resign` writes `lastHolder{node, token, timeline, lsn}` into
-  the sync key, where `(timeline, lsn)` is the position the holder's CAS entry carried (the
-  position it passed `keyedGate` with). The next promoter fences that node's VM (§6.1), and
+- The apply of `ExpireLeaderKey` or `Resign` writes `lastHolder{node, token, timeline, lsn,
+  generation}` beside the sync key, where `(timeline, lsn)` is the position the holder's CAS
+  entry carried (the position it passed `keyedGate` with) and `generation` is the holder's
+  recorded VM generation at that apply. No grant can change that generation while the key
+  lives (a grant needs no key, §6.4), so it is the incarnation that held the key. The next
+  promoter fences that node's VM (§6.1), and
   `keyedGate` can recognise a promotion that went part of the way (§6.4).
 - Only two entries delete the key: `Resign(token)` from the holder, and `ExpireLeaderKey(token)`
   from the Raft leader. Both are token-checked at apply.
@@ -622,36 +639,67 @@ old timeline (256-267). Both are wrong for a holder whose promotion has not fini
     whichever comes first. On reaching the bound, the holder **stops renewing**, fences its
     **own** VM (`StopVM` + `WaitStopped`) and then commits `Resign(token)`. A holder that cannot
     confirm its own stop does not resign; since it no longer renews, the key expires (§6.2), and
-    the next promoter fences that VM because it is `lastHolder` (§6.1).
+    every standby's next `stepNoLeader` pass fences that VM by rule P ("Order of the fences"
+    below), before its gate, because it is `lastHolder` and still the incarnation that took the
+    key (rev-b N1 at 8ee6131: at 8ee6131 that fence came only at step 5, which a standby behind
+    a primary `lastHolder` never reaches). The holder's own operator keeps retrying the stop by
+    rule K (below).
 - Renewal source (rev-a non-blocking 1 and 2 at 92c150b). Renewals are sent by a separate renew
   goroutine, not by the reconcile pass, every **renew period**, and it renews only while (a) the
   current reconcile pass started less than `W` ticks ago (a watchdog on a hung pass), (b) for a
-  `pending` key, the `D_pending` bound has not been reached, and (c) for an `active` key, the
-  last pass that saw PostgreSQL as primary ended less than `D_down` ticks ago (below). In Raft
-  mode `Promote` passes `wait_seconds = Wp` instead of the fixed 60 s of `postgres.go:330`, and
-  `ValidateTiming` gains `Wp + reconcile interval < W < TTL − 2 × renew period` next to its
-  existing `TTL > 3 × reconcile interval` (`timing.go:31`).
-- Defaults, checked against both inequalities (rev-a NB1 at 018b9d5: the round-4 values, Wp 10 s
+  `pending` key, the `D_pending` bound has not been reached, and (c) for an `active` key, no
+  **down signal** holds (below). In Raft mode `Promote` passes `wait_seconds = Wp` instead of
+  the fixed 60 s of `postgres.go:330`, and `ValidateTiming` gains
+  `Wp + reconcile interval < W < TTL − 2 × renew period` and `D_down > W + reconcile interval`
+  next to its existing `TTL > 3 × reconcile interval` (`timing.go:31`).
+- Down signal of rule (c) (rev-a majors 2 and 3 at 8ee6131). It holds when either:
+  - a **positive** signal was observed by the last completed pass: PostgreSQL answered and
+    `pg_is_in_recovery()` is true, or the hypervisor reports a boot of the VM newer than the one
+    the holder activated on (where the `VMStopper` exposes a boot counter or start time;
+    otherwise only the recovery signal exists). Rule (c) acts on it at once;
+  - **or** no completed pass has seen PostgreSQL answer as primary for `D_down` ticks of the
+    holder's own clock, which covers connection errors and timeouts alone. `D_down` is at least
+    one TTL, so a transient connection error shorter than that costs nothing, and
+    `D_down > W + reconcile interval`, so a healthy holder whose pass is slow but within the
+    watchdog `W`, followed by one interval before the next pass, never trips it (at 8ee6131
+    `D_down` = 10 s was below `W + interval` = 17 s, rev-a major 3).
+  The price is availability: a holder whose VM died without a positive signal is failed over
+  only after `D_down` plus one TTL (40 s with the defaults). Scenario 16 measures both paths.
+- Defaults, checked against every inequality (rev-a NB1 at 018b9d5: the round-4 values, Wp 10 s
   and W 15 s with a 5 s renew period, failed both): reconcile interval 5 s, **renew period 2 s**,
-  TTL 20 s (`dcs.go:134`), Wp = 5 s, W = 12 s, `D_down` = 10 s (two reconcile periods).
-  `5 + 5 = 10 < 12 < 20 − 2 × 2 = 16`, and `20 > 3 × 5 = 15`. The tick relation of §6.2 with
-  ET = 500 ms (§5) and ρ = 0.1: `20 × 0.9 = 18 > 3 × (5 + 0.5) = 16.5`. A slow `pg_promote` then
-  neither expires the key nor keeps a hung pass renewing it. `ValidateTiming` rejects any
-  configuration that breaks one of the three, and a unit test runs it on the defaults.
+  TTL 20 s (`dcs.go:134`), Wp = 5 s, W = 12 s, `D_down` = 20 s (one TTL).
+  `5 + 5 = 10 < 12 < 20 − 2 × 2 = 16`; `20 > 12 + 5 = 17`; and `20 > 3 × 5 = 15`. The tick
+  relation of §6.2 with ET = 500 ms (§5) and ρ = 0.1: `20 × 0.9 = 18 > 3 × (5 + 0.5) = 16.5`.
+  A slow `pg_promote` then neither expires the key nor keeps a hung pass renewing it.
+  `ValidateTiming` rejects any configuration that breaks one of the four, and a unit test runs
+  it on the defaults.
 - **Loss of an active holder's VM** (rev-a B at 018b9d5). On `main` a holder whose PostgreSQL
   VM restarts keeps its key: the key stays alive with its lease, `reconcileSyncSet` only logs
   "own timeline unknown" (`reconcile.go:252-255`), and under P1 the restarted VM does not start
   PostgreSQL (no new directive), so nobody fails over. Under Raft, rule (c) above stops the
-  renewals once PostgreSQL has been unreachable, or reachable but in recovery, for `D_down`
-  ticks of the holder's own clock. The holder's pass then fences its **own** VM (`StopVM` +
+  renewals once a down signal holds. The holder's pass then fences its **own** VM (`StopVM` +
   `WaitStopped`), commits `Fenced(self, vmGeneration)` and `Resign(token)`, in that order. If
   the stop cannot be confirmed it does not resign, and the key expires one TTL after the last
-  renewal; the next promoter fences the VM as `lastHolder` and finds the hypervisor's answer
-  (F4). Either way the cluster reaches `stepNoLeader` on the standbys, which is the failover
-  §6 promises for a reboot of the primary's VM. The resign is safe for RPO 0 for the reason
-  §6.4 gives for every resign: the holder stays in `Members`, so `keyedGate` waits for its
-  announcement, which comes after its own site operator restarts it in `hold` (§6.4). §8.3
-  scenario 16 kills only the primary's VM and keeps its operator alive.
+  renewal; the old primary fence of every standby's next pass (l.437; the holder is the sync
+  key's `Leader`) finds the hypervisor's answer (F4). Either way the cluster reaches
+  `stepNoLeader` on the standbys, which is the failover §6 promises for a reboot of the
+  primary's VM. Why the resign is safe for RPO 0 (corrected, rev-a major 2 at 8ee6131: round 5
+  said the holder stays in `Members`, but an active holder is the sync key's `Leader` and is not
+  a member): every acknowledged commit was acknowledged by at least one member (the `ANY 1`
+  rule of `synchronous_standby_names`), the old primary is fenced first and alone at l.437,
+  before `freshAfterFence`, and the fresh re-check and `keyedGate` then promote only the most
+  advanced member, with every member announced. §8.3 scenario 16 kills only the primary's VM
+  and keeps its operator alive.
+- **Rule K, a primary with no key** (rev-b N1 option (b) at 8ee6131, defence in depth). On
+  `main`, `stepNoLeader` returns at once when the local role is not replica (l.423-427), so a
+  node whose PostgreSQL is primary while no key names it does nothing. Under Raft that state is
+  never legitimate once a first key was committed (`Campaign` precedes `Promote`). If it lasts
+  `D_down` ticks of the node's own clock, the node's operator stops its own VM (`StopVM` +
+  `WaitStopped`) and commits `Fenced(self, generation)`; on an unconfirmed stop it retries every
+  pass. Before the first key (`Init`, bootstrap) the rule does not apply. Rule K needs no other
+  node, so it also stops a stray primary when every other operator is down; it is not what
+  makes scenario 15h terminate (rule P is), because a stopper that failed for the holder's own
+  operator may keep failing for it.
 - The resign at 196-198 and `reconcileSyncSet` run only when the key is `active`, and `Activate`
   is committed only after `pg_is_in_recovery()` returned false. `reconcileSyncSet` therefore never
   writes the old timeline under the new holder.
@@ -682,13 +730,27 @@ known LSN. Without the rule below this is a permanent outage.
   - `grant` is `none | outstanding{index, deadline}`. `RestartGrant(node, generation)` is
     accepted only if no leader key exists, `generation` is current, `fenced` is set and no grant
     is outstanding. Its `deadline` is `G` leader ticks (G = 3 × TTLTicks), restarted at every
-    Raft leader change like every other counter of §6.2;
-  - the grant ends by one of three entries. `GrantDone(index, started)`, committed by the node's
-    operator once PostgreSQL answers in recovery on that VM: apply sets `generation = index`,
-    clears `fenced` and the grant. `GrantDone(index, failed)`, committed when `StartVM`
-    returned an error or the VM is seen stopped again: apply clears the grant and keeps
-    `fenced`, so the next pass may propose a new grant. `ExpireGrant(index)`, proposed by the
-    Raft leader when the deadline passes with no `GrantDone`: same effect as `failed`.
+    Raft leader change, **and** counted in missed opportunities like `MissedRenew` (§6.2, rev-b
+    at 8ee6131: a deadline that only restarts never fires under X3): a Raft term held for at
+    least one opportunity, `reconcile interval + ET`, with no `GrantDone` for the grant commits
+    `MissedGrant(index)`, and the third one expires the grant. The grant then ends
+    after G ticks in one term or three missed opportunities across terms, whichever comes first;
+  - the grant ends by one of three entries. `GrantDone(index, booted)`, committed by the node's
+    operator as soon as `StartVM` returned success (rev-a major 1 at 8ee6131: at 8ee6131 the
+    entry waited for PostgreSQL to answer in recovery, so a replay longer than G expired the
+    grant mid-start, the next grant stopped the VM, and the restart looped): apply sets
+    `generation = index`, clears `fenced` and the grant. A late `GrantDone(index, booted)`
+    after `ExpireGrant(index)` is still accepted if `index` is the newest grant issued for that
+    node, because the VM it reports did boot with that directive; otherwise it is a no-op (the
+    newer grant stops that VM first). PostgreSQL failing to reach consistency is then handled by
+    the own-VM rule below after `D_start`, and `D_start` must exceed the time to reach
+    consistency measured on the largest replay the deployment expects (a configuration value;
+    scenario 15f measures it, and it is not yet measured). `GrantDone(index, failed)`,
+    committed when `StartVM` returned an error or the VM is seen stopped again: apply clears the
+    grant and keeps `fenced`, so the next pass may propose a new grant. `ExpireGrant(index)`,
+    proposed by the Raft leader when the deadline passes with no `GrantDone`: same effect as
+    `failed`. With `booted`, the deadline only bounds an operator that died between the grant
+    and `StartVM`'s return.
   These records are in the snapshot (§7.4) and in the C3 command list (§8.1).
 - *Who may restart.* Only the **node's own site operator**, for **its own VM**. From the start of
   a reconcile pass, after a ReadIndex, it proposes `RestartGrant(node, generation)`. The grant's
@@ -700,9 +762,12 @@ known LSN. Without the rule below this is a permanent outage.
 - *Its own VM, fenced by itself* (rev-a A). The site operator may fence its own VM when no key
   exists: if the VM is running and PostgreSQL has not answered for `D_start` (a host reboot or an
   X10 restart while in `hold` boots with an already consumed directive, so PostgreSQL stays
-  down, P1 step 1), or if the VM is seen stopped (WaitStopped then confirms at once), it commits
-  `Fenced(self, generation)` and proposes a new grant on its next pass. This is what keeps the
-  two schedules below from stalling.
+  down, P1 step 1), it calls `StopVM`, then `WaitStopped`, and only after `WaitStopped`
+  confirmed the stop (F4) commits `Fenced(self, generation)`; an unconfirmed stop commits
+  nothing and is retried on the next pass (rev-b at 8ee6131). If the VM is seen stopped,
+  `WaitStopped` confirms at once and it commits `Fenced(self, generation)`. Either way it
+  proposes a new grant on its next pass. This is what keeps the two schedules below from
+  stalling.
 - *A key that appears between the F3 and `StartVM`* (rev-a NB3). The node then runs `hold` under
   a live key, with `generation` from its grant and `fenced` clear. The holder treats a member in
   that state like any live peer that does not stream from it: it fences it (`Fenced`), the node's
@@ -743,10 +808,50 @@ known LSN. Without the rule below this is a permanent outage.
   (453), so that overwrite cannot drop it. A `lastHolder` whose VM was restarted under a later
   grant is announced like any member and fenced only there, never before the freshness wait.
   Re-fence churn is bounded the same way for the old primary and for `lastHolder`: a fence of a
-  given incarnation is recorded once (`Fenced(node, generation)`), and a VM whose recorded
-  generation is already fenced is not stopped again in the same attempt. The promotion (505)
+  given incarnation is recorded once (`Fenced(node, generation)`). A VM whose recorded
+  generation is already fenced may skip `StopVM` in the same attempt only after a `WaitStopped`
+  issued in that attempt confirms it stopped: the skip consults the hypervisor (F4), never the
+  record alone, because an X10 out-of-band start leaves the record `fenced` while the VM runs
+  (rev-a major 4 and rev-b at 8ee6131). `WaitStopped` is never skipped. The promotion (505)
   still comes after every fence, so §6.1 step 4 stays impossible. §8.3 scenario 15e runs the
   schedule above, and negative control M11 restores the round-4 order to show it red.
+
+  **Rule P, the incarnation that took the key** (rev-b N1 at 8ee6131). The B1 order alone left
+  one schedule stalled: a `pending` holder H switched to T+1, reached its bound, and its own
+  stop timed out (X11), so it stopped renewing and its key expired with H's VM still running as
+  primary on T+1. Every standby C then refused in `mayPromote`'s `keyedGate` (l.547, the
+  `ahead` refusal at 614-618, since H's fork announcement is ahead of C), before step 2; H's own
+  operator returned at l.423 (primary, not replica); nobody fenced H, its VM never became
+  `fenced`, no grant was possible, and nothing changed again. Rule P: at the start of
+  `stepNoLeader`, after the role check at l.423 and before `mayPromote` (l.428), if
+  `lastHolder` exists, `vm[lastHolder].generation == lastHolder.generation`
+  and `fenced` is clear, the operator runs F3, then `StopVM` + `WaitStopped` on that VM, and
+  commits `Fenced(lastHolder, generation)` once the stop is confirmed. An unconfirmed stop ends
+  the pass with no promotion, the 2b outcome. A confirmed one ends the pass too; the next pass
+  runs the ordinary path. Rule P applies whoever runs it, including `lastHolder`'s own operator
+  when its PostgreSQL is a replica. It is safe because a stop never loses a committed entry
+  and never makes a second primary; its only cost is one restart of a VM that may have been
+  usable.
+
+  Why rule P terminates and does not bring back the B1 livelock:
+  1. Rule P fires only for the incarnation recorded at the key's deletion. After a confirmed
+     stop, `Fenced(H, g)` sets `fenced`, and rule P's condition is false. A grant then sets
+     `generation` to the grant's index, which differs from `lastHolder.generation` for ever
+     (indexes only grow). So rule P stops H **at most once per deleted key** once a stop is
+     confirmed; while no stop can be confirmed it repeats, and no promotion happens, which is
+     correct because that VM may be primary.
+  2. The B1 livelock needed a re-granted H fenced before the freshness wait on **every** round
+     (step 4 of the schedule above). A re-granted H fails rule P's generation test, so after
+     its one stop H is fenced only at the peer-fence step, after the freshness wait, exactly as
+     in rev-b's order.
+  3. After rule P, H is `fenced` with no key, so its own operator takes a grant and restarts it
+     in `hold`; it announces its fork (`forkTimeline`, `forkLSN`, below) and the ordinary path
+     picks the winner: H itself, promoted from `hold`, or C if C covers H (`CoverLastHolder`).
+     Before H's operator announces from `hold`, C's gate refuses on H's missing or zero
+     announcement at most for the passes the grant takes (G at worst), never in a loop.
+  4. New keys reset the argument: each deleted key records one incarnation, and a new key needs
+     a promotion, which is the progress L1 asks for.
+  Scenario 15h runs the schedule; negative control M13 removes rule P.
 - *Fork point of a promotion that went part of the way* (rev-a NB2 at 018b9d5). If `lastHolder`
   had already switched to a new timeline, `keyedGate`'s timeline rule (`reconcile.go:579-612`)
   would refuse every candidate. `Member` on `main` carries only `LSN` and `Timeline`; Phase 2 adds
@@ -770,10 +875,13 @@ known LSN. Without the rule below this is a permanent outage.
   member other than `lastHolder` announces the timeline of `lastHolder`'s CAS and an LSN at or
   above its `lsn`, that member holds every commit `lastHolder` could have acknowledged before its
   CAS, and nothing after the CAS was acknowledged (no sync standby ran). The leader then commits
-  `CoverLastHolder(token)`, and `keyedGate` stops requiring `lastHolder`'s announcement. It is
-  still fenced at the peer-fence step (safety against its stale operator does not depend on the
-  gate), and it stays in `Members` until the next sync-set CAS. Without such a member, nothing
-  is dropped automatically.
+  `CoverLastHolder(token)`, and `keyedGate` stops requiring `lastHolder`'s announcement, and
+  `freshness` (699-721) stops waiting for its revision to bump (rev-b N2 at 8ee6131: otherwise
+  a covered `lastHolder` whose VM is stopped never bumps, `freshAfterFence` times out every
+  round, and the cover would not lift the stall it was meant to lift). It is still fenced (by
+  rule P if its incarnation is unchanged, otherwise at the peer-fence step; safety against its
+  stale operator does not depend on the gate), and it stays in `Members` until the next
+  sync-set CAS. Without such a member, nothing is dropped automatically.
 - *When the fenced member leaves `Members`.* **Not** as part of `Resign` or of recovery. rev-b R3
   offered removal under the same token, and I reject that option: `keyedGate` requires every
   member precisely because an acknowledged commit may exist on one member only, and the holder
@@ -787,12 +895,19 @@ known LSN. Without the rule below this is a permanent outage.
     (`Fenced`) and takes a new grant;
   - `StartVM` fails transiently after the grant: `GrantDone(failed)` keeps `fenced` and frees
     the grant; if the operator died before committing it, `ExpireGrant` does the same after G
-    ticks. The next grant stops the VM first, so a late start of the old one is harmless.
+    ticks, or after three missed opportunities under a flapping leadership. The next grant
+    stops the VM first, so a late start of the old one is harmless;
+  - (round 6) a replay longer than G after the restart: `GrantDone(booted)` ends the grant when
+    `StartVM` returns, so the deadline no longer races the replay;
+  - (round 6) a `pending` holder that switched timeline and could not confirm its own stop
+    (rev-b N1): rule P fences it before any gate, then it is granted a restart.
 - *What can still stall.* A sync member whose operator is dead and whose VM is stopped cannot be
   granted a restart, so `keyedGate` waits, as on `main`, unless that member is `lastHolder` and
-  another member covers it (above). That is the RPO-0 price, and the runbook exit is `Evict`,
-  which stays manual. Each remaining wait is on a node whose own operator is gone, never on a
-  record that only the waiting path could change.
+  another member covers it (above). A `lastHolder` incarnation whose stop no operator can
+  confirm (its site unreachable) blocks rule P, which is the 2b outcome: no promotion while
+  that VM may be primary. That is the RPO-0 price, and the runbook exit is `Evict`, which stays
+  manual. Each remaining wait is on a node whose own operator is gone or whose hypervisor
+  cannot answer, never on a record that only the waiting path could change.
 
 Failpoints added to §8.2 for this branch: crash after the CAS before `pg_promote`; `pg_promote`
 timeout; crash after a successful promote before `Activate`; and a pause longer than the TTL at
@@ -1037,9 +1152,9 @@ is a gate failure, and so is a checker with no row that turns it red:
 | # | Guard removed | Trigger | Must fail |
 |---|---|---|---|
 | M1 | F4: `NoopFencer` (`fencing.go:92-110`) | X1 on the primary's site, clients on that site still reach its PostgreSQL | C1, C4 (C4 reads VM state from the hypervisor, not from the operator's fencer, so a no-op fencer cannot report a stop) |
-| M2 | §6.4 step 3: `freshAfterFence` | sync set {C, D} with a one-acknowledgment rule; X12 holds back C's replication so that the last acknowledged commit is on D alone; the primary is killed while D's announcement is delayed (X12 on D's operator) and C's last announcement is still the pre-fault one | C2 |
+| M2 | §6.4 step 3: `freshAfterFence` | sync set {C, D} with a one-acknowledgment rule; X12 holds back C's replication so that the last acknowledged commit is on D alone; the primary is killed while D's announcement is delayed (X12 on D's operator) and C's last announcement is still the pre-fault one; and D's last **delivered** announcement is at or below C's flushed LSN, so that the stale snapshot makes C best (rev-b B3 at 8ee6131; if D's delivered position were above C's, `keyedGate` alone would refuse C and the row would stay green) | C2 |
 | M3 | §6.4: `Campaign` before `Promote` (v0.6.0 order restored) | failpoint "crash after `pg_promote`, before the CAS" | C4 |
-| M4 | §6.5 S1 **and** S2 together: commit-only `Ready` not fsynced, #558 campaign refusal removed (S2 alone masks S1, rev-b B2 at 018b9d5) | the commit-only #558 schedule of §6.5 with a crash (X5) | C6 |
+| M4 | §6.5 S1 **and** S2 together: commit-only `Ready` not fsynced, #558 campaign refusal removed (S2 alone masks S1, rev-b B2 at 018b9d5) | the commit-only #558 schedule of §6.5 with a crash (X5) of A, the two back-to-back changes adding D then E to {A, B, C}, and after A's restart X1 separating {A, B} from {C, D, E}, with campaigns forced on both sides from the same term (below) | C6, the clause "no term has two nodes that sent `MsgApp` as its leader" |
 | M5 | F5: ack gate | failpoint between F3 and `pg_promote` on A, pause > TTL (X4), in-band restart of A's VM by the new holder, then resume | C1, C4 |
 | M6 | P1 step 2: pg_rewind in the `standby` directive (in-band restart) | old primary fenced with commits waiting for sync acknowledgment, failover, then the new holder restarts it through `Ack` and a `standby` directive; clients read from it | C5 |
 | M7 | §7.1: vote gate | X9 restore of A's directory taken before A voted for B in term t; B isolated; C campaigns into term t | C6 |
@@ -1047,7 +1162,21 @@ is a gate failure, and so is a checker with no row that turns it red:
 | M9 | F4 confirmation (`ErrFenceConfirmation` ignored) | X11 `WaitStopped` timeout while the old primary keeps running with `synchronous_commit = local`; its clients keep writing | C1b, C1 |
 | M10 | §6.4: `RestartGrant` | scenario 15 | L1 |
 | M11 | §6.4 "Order of the fences": `lastHolder` fenced with the old primary, before the fresh re-check (the round-4 order) | scenario 15e | L1 (the candidate waits in `freshAfterFence` on a stopped member until it times out, every round) |
-| M12 | §6.4 "Loss of an active holder's VM": no self-fence, no `Resign` | scenario 16 with the key renewed by the live operator | L1 |
+| M12 | §6.4 "Loss of an active holder's VM": no self-fence, no `Resign`, **and** renew rule (c) removed (two guards: with rule (c) alone the key still expires and the old-primary fence fails over, rev-b N3 at 8ee6131) | scenario 16 with the key renewed by the live operator | L1 |
+| M13 | §6.4 rule P: no fence of `lastHolder`'s unchanged incarnation before the gate | scenario 15h (X11 on the holder's own stopper only) | L1 (every standby refuses at the gate, nobody fences H, no grant) |
+
+M4, why that clause and why S3 does not mask it (rev-b B2 at 8ee6131). After the crash A holds
+entries 3 and 4 on disk with commit = 2, so it applies only up to 2 and counts votes against
+{A, B, C}; with S2 removed it may campaign, and B's vote makes a majority of that
+configuration. {C, D, E} is a majority of the five-node configuration that entries 3 and 4
+built, and the two majorities are disjoint: two leaders in one term, the term clause of C6.
+Single-server changes keep any two **consecutive** configurations' majorities intersecting;
+the schedule needs two changes for that reason, and the lost-entry clause may also go red when
+A's term truncates 3–4 on B (recorded, not required). S3 does not mask it: S3 lets the second
+change be proposed only once the first is applied by every live voter, and A **did** apply
+entry 3 before the crash (from the in-memory commit of step 1) and reported it; the crash then
+rolls A's durable commit back below what S3 already counted. S3 throttles proposals; it cannot
+undo a lost commit index.
 
 M3 lists C4 only. Under `main`'s guards, the crashed promoter is either a live peer and gets
 fenced, or a sync member that blocks the next candidate in `freshAfterFence`
@@ -1061,18 +1190,22 @@ abstracted as a linearizable log:
   `pc` and its local snapshot of the applied state; the shared `leaderKey` (holder, token,
   state), `syncKey` with its ack set, the directives;
 - actions: fence, confirm stop, fresh re-check, gate, CAS, promote, `Activate`, renew, expiry,
-  `Ack`, `Restart`, `RestartGrant`, `Fenced`, `GrantDone`, `ExpireGrant`, `MissedRenew`,
-  `CoverLastHolder`, F5 restart with rewind, `hold` start, self-fence and `Resign` (on the
-  `D_pending` bound, and on the loss of an active holder's VM within `D_down`), the self-fence
-  of an operator's own VM in hold (`D_start`), out-of-band start, pause/resume (unbounded),
-  operator crash;
+  `Ack`, `Restart`, `RestartGrant`, `Fenced`, `GrantDone` (`booted`, `failed`, and a late
+  `booted`), `ExpireGrant`, `MissedGrant`, `MissedRenew`, `CoverLastHolder`, F5 restart with
+  rewind, `hold` start, self-fence and `Resign` (on the `D_pending` bound, and on a down signal
+  of an active holder), rule P (fence of `lastHolder`'s unchanged incarnation before the gate),
+  rule K (self-fence of a primary with no key), the self-fence of an operator's own VM in hold
+  (`D_start`), an unconfirmable stop, out-of-band start, pause/resume (unbounded), operator
+  crash;
 - bounds: 3 nodes, at most 3 failovers and 3 key tokens, LSN at most a small N;
 - invariants: C1 (at most one node with `pgRole = primary` and `vmState = running`) and no lost
   acknowledged commit; and a liveness property under weak fairness of every live operator's
   actions: if every member's operator is alive and no further fault occurs, eventually one node
   is primary;
-- the TLA+ counterparts of M1, M3, M5, M6, M10, M11 and M12 must each yield a TLC counterexample
-  (for M10, M11 and M12, a lasso violating the liveness property).
+- the TLA+ counterparts of M1, M3, M5, M6, M10, M11, M12 and M13 must each yield a TLC
+  counterexample (for M10, M11, M12 and M13, a lasso violating the liveness property). The
+  liveness property's fairness excludes the unconfirmable-stop action from being taken for
+  ever, since a stop that can never be confirmed is the 2b outcome and expected to stall.
 
 **Out of scope of the model** (so a green TLC run says nothing about them): etcd-io/raft #558,
 vote loss and data-directory rollback (§7.1), and every Raft internal. These are covered by the
@@ -1160,21 +1293,42 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     `lastHolder`. In a fourth variant (d), one member's operator is killed as well: the cluster
     stays without a primary until `Evict`, the harness expects that, and a promotion before
     `Evict` is red. Round-5 variants (rev-a and rev-b at 018b9d5): (e) `lastHolder` restarted in
-    hold behind another member (the B1 schedule, `Members = {H, C}` with C ahead): C fences the
-    old primary alone, passes the fresh re-check and the gate, fences H at the point of §6.4
-    "Order of the fences", and promotes; no grant loop (L1, C1, C2); (f) a host reboot, then an
-    X10 out-of-band restart, of a node in hold: it comes back in hold or not at all, never as a
-    primary (C1, C4); (g) a transient `StartVM` failure during a grant, and separately the
-    granting operator killed between `StartVM` and `GrantDone`: the grant expires after G and is
-    re-issued (L1).
-16. **Loss of an active holder's VM** (§6.4; rev-a B at 018b9d5): kill only the primary's VM and
-    keep its operator alive and renewing. Within `D_down` the holder self-fences, commits
-    `Fenced`, then `Resign`; in a second run its `StopVM` cannot be confirmed (X11), so it stops
-    renewing and the key expires. Either way exactly one standby promotes (C1, C2, L1).
+    hold behind another member (the B1 schedule, `Members = {H, C}`). Since H's hold
+    announcement now comes from its history file and replay position and cannot under-report,
+    C cannot be strictly ahead of H; the run sets equal positions and names the nodes so that
+    C < H, so C wins the name tie-break of `ahead` (l.630) (rev-b at 8ee6131). C fences the old
+    primary alone, passes the fresh re-check and the gate, fences H at the point of §6.4 "Order
+    of the fences", and promotes; no grant loop (L1, C1, C2). A second run of (e) names them
+    H < C and kills H's operator after its VM was fenced, so H's member lease expires and H is
+    never restarted; C covers H (`CoverLastHolder`, same timeline, equal LSN) and promotes
+    through the cover route, with H excluded from `freshness` (N2); with the cover disabled the
+    run stalls until `Evict`, as 15d;
+    (f) a host reboot, then an X10 out-of-band restart, of a node in hold: it comes back in hold
+    or not at all, never as a primary (C1, C4); the run also measures the time a hold VM takes
+    to reach consistency after `StartVM`, which `D_start` must exceed; (g) a transient `StartVM`
+    failure during a grant, and separately the granting operator killed between `StartVM` and
+    `GrantDone`: the grant expires after G and is re-issued (L1); a third run of (g) repeats the
+    killed-operator case under X3 flapping around ET, and the grant expires after three
+    `MissedGrant` (L1); (h) (rev-b N1 at 8ee6131) variant (b) with X11 on the holder's **own**
+    `StopVM`, so its self-fence on the `D_pending` bound cannot be confirmed and its VM keeps
+    running as primary on T+1: the key expires, a standby fences H by rule P before its gate,
+    H's operator takes a grant, and exactly one primary is active within the bound of 15 plus
+    G (L1, C1, C2); with rule P removed (M13) the run stalls. A second run of (h) keeps X11 on
+    **every** stopper: no promotion, the 2b expectation.
+16. **Loss of an active holder's VM** (§6.4; rev-a B at 018b9d5, majors 2 and 3 at 8ee6131):
+    kill only the primary's VM and keep its operator alive and renewing. With a positive down
+    signal (the VM restarted and PostgreSQL answers in recovery, or the hypervisor reports a new
+    boot) the holder stops renewing at once; with connection errors alone it stops after
+    `D_down`. It then self-fences, commits `Fenced`, then `Resign`; in a second run its `StopVM`
+    cannot be confirmed (X11), so it stops renewing and the key expires. Either way exactly one
+    standby promotes (C1, C2, L1), and the run reports the failover time of each path. A third
+    run holds the holder's PostgreSQL unreachable for less than one TTL while it stays primary:
+    no failover (the harness asserts it).
 
 Every scenario's history goes through C1–C6 and L1. A scenario with an empty history counts as a
 harness failure, not a pass. A scenario with no promotion when the fault should cause one fails
-L1. Scenarios 2b and 15d state the opposite expectation explicitly.
+L1. Scenarios 2b, 15d and the second run of 15h state the opposite expectation explicitly, and
+the third run of 16 expects no failover.
 
 ## References
 
