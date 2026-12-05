@@ -9,6 +9,9 @@ defaults that pass their own check, and three negative controls made to bite. Ro
 of `8ee6131`): rule P (fence `lastHolder`'s unchanged incarnation before the gate), rule K, the
 cover also lifts the freshness wait, `GrantDone(booted)` and a grant deadline that survives
 flapping, the down signal of an active holder, `D_down > W + interval`, and M2/M4/M12/M13.
+Round 7 (reviews of `5b54dd2`): `Evict` clears `lastHolder` and has a defined check when no key
+exists; rule P's F3 predicate and the paused-actor race; rule K reads through ReadIndex; a late
+`booted` only for an expired grant; `Campaign` refused for a fenced or stale incarnation.
 
 ## Context
 
@@ -617,7 +620,13 @@ Under Raft the same steps run, with these changes:
 - **`Campaign` moves before `Promote`**: the leader-key CAS (with the token of the sync-set key it
   read, F2) creates the key in state `pending` and must be committed and re-read through ReadIndex
   before `pg_promote`. In v0.6.0 a crash between 505 and 512 leaves a promoted primary with no
-  key; under Raft the key names the promoter first;
+  key; under Raft the key names the promoter first. The CAS also carries the proposer's VM
+  `generation` as its operator observed it, and apply refuses it unless the proposer's
+  `vm.fenced` is clear and `vm.generation` equals the carried value (rev-a non-blocking 2 at
+  5b54dd2). A fenced incarnation, or one replaced by a later grant, therefore never takes a
+  key, so the `lastHolder.generation` a deletion records is always an incarnation that was
+  allowed to run, and rule P's "fenced clear" test (§6.4) cannot skip a running holder. The
+  apply also increments `keysCreated`, a counter in the applied state that rule K reads;
 - every side effect (each `Fence`, the `synchronous_standby_names` change, `Promote`) is
   preceded by F3.
 
@@ -665,6 +674,10 @@ old timeline (256-267). Both are wrong for a holder whose promotion has not fini
     `D_down` = 10 s was below `W + interval` = 17 s, rev-a major 3).
   The price is availability: a holder whose VM died without a positive signal is failed over
   only after `D_down` plus one TTL (40 s with the defaults). Scenario 16 measures both paths.
+  A second price (rev-b non-blocking 4 at 5b54dd2): once an active holder's key has expired,
+  rule P (§6.4, "Order of the fences") stops its VM from any replica, even while H still has
+  its sync standby, so a partition that cuts H and that standby off from the Raft majority
+  leaves the cluster with no primary until it heals, where `main` would have left H running.
 - Defaults, checked against every inequality (rev-a NB1 at 018b9d5: the round-4 values, Wp 10 s
   and W 15 s with a 5 s renew period, failed both): reconcile interval 5 s, **renew period 2 s**,
   TTL 20 s (`dcs.go:134`), Wp = 5 s, W = 12 s, `D_down` = 20 s (one TTL).
@@ -693,13 +706,30 @@ old timeline (256-267). Both are wrong for a holder whose promotion has not fini
 - **Rule K, a primary with no key** (rev-b N1 option (b) at 8ee6131, defence in depth). On
   `main`, `stepNoLeader` returns at once when the local role is not replica (l.423-427), so a
   node whose PostgreSQL is primary while no key names it does nothing. Under Raft that state is
-  never legitimate once a first key was committed (`Campaign` precedes `Promote`). If it lasts
-  `D_down` ticks of the node's own clock, the node's operator stops its own VM (`StopVM` +
-  `WaitStopped`) and commits `Fenced(self, generation)`; on an unconfirmed stop it retries every
-  pass. Before the first key (`Init`, bootstrap) the rule does not apply. Rule K needs no other
-  node, so it also stops a stray primary when every other operator is down; it is not what
-  makes scenario 15h terminate (rule P is), because a stopper that failed for the holder's own
-  operator may keep failing for it.
+  never legitimate once a first key was committed (`Campaign` precedes `Promote`). Rule K is
+  checked in `stepNoLeader` **before** the role return at l.423, and in the dispatcher when a
+  key names another node (rev-a non-blocking 3 and rev-b non-blocking 3 at 5b54dd2):
+  - *What it reads.* On each pass, a ReadIndex read (F3) of the applied state. Only a
+    **positive** read counts: the read succeeded and shows no key, or a key held by another
+    node, while the node's PostgreSQL answered as primary in that same pass. A failed or
+    timed-out ReadIndex is no answer; it neither advances nor resets the count, and it never
+    triggers the rule. An apply stuck behind a snapshot install, or a Raft election storm longer
+    than `D_down`, therefore cannot stop a healthy holder: the holder's ReadIndex fails during
+    the storm, and once it succeeds it shows the holder's own key.
+  - *When it fires.* When the positive reads span `D_down` ticks of the node's own clock, with
+    no positive read in between that showed this node's key. The node's operator then stops its
+    own VM (`StopVM` + `WaitStopped`) and commits `Fenced(self, generation)`; on an unconfirmed
+    stop it retries every pass.
+  - *Before the first key.* "A first key was committed" is `keysCreated > 0` in the applied
+    state (incremented by each `Campaign` apply, above). Before that (`Init`, bootstrap) the rule
+    does not apply.
+  - *Where it does nothing.* In a minority partition the ReadIndex fails, so rule K never fires
+    for a stray primary cut off with a minority; that case is the old-primary fence at l.437 on
+    the majority side, as on `main`.
+  Rule K needs no other node's operator, so it also stops a stray primary when every other
+  operator is down but a majority of Raft voters answers; it is not what makes scenario 15h
+  terminate (rule P is), because a stopper that failed for the holder's own operator may keep
+  failing for it.
 - The resign at 196-198 and `reconcileSyncSet` run only when the key is `active`, and `Activate`
   is committed only after `pg_is_in_recovery()` returned false. `reconcileSyncSet` therefore never
   writes the old timeline under the new holder.
@@ -739,10 +769,15 @@ known LSN. Without the rule below this is a permanent outage.
     operator as soon as `StartVM` returned success (rev-a major 1 at 8ee6131: at 8ee6131 the
     entry waited for PostgreSQL to answer in recovery, so a replay longer than G expired the
     grant mid-start, the next grant stopped the VM, and the restart looped): apply sets
-    `generation = index`, clears `fenced` and the grant. A late `GrantDone(index, booted)`
-    after `ExpireGrant(index)` is still accepted if `index` is the newest grant issued for that
-    node, because the VM it reports did boot with that directive; otherwise it is a no-op (the
-    newer grant stops that VM first). PostgreSQL failing to reach consistency is then handled by
+    `generation = index`, clears `fenced` and the grant, and records how the grant ended
+    (`lastGrant{index, ended: booted | failed | expired}`). A late `GrantDone(index, booted)` is
+    still accepted when `index == lastGrant.index` and `lastGrant.ended == expired` (the grant
+    ended by `ExpireGrant` or the third `MissedGrant`), because the VM it reports did boot with
+    that directive; the accept sets `ended = booted`. In every other case it is a no-op: a
+    newer grant exists (and stops that VM first), or the grant already ended by a `GrantDone`
+    (rev-a non-blocking 1 at 5b54dd2: at 5b54dd2 a Raft retry of an already applied
+    `GrantDone(g, booted)`, applied after rule P's `Fenced(H, g)`, cleared `fenced` on a
+    stopped VM). PostgreSQL failing to reach consistency is then handled by
     the own-VM rule below after `D_start`, and `D_start` must exceed the time to reach
     consistency measured on the largest replay the deployment expects (a configuration value;
     scenario 15f measures it, and it is not yet measured). `GrantDone(index, failed)`,
@@ -829,9 +864,33 @@ known LSN. Without the rule below this is a permanent outage.
   commits `Fenced(lastHolder, generation)` once the stop is confirmed. An unconfirmed stop ends
   the pass with no promotion, the 2b outcome. A confirmed one ends the pass too; the next pass
   runs the ordinary path. Rule P applies whoever runs it, including `lastHolder`'s own operator
-  when its PostgreSQL is a replica. It is safe because a stop never loses a committed entry
-  and never makes a second primary; its only cost is one restart of a VM that may have been
-  usable.
+  when its PostgreSQL is a replica.
+
+  Rule P's F3 (rev-b non-blocking 1 at 5b54dd2). A standby running rule P holds no token, so the
+  F3 of the table in §6.1 ("the applied state still names this operator with the same token")
+  is replaced by this predicate, re-read through ReadIndex immediately before `StopVM`: no
+  leader key exists; `lastHolder` is the same record (same `node` and `token`) as the one the
+  pass's trigger read; `vm[lastHolder].generation == lastHolder.generation`; and
+  `vm[lastHolder].fenced` is clear. Any change ends the pass with no side effect.
+
+  Cost, and the window F3 leaves (rev-b non-blocking 1, rev-a non-blocking 4 at 5b54dd2). A stop
+  never loses a committed entry and never makes a second primary, so rule P is safe. Its costs:
+  - one restart of a VM that may have been usable;
+  - the window of §6.1 (l.253): `StopVM` names a VM, not an incarnation, so a rule-P actor
+    paused between its F3 and `StopVM` can stop H's **next** incarnation, booted under a
+    later grant, even the primary H became after winning from `hold`. The `Fenced(H, g)` that
+    follows is a no-op (generation mismatch). That costs one more restart, which the own-VM rule
+    repairs, or one more failover through the down signal; no commit is lost. It is the same
+    race the fences at `reconcile.go:437` and 457-465 have on `main`. A generation-conditional
+    `StopVM` (stop only if the hypervisor's boot counter still equals the one recorded with
+    `generation`) would close it where the `VMStopper` offers a boot counter; it is not assumed;
+  - an expired **active** holder is stopped by rule P from any replica, even when no candidate
+    can pass the gate yet (rev-b non-blocking 4 at 5b54dd2). On a partition that leaves H with
+    its sync standby but cut off from the Raft majority, `main` keeps H running (the gate
+    refuses before l.437), while rule P stops it, if H's hypervisor is reachable, and the
+    cluster has **no primary** until the partition heals and the grant path runs. That is the
+    "no key, no primary" choice rule K already makes, and it is part of the availability cost
+    stated with `D_down` (§6.4, down signal).
 
   Why rule P terminates and does not bring back the B1 livelock:
   1. Rule P fires only for the incarnation recorded at the key's deletion. After a confirmed
@@ -887,8 +946,32 @@ known LSN. Without the rule below this is a permanent outage.
   member precisely because an acknowledged commit may exist on one member only, and the holder
   is the member most likely to have it. The holder leaves `Members` only through the existing
   pending/CAS protocol, once a new primary is active and rewrites the sync set, or through a
-  manual `Evict(node)` that a human proposes after accepting a possible RPO loss. Evict is
-  token-checked and alarmed.
+  manual `Evict(node)` that a human proposes after accepting a possible RPO loss.
+- *`Evict(node)`* (rev-b E1 at 5b54dd2: at 5b54dd2 it only removed the node from `Members`,
+  while rule P reads `lastHolder` and `vm[lastHolder]`, so the runbook exit did not exit, and
+  "token-checked" named a token that does not exist when no key does). It is proposed only by
+  the operator CLI on a human's command, and every apply raises an alarm. The entry carries the
+  revision of the sync key the human's tool read, and either the leader-key token (when a key
+  exists) or the `lastHolder.token` it read (or none, when no `lastHolder` exists). Apply
+  checks, in order:
+  1. the sync key's revision equals the carried one (F2), so an `Evict` decided on a stale view
+     of `Members` is refused;
+  2. if a leader key exists, its token equals the carried one; if none exists, the carried
+     `lastHolder` token equals the applied `lastHolder.token` (or both are absent);
+  3. `node` is in `Members`, or is `lastHolder.node`.
+  Apply then removes `node` from `Members` (a sync-key write that bumps its revision), and, if
+  `lastHolder.node == node`, **clears `lastHolder`**. Rule P then has no record to fire on,
+  `keyedGate` no longer requires `node`'s announcement nor its timeline, and the ordinary path
+  promotes the best remaining member. The human accepts two things: an acknowledged commit that
+  only `node` held may be lost, and `node`'s VM may still be running, possibly as primary on a
+  forked timeline. For a `pending` holder that forked (scenario 15h), that VM cannot
+  acknowledge a new commit, because every sync standby was stopped before its `pg_promote` and
+  a fenced standby restarts only through `Ack` or a grant against the Raft key holder (F5),
+  never against it. For an expired **active** holder, its sync standbys stay in `Members`, so
+  `keyedGate` still waits for their announcements; evicting them too is a further human
+  decision, alarmed the same way, and that is where a second writable primary becomes possible.
+  Either way, if `node`'s operator and a Raft majority become reachable again, rule K stops its
+  VM, and its WAL past the fork is discarded by the rewind when it returns.
 - *Schedules that stalled in round 4 and do not now* (rev-a A at 018b9d5):
   - a host reboot or an X10 restart while the node is in `hold`: the VM boots with a consumed
     directive and PostgreSQL stays down; after `D_start` its site operator fences it
@@ -905,8 +988,8 @@ known LSN. Without the rule below this is a permanent outage.
   granted a restart, so `keyedGate` waits, as on `main`, unless that member is `lastHolder` and
   another member covers it (above). A `lastHolder` incarnation whose stop no operator can
   confirm (its site unreachable) blocks rule P, which is the 2b outcome: no promotion while
-  that VM may be primary. That is the RPO-0 price, and the runbook exit is `Evict`, which stays
-  manual. Each remaining wait is on a node whose own operator is gone or whose hypervisor
+  that VM may be primary. That is the RPO-0 price, and the runbook exit is `Evict(lastHolder)`,
+  which stays manual and clears `lastHolder` (above). Each remaining wait is on a node whose own operator is gone or whose hypervisor
   cannot answer, never on a record that only the waiting path could change.
 
 Failpoints added to §8.2 for this branch: crash after the CAS before `pg_promote`; `pg_promote`
@@ -1163,7 +1246,7 @@ is a gate failure, and so is a checker with no row that turns it red:
 | M10 | §6.4: `RestartGrant` | scenario 15 | L1 |
 | M11 | §6.4 "Order of the fences": `lastHolder` fenced with the old primary, before the fresh re-check (the round-4 order) | scenario 15e | L1 (the candidate waits in `freshAfterFence` on a stopped member until it times out, every round) |
 | M12 | §6.4 "Loss of an active holder's VM": no self-fence, no `Resign`, **and** renew rule (c) removed (two guards: with rule (c) alone the key still expires and the old-primary fence fails over, rev-b N3 at 8ee6131) | scenario 16 with the key renewed by the live operator | L1 |
-| M13 | §6.4 rule P: no fence of `lastHolder`'s unchanged incarnation before the gate | scenario 15h (X11 on the holder's own stopper only) | L1 (every standby refuses at the gate, nobody fences H, no grant) |
+| M13 | §6.4 rule P: no fence of `lastHolder`'s unchanged incarnation before the gate | scenario 15h (X11 on the holder's own stopper only, **permanent for the whole run**: a transient X11 lets rule K stop H through that stopper and turns the row green) | L1 (every standby refuses at the gate, nobody fences H, no grant) |
 
 M4, why that clause and why S3 does not mask it (rev-b B2 at 8ee6131). After the crash A holds
 entries 3 and 4 on disk with commit = 2, so it applies only up to 2 and counts votes against
@@ -1194,9 +1277,10 @@ abstracted as a linearizable log:
   `booted`), `ExpireGrant`, `MissedGrant`, `MissedRenew`, `CoverLastHolder`, F5 restart with
   rewind, `hold` start, self-fence and `Resign` (on the `D_pending` bound, and on a down signal
   of an active holder), rule P (fence of `lastHolder`'s unchanged incarnation before the gate),
-  rule K (self-fence of a primary with no key), the self-fence of an operator's own VM in hold
-  (`D_start`), an unconfirmable stop, out-of-band start, pause/resume (unbounded), operator
-  crash;
+  rule K (self-fence of a primary with no key, on positive ReadIndex reads only), the
+  self-fence of an operator's own VM in hold (`D_start`), `Evict` (clearing `lastHolder`), a
+  duplicate `GrantDone`, a rule-P actor paused between its F3 and `StopVM`, an unconfirmable
+  stop, out-of-band start, pause/resume (unbounded), operator crash;
 - bounds: 3 nodes, at most 3 failovers and 3 key tokens, LSN at most a small N;
 - invariants: C1 (at most one node with `pgRole = primary` and `vmState = running`) and no lost
   acknowledged commit; and a liveness property under weak fairness of every live operator's
@@ -1314,7 +1398,12 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     running as primary on T+1: the key expires, a standby fences H by rule P before its gate,
     H's operator takes a grant, and exactly one primary is active within the bound of 15 plus
     G (L1, C1, C2); with rule P removed (M13) the run stalls. A second run of (h) keeps X11 on
-    **every** stopper: no promotion, the 2b expectation.
+    **every** stopper: no promotion, the 2b expectation. A third run of (h) (rev-b E1 at
+    5b54dd2) continues the second: after the harness confirms no promotion, it issues
+    `Evict(H)` with the sync-key revision and `lastHolder.token` it read; apply clears
+    `lastHolder` and removes H from `Members`, and exactly one standby promotes within one
+    reconcile interval plus the freshness wait (C1, C2, L1). A second `Evict(H)` carrying the
+    old revision is refused (F2).
 16. **Loss of an active holder's VM** (§6.4; rev-a B at 018b9d5, majors 2 and 3 at 8ee6131):
     kill only the primary's VM and keep its operator alive and renewing. With a positive down
     signal (the VM restarted and PostgreSQL answers in recovery, or the hypervisor reports a new
