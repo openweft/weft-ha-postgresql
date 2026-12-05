@@ -87,8 +87,10 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 	}
 	// Force recycling on b: no retention, a small WAL budget, many switches.
 	b.sql(t, "ALTER SYSTEM SET wal_keep_size = 0")
-	b.sql(t, "ALTER SYSTEM SET max_wal_size = '32MB'")
-	b.sql(t, "ALTER SYSTEM SET min_wal_size = '32MB'")
+	// A large minimum keeps a pool of future-named segments: old segments are
+	// renamed ahead (recycled, their bytes untouched) instead of removed.
+	b.sql(t, "ALTER SYSTEM SET max_wal_size = '512MB'")
+	b.sql(t, "ALTER SYSTEM SET min_wal_size = '256MB'")
 	b.sql(t, "SELECT pg_reload_conf()")
 	// Each round writes more than a segment of WAL, so that a checkpoint finds
 	// old segments to recycle under future names rather than to remove.
