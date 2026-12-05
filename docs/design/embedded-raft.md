@@ -745,8 +745,8 @@ known LSN. Without the rule below this is a permanent outage.
   Re-fence churn is bounded the same way for the old primary and for `lastHolder`: a fence of a
   given incarnation is recorded once (`Fenced(node, generation)`), and a VM whose recorded
   generation is already fenced is not stopped again in the same attempt. The promotion (505)
-  still comes after every fence, so §6.1 step 4 stays impossible. §8.3 scenario 15 runs the
-  schedule above.
+  still comes after every fence, so §6.1 step 4 stays impossible. §8.3 scenario 15e runs the
+  schedule above, and negative control M11 restores the round-4 order to show it red.
 - *Fork point of a promotion that went part of the way* (rev-a NB2 at 018b9d5). If `lastHolder`
   had already switched to a new timeline, `keyedGate`'s timeline rule (`reconcile.go:579-612`)
   would refuse every candidate. `Member` on `main` carries only `LSN` and `Timeline`; Phase 2 adds
@@ -1051,8 +1051,8 @@ is a gate failure, and so is a checker with no row that turns it red:
 
 M3 lists C4 only. Under `main`'s guards, the crashed promoter is either a live peer and gets
 fenced, or a sync member that blocks the next candidate in `freshAfterFence`
-(`reconcile.go:648-693`) or `keyedGate` (`reconcile.go:564-618`). rev-b R1 traced this at 92c150b, and I found no schedule under which C1
-goes red.
+(`reconcile.go:648-693`) or `keyedGate` (`reconcile.go:564-618`). rev-b R1 traced this at
+92c150b, and I found no schedule under which C1 goes red.
 
 **Protocol model.** A TLA+ specification, checked by TLC (R16), covers §6.1–§6.4 with Raft
 abstracted as a linearizable log:
