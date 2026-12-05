@@ -307,13 +307,9 @@ func (w *walSeg) nextStart(end uint64) (uint64, error) {
 // record's position (after the header and that continuation). Errors: I/O, a
 // short file, a record that runs off the segment, errWalCont, errWalBound.
 func (w *walSeg) walkChain(limit uint64, visit func(cur uint64, rec walRecord) bool) (uint64, error) {
-	h, err := w.hdr(0)
-	if err != nil {
-		if errors.Is(err, errWalPage) {
-			return 0, nil
-		}
-		return 0, err
-	}
+	// A failed read leaves h zero: the first nextStart below reads the same page
+	// again and returns the same verdict (nil for an invalid page, else the error).
+	h, _ := w.hdr(0)
 	cur := h.size
 	if h.info&xlpFirstContrec != 0 {
 		rem := uint64(h.remLen)
@@ -342,15 +338,17 @@ func (w *walSeg) walkChain(limit uint64, visit func(cur uint64, rec walRecord) b
 		}
 	}
 	start := cur
-	step := func(end uint64) (uint64, bool, error) {
+	// step is nextStart where an invalid page ends the chain: the end of the
+	// segment, which the loop below treats as the end of the walk.
+	step := func(end uint64) (uint64, error) {
 		n, err := w.nextStart(end)
 		if errors.Is(err, errWalPage) {
-			return 0, true, nil
+			return w.g.Seg, nil
 		}
-		return n, false, err
+		return n, err
 	}
-	cur, done, err := step(cur)
-	if done || err != nil {
+	cur, err := step(cur)
+	if err != nil {
 		return start, err
 	}
 	var prev uint64
@@ -371,7 +369,7 @@ func (w *walSeg) walkChain(limit uint64, visit func(cur uint64, rec walRecord) b
 			return start, nil
 		}
 		prev = w.base + cur
-		if cur, done, err = step(rec.End); done || err != nil {
+		if cur, err = step(rec.End); err != nil {
 			return start, err
 		}
 	}
