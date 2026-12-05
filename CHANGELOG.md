@@ -7,6 +7,8 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+## [v0.6.1] — 2026-12-05
+
 ### Fixed
 
 - The default `--etcd-session-ttl` is now 20 s (was 15 s). v0.6.0 refuses a TTL
