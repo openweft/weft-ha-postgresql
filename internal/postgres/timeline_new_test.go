@@ -17,10 +17,11 @@ func TestTimeline_Sources(t *testing.T) {
 		{"primary: WAL file name", "w00000003", 3},
 		{"primary: hex, not decimal", "w0000000A", 10},
 		{"standby: receiver", "r4", 4},
-		{"standby, no receiver, no cache: checkpoint", "c2", 2},
+		{"standby, no receiver, no cache: nothing exact, refuse", "n", 0},
 		{"nothing known", "", 0},
 	} {
 		c := NewLocalController(startMockPostgres(t, []mockQuery{
+			walGate("t"),
 			{match: "received_tli", colName: "tli", colOID: 25, value: tc.value}}), slogDiscard())
 		got, err := c.Timeline(newCtx(t))
 		c.Close()
@@ -41,12 +42,35 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 		t.Fatalf("streaming: %d, %v; want 5", got, err)
 	}
 	c.Close()
-	dsn2 := startMockPostgres(t, []mockQuery{{match: "received_tli", colName: "tli", colOID: 25, value: "c4"}})
+	dsn2 := startMockPostgres(t, []mockQuery{walGate("t"), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
 	c2 := NewLocalController(dsn2, slogDiscard())
 	t.Cleanup(c2.Close)
 	c2.lastTLI = 5
 	if got, err := c2.Timeline(newCtx(t)); err != nil || got != 5 {
-		t.Fatalf("receiver gone: %d, %v; want the cached 5, not the checkpoint's 4", got, err)
+		t.Fatalf("receiver gone: %d, %v; want the cached 5", got, err)
+	}
+}
+
+// Cold start: the standby is still replaying local WAL, so even a cached
+// timeline is not vouched for; it announces 0 until its WAL has ended.
+func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
+	dsn := startMockPostgres(t, []mockQuery{walGate("f"), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
+	c := NewLocalController(dsn, slogDiscard())
+	t.Cleanup(c.Close)
+	c.lastTLI = 5
+	if got, err := c.Timeline(newCtx(t)); err != nil || got != 0 {
+		t.Fatalf("timeline = %d, %v; want 0 while local WAL is replayed", got, err)
+	}
+}
+
+func TestTimeline_GateErrorPropagates(t *testing.T) {
+	dsn := startMockPostgres(t, []mockQuery{
+		{match: "backend_type", queryErr: "boom"},
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
+	c := NewLocalController(dsn, slogDiscard())
+	t.Cleanup(c.Close)
+	if _, err := c.Timeline(newCtx(t)); err == nil {
+		t.Fatal("expected the gate error")
 	}
 }
 

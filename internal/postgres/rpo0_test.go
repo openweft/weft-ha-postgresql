@@ -29,7 +29,7 @@ func alterStmt(t *testing.T, rec *sqlLog) string {
 // D1: a standby that FLUSHED an acknowledged commit but replays slowly must
 // report the flushed position.
 func TestFlushLSN_UsesReceiveLSNOnStandby(t *testing.T) {
-	dsn, rec := startRecordingMock(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "42"}})
+	dsn, rec := startRecordingMock(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "42"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.FlushLSN(newCtx(t)); err != nil {

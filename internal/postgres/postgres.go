@@ -13,6 +13,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/openweft/weft-ha-postgresql/internal/metrics"
@@ -194,10 +195,23 @@ func (c *LocalController) Role(ctx context.Context) (Role, error) {
 // acknowledged commit but replays slowly must not lose the election, and
 // replay can exceed receive when WAL came from an archive. The primary
 // reports its current write LSN, so callers compare uniformly across roles.
+//
+// A standby still replaying its LOCAL pg_wal announces 0 (a refusal): it has
+// not yet reached the end of its own WAL, so its replay position is below what
+// the node holds (see walEnded).
 func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	pool, err := c.connect(ctx)
 	if err != nil {
 		return 0, err
+	}
+	// The gate is read BEFORE the position: both only grow, so a position read
+	// after an open gate is at least the one the gate vouched for.
+	ended, err := walEnded(ctx, pool)
+	if err != nil {
+		return 0, err
+	}
+	if !ended {
+		return 0, nil
 	}
 	const q = `
 		SELECT COALESCE(
@@ -223,6 +237,36 @@ func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	return uint64(lsn), nil
 }
 
+// walEndedQuery is true on a primary, on a standby that has ever received WAL
+// (pg_last_wal_receive_lsn() is not NULL), and on a standby whose startup
+// process waits in RecoveryRetrieveRetryInterval, i.e. has found no more WAL in
+// pg_wal, the archive or a stream. It is false on a standby still replaying
+// local WAL: WaitForWALToBecomeAvailable tries pg_wal/archive first and starts
+// the walreceiver only when they fail (PostgreSQL xlogrecovery.c l.3584-3670;
+// the wait is WAIT_EVENT_RECOVERY_RETRIEVE_RETRY_INTERVAL, l.3761, named
+// "RecoveryRetrieveRetryInterval", wait_event_names.txt:187; the startup
+// process is backend_type "startup", proctypelist.h:49). Reading other
+// sessions' wait_event needs superuser or pg_read_all_stats
+// (monitoring.sgml:294); without it the gate reads false, which refuses.
+const walEndedQuery = `SELECT CASE
+	WHEN NOT pg_is_in_recovery() THEN 't'
+	WHEN pg_last_wal_receive_lsn() IS NOT NULL THEN 't'
+	WHEN EXISTS (SELECT 1 FROM pg_stat_activity
+		WHERE backend_type = 'startup' AND wait_event = 'RecoveryRetrieveRetryInterval') THEN 't'
+	ELSE 'f' END`
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func walEnded(ctx context.Context, pool rowQuerier) (bool, error) {
+	var ans string
+	if err := pool.QueryRow(ctx, walEndedQuery).Scan(&ans); err != nil {
+		return false, fmt.Errorf("wal exhausted gate: %w", err)
+	}
+	return ans == "t", nil
+}
+
 // Timeline returns the CURRENT WAL timeline of this server, announced next to
 // FlushLSN because byte positions on different timelines are not comparable.
 //   - A primary: the first 8 hex digits of pg_walfile_name(pg_current_wal_lsn()),
@@ -233,9 +277,15 @@ func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 //   - A standby with a running receiver: pg_stat_wal_receiver.received_tli
 //     ("Timeline number of last write-ahead log location received and flushed
 //     to disk", monitoring-stats, Table 27.16).
-//   - A standby without one: the last timeline seen here, else the
-//     timeline_id column of pg_control_checkpoint() (Table 9.87 lists it as an
-//     integer, with no prose description), which can only be too low.
+//   - A standby without one: the last timeline received here, if the WAL gate
+//     (walEnded) is open; else 0. SQL exposes no exact REPLAY timeline:
+//     pg_last_wal_replay_lsn() calls GetXLogReplayRecPtr(NULL), dropping the
+//     TLI (xlogfuncs.c:391), and pg_control_recovery() returns only
+//     min_recovery_end_timeline (pg_proc.dat:12458-12462). The checkpoint
+//     timeline (pg_control_checkpoint) can be older than the replayed one, so
+//     it is no longer used: refusing costs liveness (a cold-started standby
+//     whose receiver never ran in this agent's lifetime cannot be promoted
+//     until it receives once), guessing costs RPO 0.
 //
 // 0 means unknown, and callers refuse on it.
 func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
@@ -244,13 +294,12 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 		return 0, err
 	}
 	// One tagged text answer: w<8 hex digits> (primary), r<decimal> (receiver),
-	// c<decimal> (checkpoint), or '' (nothing known). CASE evaluates only the
+	// n (standby without a receiver), or '' (nothing known). CASE evaluates only the
 	// arm it needs (docs, functions-conditional), so the WAL-position functions,
 	// which cannot run during recovery (functions-admin, 9.28.3), are not
 	// reached on a standby.
 	const q = `SELECT COALESCE(CASE WHEN pg_is_in_recovery() THEN ` +
-		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver), ` +
-		`'c' || (SELECT timeline_id FROM pg_control_checkpoint())) ` +
+		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver), 'n') ` +
 		`ELSE 'w' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END, '')`
 	var ans string
 	if err := pool.QueryRow(ctx, q).Scan(&ans); err != nil {
@@ -262,7 +311,21 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	base := 10
 	if ans[0] == 'w' {
 		base = 16
-	} else if ans[0] != 'r' && ans[0] != 'c' {
+	} else if ans[0] == 'n' && len(ans) == 1 {
+		// A standby with no receiver (the old primary just died, or a cold
+		// start): only the last timeline actually received is usable, and only
+		// once local WAL is exhausted.
+		ended, err := walEnded(ctx, pool)
+		if err != nil {
+			return 0, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !ended {
+			return 0, nil
+		}
+		return c.lastTLI, nil
+	} else if ans[0] != 'r' {
 		return 0, fmt.Errorf("timeline: unexpected answer %q", ans)
 	}
 	tli, err := strconv.ParseUint(ans[1:], base, 32)
@@ -271,15 +334,6 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ans[0] == 'c' {
-		// A standby with no receiver (the old primary just died): the checkpoint
-		// timeline can still be the one before the promotion, so the last one
-		// actually received stays authoritative.
-		if c.lastTLI != 0 {
-			return c.lastTLI, nil
-		}
-		return uint32(tli), nil
-	}
 	if tli != 0 {
 		c.lastTLI = uint32(tli)
 	}

@@ -7,6 +7,23 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed
+
+- RPO 0 hole at cold start. A standby replays its local `pg_wal` before its
+  walreceiver starts (PostgreSQL `xlogrecovery.c`, `WaitForWALToBecomeAvailable`),
+  yet it accepts connections once consistent, so it announced its replay position,
+  below the end of its own WAL, and could be promoted over a node holding more.
+  A server in recovery now announces LSN 0 (a refusal) unless
+  `pg_last_wal_receive_lsn()` is not NULL or the startup process waits in
+  `RecoveryRetrieveRetryInterval` (`pg_stat_activity`, `backend_type = 'startup'`).
+  The agent's role needs superuser or `pg_read_all_stats` to see that wait event;
+  without it the standby refuses (safe, not live).
+- The timeline no longer falls back to `pg_control_checkpoint()`, which can be
+  older than the replayed timeline. SQL exposes no exact replay timeline, so a
+  standby with no running receiver announces the last timeline it received in
+  this agent's lifetime, else 0 (refusal). Cost: a cold-started standby cannot be
+  promoted before it has received once.
+
 ## [v0.6.1] — 2026-12-05
 
 ### Fixed
