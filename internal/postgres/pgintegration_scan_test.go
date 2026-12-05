@@ -128,9 +128,19 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 		if !have {
 			t.Fatal("no segment of timeline 2 in pg_wal")
 		}
-		data, err := os.ReadFile(filepath.Join(waldir, walFileName(2, oldest, g.Seg)))
-		if err != nil {
-			t.Fatal(err)
+		var data []byte
+		for sn := oldest; sn <= newest && data == nil; sn++ {
+			d, err := os.ReadFile(filepath.Join(waldir, walFileName(2, sn, g.Seg)))
+			if err != nil || len(d) < 16 {
+				continue
+			}
+			t.Logf("segment %d first page header: % x", sn, d[:16])
+			if binary.LittleEndian.Uint16(d[0:]) == xlogPageMagic {
+				data = d
+			}
+		}
+		if data == nil {
+			t.Fatal("no segment of timeline 2 starts with a valid page magic")
 		}
 		if err := os.WriteFile(filepath.Join(waldir, walFileName(2, newest+5, g.Seg)), data, 0o600); err != nil {
 			t.Fatal(err)
