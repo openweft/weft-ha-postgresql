@@ -90,12 +90,19 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 	b.sql(t, "ALTER SYSTEM SET max_wal_size = '32MB'")
 	b.sql(t, "ALTER SYSTEM SET min_wal_size = '32MB'")
 	b.sql(t, "SELECT pg_reload_conf()")
-	for i := 0; i < 12 && recycledFiles(t, waldir, g) == 0; i++ {
-		b.sql(t, "INSERT INTO t SELECT generate_series(1,1000)")
+	// Each round writes more than a segment of WAL, so that a checkpoint finds
+	// old segments to recycle under future names rather than to remove.
+	for i := 0; i < 30 && recycledFiles(t, waldir, g) == 0; i++ {
+		b.sql(t, "INSERT INTO t SELECT generate_series(1,300000)")
 		b.sql(t, "SELECT pg_switch_wal()")
+		b.sql(t, "CHECKPOINT")
 		b.sql(t, "CHECKPOINT")
 	}
 	if recycledFiles(t, waldir, g) == 0 {
+		ents, _ := os.ReadDir(waldir)
+		for _, e := range ents {
+			t.Logf("pg_wal: %s", e.Name())
+		}
 		t.Fatal("no recycled file with stale bytes appeared: the positive case would prove nothing")
 	}
 	present, err := scanParentWAL(waldir, 1, nil, s, g)
