@@ -239,6 +239,15 @@ func TestWalkChain_Endings(t *testing.T) {
 		t.Errorf("leading continuation, next page beyond the file: seen %v, err %v; want errWalShort", seen, err)
 	}
 
+	// ... or it continues a record the walk cannot place: an error that is neither
+	// a short file nor an invalid page.
+	cont := newSeg(smallGeom, 2, 3)
+	cont.pageHdr(0, xlpFirstContrec, uint32(smallGeom.Blk-walLongHdrSize))
+	cont.pageHdr(1, xlpFirstContrec, 50)
+	if _, seen, err := walk(segOf(cont, smallGeom.Seg), smallGeom.Seg); !errors.Is(err, errWalCont) || len(seen) != 0 {
+		t.Errorf("leading continuation, next page continues a record: seen %v, err %v; want errWalCont", seen, err)
+	}
+
 	// A record ends exactly at the page end; the next page is invalid or unreadable.
 	full := newSeg(smallGeom, 2, 3)
 	full.rec(uint32(smallGeom.Blk - walLongHdrSize))
