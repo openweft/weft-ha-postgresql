@@ -146,7 +146,12 @@ so a hostile member name cannot alter the list.
 - **Election LSN.** Each node announces
   `GREATEST(pg_last_wal_receive_lsn, pg_last_wal_replay_lsn)` (`pg_current_wal_lsn`
   on a primary), so a standby that flushed an acknowledged commit but replays
-  slowly is not outvoted.
+  slowly is not outvoted. A standby still replaying its local WAL (cold start)
+  announces 0, a refusal, until it has received WAL or its startup process waits
+  in `RecoveryRetrieveRetryInterval`; reading that wait event needs superuser or
+  `pg_read_all_stats`. With no running receiver the timeline is the last one
+  received by this agent, else 0: a cold-started standby is not promotable until
+  it has received once.
 - **Durable sync set.** The members Postgres may be waiting on are kept in the
   etcd key `/weft-ha-postgresql/<cluster>/sync` (`{leader, members, pending}`,
   written by compare-and-swap on the key's revision). Growing the set writes the

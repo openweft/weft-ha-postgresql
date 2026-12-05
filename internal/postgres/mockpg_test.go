@@ -198,7 +198,7 @@ func TestLocalController_RoleError(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNOverWire(t *testing.T) {
-	dsn := startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "123456"}})
+	dsn := startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "123456"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
 	lsn, err := c.FlushLSN(newCtx(t))
@@ -208,7 +208,7 @@ func TestLocalController_FlushLSNOverWire(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNNegative(t *testing.T) {
-	dsn := startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "-1"}})
+	dsn := startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "-1"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.FlushLSN(newCtx(t)); err == nil {
@@ -332,7 +332,7 @@ func TestLocalController_ConnectCachedAndClose(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNQueryError(t *testing.T) {
-	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", queryErr: "boom"}}), slogDiscard())
+	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.FlushLSN(newCtx(t)); err == nil {
 		t.Fatal("expected error from failing replay-lsn query")
