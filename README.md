@@ -154,24 +154,44 @@ so a hostile member name cannot alter the list.
   `pg_ls_waldir`, `data_directory`): without them the receiver columns are NULL
   and failover would stall silently. Grant `pg_monitor` (which includes
   `pg_read_all_stats` and `pg_read_all_settings`).
-  The timeline of a standby with a running receiver is the receiver's. With no
-  receiver (a full-cluster cold start) it is the timeline this agent persisted
-  when it last announced one from a receiver or as a primary, in
-  `<data_directory>.weft-timeline.json` (Go option `WithTimelineFile` overrides the path),
-  written atomically and fsynced. The file is bound to `pg_control`'s
-  `system_identifier` and checkpoint location and is refused if the cluster
-  differs, the checkpoint went back, or the value is below the checkpoint
-  timeline, `min_recovery_end_timeline` or a timeline named in `pg_wal`. A
-  refusal falls back to the `pg_control` floor, `max(checkpoint timeline,
-  min_recovery_end_timeline)`, which can under-state the timeline and never
-  over-state it (pg_wal names are not used: a `.history` file can name a
-  timeline the node never followed); 0 when `pg_control` proves none. Refusals
-  are logged and counted in `timeline_refusals_total{reason}`; the WAL gate
+  The timeline a member announces is exact or it is not fresh. A standby whose
+  receiver is `streaming` announces `received_tli` and records it (fsynced
+  before it is announced) every period. With no receiver (a full-cluster cold
+  start) the exact sources are, in order: the timeline this agent persisted in
+  `<data_directory>.weft-timeline.json` (Go option `WithTimelineFile` overrides
+  the path; written atomically and fsynced), then
+  `pg_stat_recovery.last_replayed_tli` where the server has that view (absent
+  in PostgreSQL 17, so that source is covered by mock tests only and the
+  release that introduces it is unverified), then an operator override
+  (`weft-ha-postgresql timeline-override`, logged). The file is bound to
+  `pg_control`'s `system_identifier` and checkpoint location and is refused if
+  the cluster differs, the checkpoint went back, or the value is below the
+  checkpoint timeline, `min_recovery_end_timeline` or the highest timeline
+  named by a `pg_wal` file (a segment on T+1 with no `T+1.history` counts as
+  T+1 and is refused, never announced as T+1). If no exact source answers, the
+  member announces timeline 0: not fresh. A not-fresh member goes into the
+  missing set and blocks the decision; it is never excluded and never announces
+  a lower timeline. A checkpoint-plus-`pg_wal` source is not used: it cannot be
+  proven never to under-state the timeline.
+  Ancestor admission, local to one member: a member recorded on timeline T is
+  still admitted when `<data_directory>/pg_wal/<T+1>.history` (read from disk,
+  so the agent must run beside the data directory, like the timeline file)
+  lists T as a parent and the member's end of WAL, `max(received, replayed)`,
+  is at or before that switch point (`readTimeLineHistory`, `timeline.c`). A
+  history that cannot be read, or an unknown end of WAL, leaves it refused.
+  This is not a cross-member rule: admitting a member of another timeline than
+  the sync key's (ancestor of the key's timeline) needs lineage data that the
+  DCS records do not carry, is not implemented, and stays refused.
+  Failover effect, deliberate: a member that is not streaming and has no valid
+  record blocks the decision until a human acts (or the override is used); a
+  full-cluster cold start with a refused or absent timeline on the most
+  advanced member blocks the same way. Blocking is safe, under-ranking is not;
+  it is a liveness cost. Refusals are logged and counted in
+  `timeline_refusals_total{reason}`; the WAL gate
   closing and opening is logged and exported as `wal_gate_closed`. `Demote`
   deletes the file; an image that re-clones or rewinds the data directory MUST
-  delete it too. A member whose timeline is not the sync key's is still refused
-  (an ancestor timeline cannot be told from a divergent one without the
-  timeline lineage). The WAL gate's third arm (the startup process waiting in
+  delete it too. A legacy key with timeline 0 uses the member's own exact
+  timeline as the guard. `restore_command` is not checked by the agent. The WAL gate's third arm (the startup process waiting in
   `RecoveryRetrieveRetryInterval`) can flap while a slow `restore_command` runs
   (`xlogrecovery.c`), which only delays the announcement. A receive LSN stays
   non-NULL after the walreceiver dies; a node that forked off while its receiver

@@ -18,15 +18,29 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `RecoveryRetrieveRetryInterval` (`pg_stat_activity`, `backend_type = 'startup'`).
   The agent's role needs superuser or `pg_read_all_stats` to see that wait event;
   without it the agent now refuses to start (see Changed).
-- The timeline no longer falls back to `pg_control_checkpoint()` alone, which can
-  be older than the replayed timeline. A standby with no running receiver
-  announces the timeline persisted in `<data_directory>.weft-timeline.json`
-  (written on every receiver or primary announcement, atomic and fsynced, bound
-  to `system_identifier` and the checkpoint location, deleted by `Demote`), so a
-  cluster whose members all restart at once elects one without a human. When the
-  file is absent, unreadable or refused, the node announces the `pg_control`
-  floor, `max(checkpoint timeline, min_recovery_end_timeline)`: it can
-  under-state the timeline, never over-state it.
+- The timeline is exact or the member is not fresh. A standby with no running
+  receiver announces the timeline persisted in
+  `<data_directory>.weft-timeline.json` (written on every receiver or primary
+  announcement, atomic and fsynced, bound to `system_identifier` and the
+  checkpoint location, deleted by `Demote`), else
+  `pg_stat_recovery.last_replayed_tli` where it exists (absent in PostgreSQL 17;
+  mock-tested only), else a logged `timeline-override`. A streaming receiver's
+  `received_tli` is recorded (fsynced) before it is announced. When no exact
+  source answers, or the file is refused (system identifier differs, checkpoint
+  went back, value below `pg_control` or `pg_wal`, a `pg_wal` segment on T+1
+  with no `T+1.history`), the member announces timeline 0: it blocks the
+  decision, is never excluded and never announces a lower timeline. The old
+  fallback to the `pg_control` floor is removed. A legacy key with timeline 0
+  uses the member's own exact timeline as the guard in `isMostAdvanced` and
+  `keyedGate`.
+- Failover effect (deliberate): a member that is not streaming and has no valid
+  record blocks the decision until a human acts; a full-cluster cold start with
+  a refused or absent timeline on the most advanced member blocks until the
+  override is used. Blocking is safe, under-ranking is not: a liveness cost.
+- Ancestor admission, local to one member: a member recorded on timeline T is
+  admitted if `<data_directory>/pg_wal/<T+1>.history` names T as a parent and
+  its end of WAL (`max(received, replayed)`) is at or before the switch point;
+  an unreadable history leaves it refused.
 - A standby whose own LSN or timeline cannot be read after fencing no longer
   promotes on its pre-fence values, and `isMostAdvanced` refuses own LSN 0.
 
@@ -38,8 +52,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   of running with an election that cannot work.
 - New metrics: `wal_gate_closed`, `timeline_refusals_total{reason}`.
 - Not changed: a member whose timeline differs from the sync key's still refuses
-  the promotion; admitting a member on an ancestor timeline needs the timeline
-  lineage and is not part of this release.
+  the promotion; admitting a member of another timeline than the key's (the
+  cross-member case) needs lineage data that the DCS records do not carry and
+  is not part of this release.
 
 ## [v0.6.1] — 2026-12-05
 
