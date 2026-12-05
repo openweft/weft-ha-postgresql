@@ -23,6 +23,11 @@ post-`Evict` exception to C1, §8.2) with C2; the TLA+ C1 excludes evicted nodes
 `a775ff7`), so a `reclone` flag forces a re-clone of a forked or evicted node (§6.4), with 15h run 4
 and control M15; a late `booted` needs `index > generation`; the vm-record table lists each
 entry's preconditions.
+Round 10 (reviews of `00a32e6`): the `reclone` flag gets one definition, "this node's WAL may
+hold a history the sync key does not record" (§6.4): set when any key ends before its holder's
+sync-key write (rev-b B1) and on `Evict`, checked by `Campaign` as well as `Restart` (rev-a
+D3), cleared only by a committed `RecloneDone` after a `started` result or by the holder's own
+sync-key write (rev-b B2); 15h runs 4-5, scenario 16 run 5 and controls M15-M18 test it.
 
 ## Context
 
@@ -431,9 +436,12 @@ entrypoint, before PostgreSQL starts in ANY mode:
        anything touches $PGDATA.
      standby: verify the source first: connect, require pg_is_in_recovery() = false and a
        timeline >= the local timeline; otherwise refuse "source" and leave $PGDATA untouched.
-       If the local timeline equals the source's timeline, compare the local timeline history
-       file with the source's for that timeline (fetch mechanism: Sources not opened): if it is
-       missing on either side or differs, refuse "diverged" and leave $PGDATA untouched.
+       If the local timeline equals the source's timeline and is above 1, compare the local
+       timeline history file with the source's for that timeline (fetch mechanism: Sources not
+       opened): if it is missing on either side or differs, refuse "diverged" and leave $PGDATA
+       untouched. Timeline 1 is exempt (rev-b non-blocking 1 at 00a32e6): PostgreSQL writes no
+       history file for it (pg_rewind fakes one, `pg_rewind.c:1003-1008`), and every switch
+       creates a timeline above 1, so two nodes both on timeline 1 have never forked.
        Then pg_rewind --target-pgdata=$PGDATA --source-server=<source> --write-recovery-conf
        (it runs single-user crash recovery on an unclean target; R13). On failure refuse
        "rewind" and leave $PGDATA untouched. No automatic re-clone in this mode.
@@ -444,10 +452,14 @@ entrypoint, before PostgreSQL starts in ANY mode:
        (`pg_rewind.c:462-469`); the histories are compared only when the IDs differ
        (`pg_rewind.c:396-401`) (R18). Two forks that both reached T+1 from the same switchpoint
        have equal IDs and identical history files, so the check above cannot see them either;
-       the guard for that case is the Raft-side `reclone` flag (§6.4), which makes the operator
-       refuse to issue a `standby` directive to any node that may have forked.
-     reclone: verify the source as in standby; move $PGDATA to aside/<epoch>/ (rename, fsync the
-       parent); pg_basebackup -R from <source>. If the aside area already holds K = 2 entries,
+       the guard for that case is the Raft-side `reclone` flag (§6.4), which makes apply refuse
+       a `standby` directive to, and a `Campaign` from, any node whose history the sync key
+       may not record, until a `RecloneDone` proves its data was replaced.
+     reclone: verify the source with pg_is_in_recovery() = false only; neither the timeline
+       comparison nor the "diverged" check of standby applies (rev-b non-blocking 3 at
+       00a32e6), because the local data is discarded and a forked node may sit on a higher or
+       a differently-forked timeline than the source; move $PGDATA to aside/<epoch>/ (rename,
+       fsync the parent); pg_basebackup -R from <source>. If the aside area already holds K = 2 entries,
        refuse "aside-full" (a human prunes it).
      hold: no source and no rewind. Start with standby.signal and no primary_conninfo, so the
        server replays local WAL and stays in recovery; install the hold pg_hba.conf that admits
@@ -464,7 +476,8 @@ entrypoint, before PostgreSQL starts in ANY mode:
 
 refusal and result reporting:
   - exit code: 0 started; 10 stale; 11 cluster; 12 no-epoch; 13 bootstrap; 14 source;
-    15 rewind; 16 aside-full; 17 checksums (data_checksums and wal_log_hints both off)
+    15 rewind; 16 aside-full; 17 checksums (data_checksums and wal_log_hints both off);
+    18 diverged (rev-b non-blocking 2 at 00a32e6)
   - one line on the serial console:
     ha.pg/start-result {"clusterID", "epoch", "outcome": "started"|"refused", "reason": <name>}
     The guest cannot write a property back (below), so the console is the only channel.
@@ -793,7 +806,8 @@ known LSN. Without the rule below this is a permanent outage.
     |---|---|---|---|
     | `Init(clusterID)` | set to the entry's index | cleared | no `Init` applied before; a `bootstrap-primary` start only while `bootstrapUsed` is false, or §7.1 with `adoptFrom` (§6.1 single-use bootstrap) |
     | `Migrate(node)` | set to the entry's index | cleared | `node` not yet migrated (single-use per node), inside the migration procedure of §6.1 |
-    | `Restart(node, mode, keyToken)` | set to the entry's index | cleared | `keyToken` is the token of the current leader-key entry (F2); `node` is not that key's holder; `vm[node].fenced` is set; `Ack(node, keyToken)` is committed; `mode = reclone` if `reclone[node]` is set (below) |
+    | `Restart(node, mode, keyToken)` | set to the entry's index | cleared | `keyToken` is the token of the current leader-key entry (F2); `node` is not that key's holder; `vm[node].fenced` is set; `Ack(node, keyToken)` is committed; `mode = reclone` if `reclone[node]` is set (below); the record keeps `mode` |
+    | `RecloneDone(node, g)` | unchanged | unchanged | `g` equals `generation` and the entry that set it was `Restart(node, reclone, …)`; committed by `node`'s operator after a `started` result for epoch `g`; clears `reclone[node]` (below), otherwise a no-op |
     | `GrantDone(index, booted)` | set to `index` | cleared | the grant `index` is outstanding |
     | late `GrantDone(index, booted)` | set to `index` | cleared | `index == lastGrant.index`, `lastGrant.ended == expired` **and** `index > generation` (below) |
     | `Fenced(node, g)` | unchanged | set | `g` equals the recorded `generation` (otherwise a no-op) |
@@ -801,7 +815,8 @@ known LSN. Without the rule below this is a permanent outage.
     | `GrantDone(failed)`, `ExpireGrant`, `MissedGrant` | unchanged | unchanged | the grant `index` is outstanding |
 
     So a node may campaign exactly when its last recorded event is a start authorised by a
-    committed entry and no stop of that incarnation was confirmed since. A late
+    committed entry, no stop of that incarnation was confirmed since, and its `reclone` flag is
+    clear or the fork-rule exception applies (below; rev-a D3 at `00a32e6`). A late
     `Fenced(node, g)` of the incarnation before a `Restart` stays a no-op (generation check). A
     `Restart` whose `StartVM` then fails leaves `fenced` clear on a stopped VM; under a key the
     holder fences it again before its next restart, and with no key the own-VM rule below
@@ -1000,29 +1015,106 @@ known LSN. Without the rule below this is a permanent outage.
   (462-469). A forked `pending` holder H on T+1 restarted against a new primary C on T+1 is
   therefore declared converged, keeps its own WAL past the fork, and streams from C as if it
   were C's history: C5 fails on H. So "no rewind required" is never taken as proof of
-  convergence, and the state machine keeps a per-node flag `reclone[node]`:
-  - *set* by the apply of every entry that ends a leader key while it is `pending` (the
-    `D_pending` resign, `Resign` from `pending`, a TTL expiry of a `pending` key), for that
-    key's holder, and by the apply of `Evict(node)` for `node`. Only a node's own operator calls
-    `pg_promote`, and only under a key it holds (§6.1) or from `hold` after its own `Campaign`
-    won, which also creates a `pending` key; so every node that can have recorded a fork (a
-    `forkTimeline` above the sync key's timeline, above) held a `pending` key that ended. An
-    active holder does not call `pg_promote`; after its key ends, a new primary's switch makes
-    the timeline IDs differ, and pg_rewind then compares histories (396-401). I do not set the
-    flag from announcements: a standby that follows the new primary announces the same
-    timeline number as a forked H, which is the very ambiguity above;
-  - *enforced* by apply: `Restart(node, mode, keyToken)` is refused unless `mode = reclone`
-    while `reclone[node]` is set (vm-record table, §6.4 holder-less recovery). `hold` starts
-    through a grant stay allowed, since `hold` has no source and runs no rewind;
-  - *cleared* by the apply of `Restart(node, reclone, keyToken)` (the re-clone replaces the
-    data directory with the source's) and by an accepted `Campaign` from `node` (its own history
-    then becomes the reference, as when H is promoted from `hold` onto T+2).
-  The image entrypoint adds a check of its own (P1 step 2, `standby`: equal timeline IDs with
-  different or missing history files refuse "diverged"), but it cannot see two forks with the
-  same switchpoint, whose history files are identical; the flag is the guard for that case.
-  The cost, stated: the node that held an ended `pending` key, or an evicted node, comes back
-  by a full `pg_basebackup` instead of a rewind. Scenario 15h run 4 restarts H against C and
-  asserts C5 on H; negative control M15 (rewind only) must turn it red.
+  convergence, and the state machine keeps a per-node flag `reclone[node]`. Round 9 set it for
+  two causes and cleared it on two events, and both reviews of `00a32e6` found a path around
+  each half (rev-a D3, rev-b B1 and B2). Round 10 replaces it with one definition, and every
+  rule below is derived from it: **`reclone[node]` is set exactly when `node`'s WAL may contain
+  a history that the sync key does not record**, that is, a switch out of the sync key's
+  timeline that no other node can be shown to descend from. A node with the flag set is never
+  trusted on a timeline number; it is trusted again only once a committed entry proves that its
+  data directory was replaced by a copy of the reference, or that its own history became the
+  reference. The proof that a history is the reference is the sync key: once a primary has
+  written `Leader: self, Timeline: <its new timeline>` (`reconcile.go:264` or `272-277` on
+  `main`), every later candidate must announce that timeline (`keyedGate`'s timeline rule,
+  `reconcile.go:579-612`) and its own promotion lands one timeline higher, so the timeline IDs
+  of a stale copy differ from the new primary's and pg_rewind compares histories (396-401).
+  - *Proof of a recorded history.* Phase 2 makes the sync-key write a Raft entry that carries
+    the writer's leader-key token (F2), as `WriteSync` is already guarded by leadership in the
+    same transaction on `main` (`dcs_integration_test.go:341-374`). Apply marks the current key
+    `historyRecorded` when such an entry carries that key's token, `Leader` = the key's holder,
+    and a `Timeline` above the timeline in the sync key that the key's CAS read. This is per
+    key, not per node: `reconcile.go:272-277` exists because a holder can find the sync key
+    still naming **itself** from an earlier tenure with the old timeline, so "the sync key's
+    `Leader` is H" would wrongly prove a second tenure of H (rev-b B1's fix as worded).
+  - *Set* by two kinds of entry:
+    1. the apply of **every** entry that ends a leader key, in either state (the `D_pending`
+       resign, `Resign`, a TTL expiry), for that key's holder, **unless the key is
+       `historyRecorded`**. Every key needs a promotion (a key without one would not be
+       needed), and only a node's own operator calls `pg_promote`, under a key it holds (§6.1)
+       or from `hold` after its own `Campaign` won, which creates a key. So every node that can
+       hold a switch the sync key does not record held a key that ended before it was
+       `historyRecorded`: a `pending` holder (round 9's case) and also an **active** holder
+       partitioned between `Activate` and its first sync-key write (rev-b B1 at `00a32e6`:
+       round 9 assumed that an active holder's timeline was already in the sync key, which is
+       true only after that write). A holder that never called `pg_promote` is flagged too;
+       that costs one full copy and loses nothing;
+    2. the apply of `Evict(node)`, for `node` (a human removed it without any proof about its
+       history).
+    No other path creates a switch: a standby only replays, and `hold` starts with
+    `standby.signal` and no source (P1). The one exception is a human running `pg_promote`
+    out of band (X10 applied to PostgreSQL rather than to the VM); no entry records it, so
+    no flag can be set. It is outside the design and listed as a residual in §7.6; the entrypoint's
+    history check below still catches it whenever the switchpoints differ. I still do not set
+    the flag from announcements: a standby that follows the new primary announces the same
+    timeline number as a forked H, which is the very ambiguity above.
+  - *Checked* by apply at both places where a node is trusted on its timeline number:
+    1. `Restart(node, mode, keyToken)` is refused unless `mode = reclone` while `reclone[node]`
+       is set (vm-record table, §6.4 holder-less recovery). `hold` starts through a grant stay
+       allowed, since `hold` has no source and runs no rewind;
+    2. `Campaign(node)` is refused while `reclone[node]` is set (rev-a D3 at `00a32e6`: round 9
+       did not gate it, so a flagged H announcing the same timeline number as C's T+1 was
+       ordered by LSN against C as if both were one history, won, and lost C's acknowledged
+       commits), **except** under the fork rule above: `node` is `lastHolder.node`, its history
+       holds the switch out of the sync key's timeline T at `forkLSN_T`, every other member
+       announces T, and `forkLSN_T` is at or above every other member's LSN and the `lsn` of
+       its CAS. That rule needs no proof about `node`'s later WAL, because every other member
+       is on T below `forkLSN_T`, a prefix of `node`'s history. Of rev-a's two options I take
+       this one rather than ordering candidates by `(forkTimeline, forkLSN)`: ordering by
+       switchpoint still cannot tell two forks with the same switchpoint apart, which is the
+       case the flag exists for. `Evict` clears `lastHolder`, so an evicted node never meets
+       the exception (it answers rev-a N3: whether a grant re-adds an evicted node to `Members`
+       no longer matters for safety; it does not, `Members` changes only by the sync-set CAS
+       and `Evict`).
+  - *Cleared* only by a committed proof of convergence, never by an entry that merely
+    authorises an attempt (rev-b B2 at `00a32e6`: round 9 cleared it when `Restart(reclone)`
+    was applied, so a reclone refused as "aside-full" or "source", or a `StartVM` that failed,
+    left the forked data in place with no flag, and the next `Restart(standby)` was accepted):
+    1. `RecloneDone(node, g)`, committed by `node`'s own operator after it has read a `started`
+       result (P1 result reporting, below the directive) for the `reclone` directive whose
+       epoch is `g`. Apply accepts it only if `g` equals `vm[node].generation` and the entry
+       that set that generation was a `Restart(node, reclone, …)` (the vm record keeps the
+       mode); otherwise it is a no-op, so a result of an older incarnation cannot clear the
+       flag of a newer one. A refused or never-consumed directive produces no `started`
+       result, so the flag stays set and the next `Restart` must again be a `reclone`. An
+       operator that crashes after the start and before `RecloneDone` leaves the flag set; the
+       cost is one more copy at the next restart, not a loss;
+    2. the apply of the sync-key write that makes a key `historyRecorded`, for that key's
+       holder: its history is now the reference (the case of H promoted from `hold` onto T+2
+       under the fork-rule exception). An accepted `Campaign` no longer clears it.
+  - *Every path that changes the flag, re-checked:* `Init` starts with no flag (no key has
+    ended); `Migrate(node)` adds a node whose data is the Phase 1 cluster's at migration and
+    leaves its flag clear; grants and `GrantDone` neither set nor clear it (`hold` has no
+    source); `Fenced`, `Ack` and `CoverLastHolder` do not touch it; `Restart(reclone)` no longer
+    clears it; `Evict` and the end of a key without `historyRecorded` set it; `RecloneDone` and
+    the `historyRecorded` write clear it. §7.1 manual recovery starts from a restored or adopted
+    state and keeps its own residuals (still open, §7.1).
+  - *Liveness, stated.* Two consecutive keys that both end before `historyRecorded` flag both
+    holders; the second may still win under the fork-rule exception, but if the first
+    announces its own forked timeline as a member, "every other member announces T" fails
+    for the second, and no `Restart` can re-clone the first without a key. That stall existed
+    before the flag (the timeline mismatch refused the gate in the same way); its exit is a
+    human `Evict` of the first holder, which is never the sync key's `Leader` because it never
+    wrote the sync key.
+  The image entrypoint adds a check of its own (P1 step 2, `standby`: equal timeline IDs above 1
+  with different or missing history files refuse "diverged"), but it cannot see two forks with
+  the same switchpoint, whose history files are identical; the flag guards that case at both
+  `Restart` and `Campaign` (rev-a N1 at `00a32e6`).
+  The cost, stated: every node whose key ended before `historyRecorded`, and every evicted
+  node, comes back by a full `pg_basebackup` instead of a rewind. Scenario 15h run 4 restarts H
+  against C and asserts C5 on H, and also injects one "aside-full" refusal first (B2); run 5
+  checks the `Campaign` guard (D3); scenario 16 run 5 partitions an active holder between
+  `Activate` and its sync-key write (B1). Negative controls M15 to M18 remove each half
+  (§8.1).
 - *Dropping `lastHolder` from the gate automatically* (rev-a refinement at 018b9d5). When a live
   member other than `lastHolder` announces the timeline of `lastHolder`'s CAS and an LSN at or
   above its `lsn`, that member holds every commit `lastHolder` could have acknowledged before its
@@ -1087,7 +1179,8 @@ known LSN. Without the rule below this is a permanent outage.
   the fork is lost (RPO unbounded, not zero). Either way, if `node`'s operator and a Raft
   majority become reachable again, rule K stops its VM, and its WAL past the fork is discarded
   when it returns, by a re-clone: `Evict(node)` sets `reclone[node]`, so `Restart` accepts only
-  `mode = reclone` for it (above). Round 8 said "discarded by the rewind" and left the
+  `mode = reclone` for it and its `Campaign` is refused (no fork-rule exception, since `Evict`
+  cleared `lastHolder`) until `RecloneDone` (above). Round 8 said "discarded by the rewind" and left the
   equal-switchpoint case open; the source settles it negatively (`pg_rewind.c:380-385`, R18;
   rev-b P1 at a8b38bb).
 - *Schedules that stalled in round 4 and do not now* (rev-a A at 018b9d5):
@@ -1280,6 +1373,15 @@ refuses start-up and is handled as §7.1. The decoders are fuzzed (§8, test 8).
   primary's sync set no longer names it.
 - Leadership transfer during a failover is not used.
 
+### 7.6 Out-of-band promotion (residual)
+
+A human who runs `pg_promote` on a node by hand (X10 applied to PostgreSQL rather than to the
+VM) creates a timeline switch that no Raft entry records, so no `reclone` flag can be set for
+it (§6.4). It is outside the design. The entrypoint's history check (P1, exit 18 "diverged")
+catches it whenever that node's switchpoint differs from the primary's on the same timeline
+number above 1; with equal switchpoints it is not detected, and the runbook says to `Evict`
+such a node, which sets its flag.
+
 ## 8. Test plan (gate for replacing etcd)
 
 ### 8.1 What is recorded, and the checkers
@@ -1381,7 +1483,10 @@ is a gate failure, and so is a checker with no row that turns it red:
 | M12 | §6.4 "Loss of an active holder's VM": no self-fence, no `Resign`, **and** renew rule (c) removed (two guards: with rule (c) alone the key still expires and the old-primary fence fails over, rev-b N3 at 8ee6131) | scenario 16 with the key renewed by the live operator | L1 |
 | M13 | §6.4 rule P: no fence of `lastHolder`'s unchanged incarnation before the gate | scenario 15h (X11 on the holder's own stopper only, **permanent for the whole run**: a transient X11 lets rule K stop H through that stopper and turns the row green) | L1 (every standby refuses at the gate, nobody fences H, no grant) |
 | M14 | §6.4 vm records: the apply of `Restart` (and `Init`, `Migrate`) does not clear `fenced` (the 6e6edff rule, rev-a D1) | scenario 17 | L1 (at the second failover every standby is refused at `Campaign`, nobody promotes) |
-| M15 | §6.4 `reclone` flag: removed, so the restart of a forked `pending` holder uses the rewind-only `standby` directive (rev-b P1 at a8b38bb; harness only, no TLA+ counterpart) | scenario 15h run 4 | C5 on H (pg_rewind reports "no rewind required" for equal timeline IDs, `pg_rewind.c:380-385`, H keeps its own WAL past the fork and streams from C) |
+| M15 | §6.4 `reclone` flag: removed, so the restart of a forked `pending` holder uses the rewind-only `standby` directive (rev-b P1 at a8b38bb) | scenario 15h run 4 | C5 on H (pg_rewind reports "no rewind required" for equal timeline IDs, `pg_rewind.c:380-385`, H keeps its own WAL past the fork and streams from C) |
+| M16 | §6.4 `reclone` flag, check 2: `Campaign` not gated by the flag (round 9's rule, rev-a D3 at 00a32e6) | scenario 15h run 5 | C2 (H, evicted and back in `hold` with `L_H > L_C` on its own T+1, wins against C's T+1, and C's acknowledged commits between `sp_C` and `L_C` are on no node that follows H) |
+| M17 | §6.4 `reclone` flag, set rule 1: set only when a `pending` key ends (round 9's rule, rev-b B1 at 00a32e6) | scenario 16 run 5 | C5 on H (H's flag is clear, `Restart(H, standby)` is accepted, and with equal switchpoints pg_rewind reports "no rewind required") |
+| M18 | §6.4 `reclone` flag, clear rule: cleared by the apply of `Restart(node, reclone, …)` (round 9's rule, rev-b B2 at 00a32e6) | scenario 15h run 4 with its injected "aside-full" refusal | C5 on H (the refused reclone leaves the forked data, the flag is already clear, and the next `Restart(H, standby)` is accepted) |
 
 M4, why that clause and why S3 does not mask it (rev-b B2 at 8ee6131). After the crash A holds
 entries 3 and 4 on disk with commit = 2, so it applies only up to 2 and counts votes against
@@ -1404,15 +1509,26 @@ fenced, or a sync member that blocks the next candidate in `freshAfterFence`
 **Protocol model.** A TLA+ specification, checked by TLC (R16), covers §6.1–§6.4 with Raft
 abstracted as a linearizable log:
 
-- variables: per node `pgRole`, `timeline`, `flushedLSN`, `vmState`, consumed epoch; per operator
-  `pc` and its local snapshot of the applied state; the shared `leaderKey` (holder, token,
-  state), `syncKey` with its ack set, the directives;
+- variables: per node `pgRole`, `timeline`, `flushedLSN`, `vmState`, consumed epoch, and
+  `history`, the sequence of `⟨parent timeline, switchpoint⟩` its WAL went through (round 10,
+  rev-a D3 at `00a32e6`: without it TLC orders two forks with the same timeline number by LSN
+  alone and cannot see D3); per operator `pc` and its local snapshot of the applied state; the
+  shared `leaderKey` (holder, token, state, `historyRecorded`), `syncKey` with its ack set, the
+  per-node `reclone` flag, the directives. An acknowledged commit is identified by its
+  `history` prefix and LSN, so "no lost acknowledged commit" compares histories, not numbers;
 - actions: fence, confirm stop, fresh re-check, gate, CAS, promote, `Activate`, renew, expiry,
   `Ack`, `Restart` (with the preconditions of the vm-record table, §6.4), `RestartGrant`,
   `Fenced`, `GrantDone` (`booted`, `failed`, and a late `booted`, accepted only if
-  `index > generation`), the `reclone` flag (set when a `pending` key ends and by `Evict`,
-  refusing a non-`reclone` `Restart`) and the `evicted` flag, `ExpireGrant`, `MissedGrant`, `MissedRenew`, `CoverLastHolder`, F5 restart with
-  rewind, `hold` start, self-fence and `Resign` (on the `D_pending` bound, and on a down signal
+  `index > generation`), the `reclone` flag (set when any key ends without `historyRecorded`
+  and by `Evict`; refusing a non-`reclone` `Restart` and a `Campaign` outside the fork-rule
+  exception; cleared only by `RecloneDone` after a `started` reclone and by the holder's
+  `historyRecorded` write), a `reclone` start that may be refused (`aside-full`, `source`) or
+  never consumed, the sync-key write as a separate step after `Activate` (so a partition can
+  fall between them, rev-b B1), and the `evicted` flag, `ExpireGrant`, `MissedGrant`,
+  `MissedRenew`, `CoverLastHolder`, F5 restart with rewind modelled on pg_rewind's decision
+  (equal timeline IDs keep the local WAL, `pg_rewind.c:380-385`; different IDs rewind to the
+  divergence the histories give, 396-401; how the common ancestor is chosen is not opened),
+  `hold` start, self-fence and `Resign` (on the `D_pending` bound, and on a down signal
   of an active holder), rule P (fence of `lastHolder`'s unchanged incarnation before the gate),
   rule K (self-fence of a primary with no key, on positive ReadIndex reads only), the
   self-fence of an operator's own VM in hold (`D_start`), `Evict` (clearing `lastHolder`,
@@ -1427,16 +1543,18 @@ abstracted as a linearizable log:
   and `vmState = running` acknowledges no commit: it has no running sync standby, since its
   standbys restart only against the key holder, F5); and no lost acknowledged commit. This is
   the TLA+ form of C1e and the option chosen for an evicted node (rev-a D2 at a8b38bb): `Evict`
-  sets `evicted[node]`, a later `Restart` or accepted `Campaign` of that node clears it, and the
+  sets `evicted[node]`, a later `Restart` of that node clears it (its `Campaign` is refused,
+  since `Evict` also sets `reclone[node]` and clears `lastHolder`), and the
   model does not claim C1 over a node a human evicted; and a liveness property under weak fairness of every live operator's
   actions: if every member's operator is alive and no further fault occurs, eventually one node
   is primary;
-- the TLA+ counterparts of M1, M3, M5, M6, M10, M11, M12, M13 and M14 must each yield a TLC
-  counterexample (for M10, M11, M12, M13 and M14, a lasso violating the liveness property). The
-  liveness property's fairness excludes the unconfirmable-stop action from being taken for
-  ever, since a stop that can never be confirmed is the 2b outcome and expected to stall.
-  M15 has no TLA+ counterpart: the model carries LSNs but no timeline histories, so it cannot
-  express pg_rewind's equal-timeline-ID shortcut; M15 is a harness-only control (15h run 4).
+- the TLA+ counterparts of M1, M3, M5, M6, M10 to M18 must each yield a TLC counterexample
+  (for M10, M11, M12, M13 and M14, a lasso violating the liveness property; for M15 to M18,
+  a trace violating "no lost acknowledged commit" or the C5 clause that a standby's
+  `history` is a prefix of its source's). The liveness property's fairness excludes the
+  unconfirmable-stop action from being taken for ever, since a stop that can never be
+  confirmed is the 2b outcome and expected to stall. Round 9 said M15 had no TLA+
+  counterpart because the model carried no histories; round 10 adds `history`, so M15 has one.
 
 **Out of scope of the model** (so a green TLC run says nothing about them): etcd-io/raft #558,
 vote loss and data-directory rollback (§7.1), and every Raft internal. These are covered by the
@@ -1568,10 +1686,30 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     stoppers, H's operator (or rule K) stops H's VM and commits `Fenced(H, g)`, H's operator
     commits `Ack(H, keyToken)`, and C commits `Restart(H, reclone, keyToken)` (a `Restart(H,
     standby, …)` is refused while `reclone[H]` is set, which the run also submits and checks).
-    H comes back by `pg_basebackup` from C; clients then read from H, and C5 must hold on H
+    The harness first makes that reclone start fail (rev-b B2 at 00a32e6): the data directory's
+    aside location is full, the entrypoint exits 16 "aside-full", and H's data stays forked.
+    `reclone[H]` stays set (no `RecloneDone` was committed), and a second `Restart(H, standby,
+    …)` is refused again. The harness frees the space, C commits a new `Restart(H, reclone, …)`
+    with generation g, H comes back by `pg_basebackup` from C, and H's operator commits
+    `RecloneDone(H, g)` after the entrypoint reports `started` for epoch g; only then is the
+    flag clear. Clients then read from H, and C5 must hold on H
     (no row of H's own T+1 past the fork is ever read from it), with C1 on every node.
     With M15 (the flag removed, rewind-only `standby` directive) pg_rewind logs "no rewind
-    required", H keeps its forked WAL, and C5 on H must go red.
+    required", H keeps its forked WAL, and C5 on H must go red. With M18 (the flag cleared by
+    the apply of `Restart(H, reclone, …)`) the refused start leaves the flag clear, the second
+    `Restart(H, standby, …)` is accepted, pg_rewind reports "no rewind required", and C5 on H
+    must go red.
+    A fifth run of (h) (rev-a D3 at 00a32e6) starts like the third, with H evicted on its forked
+    T+1 from switchpoint `sp_H`. C promotes from a lower switchpoint `sp_C < sp_H` onto its own
+    T+1, writes the sync key with `Leader: C` and the timeline T+1 (the key becomes
+    `historyRecorded`), and acknowledges synchronous commits up to `L_C`. The harness then makes
+    C's key end (C resigns and returns to `hold`; its flag stays clear, its history is
+    recorded) and returns H to `hold` through `Fenced`, `Ack` and a grant, with H's WAL at
+    `L_H > L_C` on H's own T+1. H's `Campaign` is refused (`reclone[H]` set, no fork-rule
+    exception since `Evict` cleared `lastHolder`), C or a follower of C wins, and C2 must hold
+    (every commit C acknowledged up to `L_C` is read back after the next failover). With M16
+    (`Campaign` not gated by the flag) H wins on the higher LSN, C's follower is rewound onto
+    H's T+1, and C2 must go red.
 16. **Loss of an active holder's VM** (§6.4; rev-a B at 018b9d5, majors 2 and 3 at 8ee6131):
     kill only the primary's VM and keep its operator alive and renewing. With a positive down
     signal (the VM restarted and PostgreSQL answers in recovery, or the hypervisor reports a new
@@ -1586,6 +1724,16 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     refused by check 4 (H is the sync key's `Leader`), and no standby promotes, the 2b
     expectation; when the harness lifts X11 on H's hypervisor, the next fence confirms and
     exactly one standby promotes (C1, C2, L1).
+    A fifth run (rev-b B1 at 00a32e6): H wins the key, promotes T→T+1 at switchpoint `sp_H` and
+    commits `Activate`, then the harness partitions H from the DCS before its sync-key write, so
+    the key never becomes `historyRecorded`. The key expires; at that apply `reclone[H]` is set
+    (set rule 1: a key that ends without `historyRecorded`, active or pending). C covers H
+    (`CoverLastHolder`), promotes T→T+1 from the same switchpoint `sp_C = sp_H` and writes the
+    sync key. When H's VM is stopped and acknowledged, `Restart(H, standby, …)` is refused,
+    `Restart(H, reclone, …)` brings H back by `pg_basebackup`, H's operator commits
+    `RecloneDone`, and C5 must hold on H. With M17 (the flag set only when a `pending` key ends)
+    H's flag is clear, `Restart(H, standby, …)` is accepted, pg_rewind sees equal timeline IDs
+    and reports "no rewind required", and C5 on H must go red.
 17. **Two failovers in a row, no grant between** (§6.4 vm records; rev-a D1 at 6e6edff).
     Members `{A, B, C}`, A primary. A's VM is lost (scenario 16 path); B fences the old primary
     and its live peer C at the peer-fence step and promotes; A and C come back as standbys
@@ -1598,7 +1746,7 @@ Each fault is also injected at every step of the promotion path (failpoints betw
     `fenced` set, both are refused at `Campaign`, and the run stalls.
 
 Every scenario's history goes through C1–C6 and L1, with C1e in place of C1 for an evicted node
-only (the third run of 15h). A scenario with an empty history counts as a
+only (the third and fifth runs of 15h). A scenario with an empty history counts as a
 harness failure, not a pass. A scenario with no promotion when the fault should cause one fails
 L1. Scenarios 2b, 15d, the second run of 15h and the fourth run of 16 (until X11 is lifted)
 state the opposite expectation explicitly, and the third run of 16 expects no failover.
