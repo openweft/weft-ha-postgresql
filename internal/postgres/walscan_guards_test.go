@@ -17,7 +17,7 @@ import (
 var errTestBoom = errors.New("boom")
 
 // smallGeom is a legal-shaped geometry small enough to build whole segments.
-var smallGeom = walGeom{Seg: 4096, Blk: 1024}
+var smallGeom = walGeom{Seg: 4096, Blk: 1024, Magic: xlogPageMagic}
 
 // fakeReader serves data, counts the reads, and can fail one of them after
 // clobbering the caller's buffer.
@@ -137,7 +137,7 @@ func TestReadRecord_Guards(t *testing.T) {
 		t.Errorf("an I/O error: %v", err)
 	}
 	// A header that does not fit in its page (a block size that is not a multiple of 8).
-	odd := walGeom{Seg: 4080, Blk: 1020}
+	odd := walGeom{Seg: 4080, Blk: 1020, Magic: xlogPageMagic}
 	w := newWalSeg(&fakeReader{data: make([]byte, odd.Seg)}, odd.Seg, odd, exactTLI(1), 0)
 	if _, err := w.readRecord(1016, false); !errors.Is(err, errWalPage) {
 		t.Errorf("a header that crosses its page: %v; want errWalPage", err)
@@ -405,15 +405,25 @@ func TestReadWalGeometry_ErrorsByKind(t *testing.T) {
 	for _, tc := range []struct {
 		row     string
 		isGeom  bool // the error is errWalGeometry
+		isMajor bool // the error is errWalMajor
 		wantErr bool
+		magic   uint16
 	}{
-		{"abc", false, true},
-		{"16777216", false, true},
-		{"16777217 8192", true, true},
-		{"16777216 8192", false, false},
+		{"abc", false, false, true, 0},
+		{"16777216", false, false, true, 0},
+		{"16777216 8192", false, false, true, 0},
+		{"16777217 8192 160000", true, false, true, 0},
+		{"16777216 8192 160000", false, false, false, xlogPageMagic16},
+		{"16777216 8192 160004", false, false, false, xlogPageMagic16},
+		{"16777216 8192 170000", false, false, false, xlogPageMagic},
+		{"16777216 8192 170013", false, false, false, xlogPageMagic},
+		{"16777216 8192 150013", false, true, true, 0},
+		{"16777216 8192 180000", false, true, true, 0},
+		{"16777216 8192 90624", false, true, true, 0},
+		{"16777216 8192 0", false, true, true, 0},
 	} {
 		g, err := readWalGeometry(ctx, geomPool{fakeRow{val: tc.row}})
-		if (err != nil) != tc.wantErr || errors.Is(err, errWalGeometry) != tc.isGeom {
+		if (err != nil) != tc.wantErr || errors.Is(err, errWalGeometry) != tc.isGeom || errors.Is(err, errWalMajor) != tc.isMajor || g.Magic != tc.magic {
 			t.Errorf("%q: %+v, %v", tc.row, g, err)
 		}
 	}

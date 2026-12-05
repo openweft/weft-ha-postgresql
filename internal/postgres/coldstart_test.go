@@ -69,7 +69,7 @@ func TestFlushLSN_FilePositionRanksAStandby(t *testing.T) {
 			{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: tc.lsn},
 			{match: "pg_is_in_recovery", colName: "r", colOID: 16, value: tc.recovery},
 			{match: "data_directory", colName: "d", colOID: 25, value: dd},
-			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: strconv.FormatUint(g.Seg, 10) + " " + strconv.FormatUint(g.Blk, 10)},
+			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: strconv.FormatUint(g.Seg, 10) + " " + strconv.FormatUint(g.Blk, 10) + " 170000"},
 		}), slogDiscard())
 		got, err := c.FlushLSN(newCtx(t))
 		c.Close()

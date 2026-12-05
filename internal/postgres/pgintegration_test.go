@@ -5,7 +5,9 @@
 //
 //	go test -tags pgintegration -run TestPG_ -count=1 -v ./internal/postgres
 //
-// CI runs it in the official postgres image (see .github/workflows/ci.yml).
+// CI runs it on PostgreSQL 16 and on PostgreSQL 17, one lane each (a matrix on
+// the major, see .github/workflows/ci.yml); the WAL page magic and geometry are
+// read from the server major.
 package postgres
 
 import (
@@ -294,8 +296,9 @@ func TestPG_RestoreCommandRefusal(t *testing.T) {
 // TestPG_TimelineFileAbsentIsNotFresh removes the persisted file of a
 // cold-started member (true timeline 2, no walreceiver) and asserts it announces
 // 0, not the pg_control checkpoint timeline: the member is not fresh and blocks
-// the election instead of under-stating. It also asserts that PostgreSQL 17 has
-// no pg_stat_recovery view, so the second exact source is not available there.
+// the election instead of under-stating. It also asserts, on each lane (PostgreSQL 16
+// and 17), that the server has no pg_stat_recovery view, so the second exact
+// source is not available there.
 func TestPG_TimelineFileAbsentIsNotFresh(t *testing.T) {
 	a, b, c := buildCluster(t)
 	_ = b

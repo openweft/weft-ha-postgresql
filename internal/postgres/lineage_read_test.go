@@ -31,7 +31,7 @@ type fakePool struct{ row fakeRow }
 
 func (p fakePool) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	if strings.Contains(sql, "weft-wal-geometry") {
-		return fakeRow{val: "16777216 8192"}
+		return fakeRow{val: "16777216 8192 170000"}
 	}
 	return p.row
 }
@@ -65,20 +65,57 @@ func TestReadLineage_RefusesAnUnusableGeometry(t *testing.T) {
 		{"server error", fakeRow{err: errors.New("down")}, "read WAL geometry"},
 		{"not numbers", fakeRow{val: "a b"}, "WAL geometry"},
 		{"one number", fakeRow{val: "16777216"}, "WAL geometry"},
-		{"segment not a power of two", fakeRow{val: "16777217 8192"}, "unusable"},
-		{"segment too small", fakeRow{val: "524288 8192"}, "unusable"},
-		{"block too large", fakeRow{val: "16777216 131072"}, "unusable"},
-		{"block not a power of two", fakeRow{val: "16777216 8000"}, "unusable"},
-		{"segment smaller than block", fakeRow{val: "0 8192"}, "unusable"},
+		{"segment not a power of two", fakeRow{val: "16777217 8192 170000"}, "unusable"},
+		{"segment too small", fakeRow{val: "524288 8192 170000"}, "unusable"},
+		{"block too large", fakeRow{val: "16777216 131072 170000"}, "unusable"},
+		{"block not a power of two", fakeRow{val: "16777216 8000 170000"}, "unusable"},
+		{"segment smaller than block", fakeRow{val: "0 8192 170000"}, "unusable"},
+		{"no version", fakeRow{val: "16777216 8192"}, "WAL geometry"},
+		{"major 15", fakeRow{val: "16777216 8192 150013"}, "not verified"},
+		{"major 18", fakeRow{val: "16777216 8192 180000"}, "not verified"},
 	} {
 		l, err := readLineage(context.Background(), geomPool{tc.geom}, dd, 3, nil)
 		if err == nil || l != nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: lineage = %+v, err = %v; want an error containing %q", tc.name, l, err, tc.want)
 		}
 	}
-	l, err := readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192"}}, dd, 3, nil)
-	if err != nil || l.Geom != (walGeom{Seg: 16 << 20, Blk: 8192}) || l.Dir != filepath.Join(dd, "pg_wal") {
+	l, err := readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192 170004"}}, dd, 3, nil)
+	if err != nil || l.Geom != (walGeom{Seg: 16 << 20, Blk: 8192, Magic: xlogPageMagic}) || l.Dir != filepath.Join(dd, "pg_wal") {
 		t.Errorf("good geometry: %+v, %v", l, err)
+	}
+	l, err = readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192 160002"}}, dd, 3, nil)
+	if err != nil || l.Geom.Magic != xlogPageMagic16 {
+		t.Errorf("good geometry on 16: %+v, %v", l, err)
+	}
+}
+
+// An unknown or unreadable major is "cannot read": no lineage, an Error alert,
+// and no WAL file scanned. Reading its pages against a guessed magic would make
+// rules 0, 1 and 2 see "no valid WAL past S" and admit.
+func TestReadLineage_UnknownMajorAlertsAndNeverScans(t *testing.T) {
+	dd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dd, "pg_wal", "00000003.history"), []byte("2\t0/5000000\tx\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []fakeRow{
+		{val: "16777216 8192 150013"},
+		{val: "16777216 8192 180000"},
+		{val: "16777216 8192 0"},
+		{val: "16777216 8192 x"},
+		{err: errors.New("down")},
+	} {
+		var buf strings.Builder
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		l, err := readLineage(context.Background(), geomPool{row}, dd, 3, log)
+		if err == nil || l != nil {
+			t.Errorf("%+v: lineage = %+v, err = %v; want an error", row, l, err)
+		}
+		if !strings.Contains(buf.String(), "level=ERROR") {
+			t.Errorf("%+v: no Error alert in %q", row, buf.String())
+		}
 	}
 }
 

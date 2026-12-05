@@ -124,6 +124,20 @@ func (l lineage) admits(tli uint32) bool {
 	}
 	var holds bool
 	var err error
+	if l.scan == nil { // rule 0': a segment of a timeline outside h's lineage refuses
+		ids := make(map[uint32]bool, len(l.Switch)+1)
+		for u := range l.Switch {
+			ids[u] = true
+		}
+		ids[l.Max] = true
+		file, err := scanOffLineage(l.Dir, tli, ids, l.Geom)
+		if err != nil || file != "" {
+			if l.Log != nil {
+				l.Log.Error("pg_wal holds a WAL segment of a timeline outside the lineage of the highest history file (or it cannot be read): treating this member as not fresh (rule 0')", "timeline", tli, "dir", l.Dir, "file", file, "err", err)
+			}
+			return false
+		}
+	}
 	if l.scan != nil {
 		ids := []uint32(nil)
 		for _, u := range l.descendants(tli) {
@@ -180,20 +194,28 @@ func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
 	return out, nil
 }
 
-// walGeometryQuery returns "<wal_segment_size in bytes> <wal_block_size>".
-const walGeometryQuery = `/* weft-wal-geometry */ SELECT pg_size_bytes(current_setting('wal_segment_size'))::text || ' ' || current_setting('wal_block_size')`
+// walGeometryQuery returns "<wal_segment_size in bytes> <wal_block_size>
+// <server_version_num>": the geometry of the files and the major that fixes the
+// page magic they carry.
+const walGeometryQuery = `/* weft-wal-geometry */ SELECT pg_size_bytes(current_setting('wal_segment_size'))::text || ' ' || current_setting('wal_block_size') || ' ' || current_setting('server_version_num')`
 
-// readWalGeometry reads wal_segment_size and wal_block_size.
+// readWalGeometry reads wal_segment_size, wal_block_size and the page magic of
+// the server's major (server_version_num, through the table of verified majors).
+// A major that is not in the table is errWalMajor, before any file is scanned.
 func readWalGeometry(ctx context.Context, pool rowQuerier) (walGeom, error) {
 	var geomRow string
 	if err := pool.QueryRow(ctx, walGeometryQuery).Scan(&geomRow); err != nil {
 		return walGeom{}, fmt.Errorf("read WAL geometry: %w", err)
 	}
-	var seg, blk uint64
-	if n, _ := fmt.Sscanf(geomRow, "%d %d", &seg, &blk); n != 2 {
+	var seg, blk, num uint64
+	if n, _ := fmt.Sscanf(geomRow, "%d %d %d", &seg, &blk, &num); n != 3 {
 		return walGeom{}, fmt.Errorf("WAL geometry %q", geomRow)
 	}
-	g := walGeom{Seg: seg, Blk: blk}
+	magic, ok := magicOfVersionNum(num)
+	if !ok {
+		return walGeom{}, fmt.Errorf("server_version_num %d: %w", num, errWalMajor)
+	}
+	g := walGeom{Seg: seg, Blk: blk, Magic: magic}
 	if !g.valid() {
 		return walGeom{}, fmt.Errorf("WAL geometry %q: %w", geomRow, errWalGeometry)
 	}
@@ -220,6 +242,9 @@ func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32, log 
 	}
 	g, err := readWalGeometry(ctx, pool)
 	if err != nil {
+		if log != nil {
+			log.Error("the server's WAL geometry or major version cannot be read: treating this member as not fresh, no WAL file is scanned", "err", err)
+		}
 		return nil, err
 	}
 	l := &lineage{Switch: make(map[uint32]uint64, len(entries)), Max: m, Dir: filepath.Join(dd, "pg_wal"), Geom: g, Log: log}

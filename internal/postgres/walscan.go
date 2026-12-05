@@ -76,7 +76,7 @@ import (
 
 const (
 	xlogPageMagic   = 0xD116 // PostgreSQL 17, read from REL_17_STABLE
-	xlogPageMagic16 = 0xD113 // PostgreSQL 16, read from real pg_wal files in CI (PG16 lane)
+	xlogPageMagic16 = 0xD113 // PostgreSQL 16, read from real pg_wal files (PG16 lane)
 	xlpFirstContrec = 0x0001
 	xlpLongHeader   = 0x0002
 	xlpAllFlags     = 0x000F
@@ -85,10 +85,22 @@ const (
 	walRecHdrSize   = 24 // SizeOfXLogRecord
 )
 
-// validPageMagic reports whether m is the XLOG_PAGE_MAGIC of a supported major
-// version (16 and 17). A page of any other magic reads as invalid, which makes
-// the scan blind rather than wrong: other majors are unverified.
-func validPageMagic(m uint16) bool { return m == xlogPageMagic || m == xlogPageMagic16 }
+// majorMagic holds the verified server majors only, each with its
+// XLOG_PAGE_MAGIC. The expected magic is derived ONCE per scan from the server's
+// major (walGeom.Magic) and a page is judged against that one value: a page of
+// the other major's magic is invalid. A major that is not in the table cannot be
+// read (errWalMajor): the member is not fresh and an alert is raised before any
+// file is scanned. Reading an unknown magic as "an invalid page" would make rules
+// 0, 1 and 2 see "no valid WAL past S" and admit (fail-open).
+var majorMagic = map[uint64]uint16{16: xlogPageMagic16, 17: xlogPageMagic}
+
+// magicOfVersionNum returns the page magic of the major of server_version_num
+// (PostgreSQL 10 and later: major * 10000 + minor), false for a major that is not
+// verified.
+func magicOfVersionNum(num uint64) (uint16, bool) {
+	m, ok := majorMagic[num/10000]
+	return m, ok
+}
 
 // walMaxDirEntries bounds the entries read from pg_wal: past it the scan gives no
 // verdict. A variable so that a test can lower it.
@@ -101,20 +113,27 @@ var (
 	errWalPage     = errors.New("invalid WAL page header")
 	errWalNotRec   = errors.New("not a record header")
 	errWalGeometry = errors.New("unusable WAL geometry")
+	errWalMajor    = errors.New("server major version whose WAL page magic is not verified (16 and 17 are)")
 	errWalBound    = errors.New("record walk bound exceeded")
 	// errWalCont: a VALID page header after a record's end carries data of its
 	// own (a continuation), which no chain of records explains.
 	errWalCont = errors.New("valid page after the last record continues a record")
 )
 
-// walGeom is wal_segment_size and wal_block_size in bytes.
-type walGeom struct{ Seg, Blk uint64 }
+// walGeom is wal_segment_size and wal_block_size in bytes, and the
+// XLOG_PAGE_MAGIC the server's major writes.
+type walGeom struct {
+	Seg, Blk uint64
+	Magic    uint16
+}
 
 // valid: PostgreSQL allows segments of 1 MiB to 1 GiB and blocks of 1 KiB to 64
-// KiB, both powers of two, a segment holding whole blocks.
+// KiB, both powers of two, a segment holding whole blocks. The magic must be one
+// of a verified major (a zero magic would match a zero-filled page).
 func (g walGeom) valid() bool {
 	pow2 := func(v uint64) bool { return v != 0 && v&(v-1) == 0 }
-	return pow2(g.Seg) && pow2(g.Blk) && g.Seg >= 1<<20 && g.Seg <= 1<<30 && g.Blk >= 1<<10 && g.Blk <= 1<<16 && g.Seg%g.Blk == 0
+	return pow2(g.Seg) && pow2(g.Blk) && g.Seg >= 1<<20 && g.Seg <= 1<<30 && g.Blk >= 1<<10 && g.Blk <= 1<<16 && g.Seg%g.Blk == 0 &&
+		(g.Magic == xlogPageMagic || g.Magic == xlogPageMagic16)
 }
 
 func align8(x uint64) uint64 { return (x + 7) &^ 7 }
@@ -146,7 +165,7 @@ func parsePageHeader(b []byte, r tliRange, addr uint64, g walGeom, first bool) (
 	}
 	le := binary.LittleEndian
 	info := le.Uint16(b[2:])
-	if !validPageMagic(le.Uint16(b[0:])) || info&^xlpAllFlags != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
+	if le.Uint16(b[0:]) != g.Magic || info&^xlpAllFlags != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
 		return pageHdr{}, false
 	}
 	h := pageHdr{info: info, tli: le.Uint32(b[4:]), remLen: le.Uint32(b[16:]), size: walShortHdrSize}
@@ -643,6 +662,37 @@ func scanLineage(dir string, t uint32, desc []descendant, s uint64, g walGeom) (
 		}
 	}
 	return false, nil
+}
+
+// scanOffLineage is rule 0' (go-supervise/supervisor 7b0bfc0, docs/design/
+// SUPERVISOR.md lines 2697-2698, quoted in the README): REFUSE, not fresh with an
+// alert, if pg_wal holds a file named for a timeline V that is not t and not in
+// the lineage (listed in h.history, or h itself), or V.partial, at ANY segment
+// number, whose first page header is valid: xlp_magic right and xlp_pageaddr =
+// the segment start, whatever its xlp_tli. A V below t counts too. A foreign
+// .history file alone does not refuse: only segments are read. It returns the
+// name of the first such file in name order, "" when there is none; a non-nil
+// error = it cannot be decided (a first page that cannot be read), which makes
+// the member not fresh as well.
+func scanOffLineage(dir string, t uint32, lineageIDs map[uint32]bool, g walGeom) (file string, err error) {
+	if !g.valid() {
+		return "", errWalGeometry
+	}
+	files, err := listWalFiles(dir, g, func(x uint32, _ uint64) bool { return x != t && !lineageIDs[x] })
+	if err != nil {
+		return "", err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
+	for _, f := range files {
+		ok, err := firstPageValid(filepath.Join(dir, f.name), tliRange{0, ^uint32(0)}, nil, f.segno, g)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return f.name, nil
+		}
+	}
+	return "", nil
 }
 
 // walEndPosition is the end of the WAL the files of pg_wal hold, for RANKING

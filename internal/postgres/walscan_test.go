@@ -36,7 +36,7 @@ func (s *segImg) bytes() []byte { return s.b }
 func (s *segImg) pageHdr(idx uint64, info uint16, rem uint32) {
 	o := idx * s.g.Blk
 	le := binary.LittleEndian
-	le.PutUint16(s.b[o:], xlogPageMagic)
+	le.PutUint16(s.b[o:], s.g.Magic)
 	if idx == 0 {
 		info |= xlpLongHeader
 	}
@@ -95,7 +95,9 @@ func (s *segImg) recWith(tot uint32, prev uint64, goodCRC bool) uint64 {
 	return start
 }
 
-var testGeom = walGeom{Seg: 1 << 20, Blk: 1024}
+// testGeom carries the magic of PostgreSQL 17; TestRules_BothMajors runs the
+// per-rule cases again with the magic of 16.
+var testGeom = walGeom{Seg: 1 << 20, Blk: 1024, Magic: xlogPageMagic}
 
 // The timeline of the member and the file layout of the scenarios below: T = 2
 // switched to T+1 = 3 and T+2 = 4, mid-way in segment 3.
@@ -609,17 +611,21 @@ func TestWalGeomValid(t *testing.T) {
 		g  walGeom
 		ok bool
 	}{
-		{walGeom{16 << 20, 8192}, true},
-		{walGeom{1 << 20, 1024}, true},
-		{walGeom{1 << 30, 1 << 16}, true},
-		{walGeom{1 << 31, 8192}, false},
-		{walGeom{1 << 19, 8192}, false},
-		{walGeom{16 << 20, 512}, false},
-		{walGeom{16 << 20, 1 << 17}, false},
-		{walGeom{3 << 20, 8192}, false},
-		{walGeom{16 << 20, 3000}, false},
-		{walGeom{0, 0}, false},
-		{walGeom{1 << 20, 1 << 21}, false},
+		{walGeom{16 << 20, 8192, xlogPageMagic}, true},
+		{walGeom{16 << 20, 8192, xlogPageMagic16}, true},
+		{walGeom{1 << 20, 1024, xlogPageMagic}, true},
+		{walGeom{1 << 30, 1 << 16, xlogPageMagic}, true},
+		{walGeom{16 << 20, 8192, 0}, false},
+		{walGeom{16 << 20, 8192, 0xD110}, false},
+		{walGeom{16 << 20, 8192, 0xD118}, false},
+		{walGeom{1 << 31, 8192, xlogPageMagic}, false},
+		{walGeom{1 << 19, 8192, xlogPageMagic}, false},
+		{walGeom{16 << 20, 512, xlogPageMagic}, false},
+		{walGeom{16 << 20, 1 << 17, xlogPageMagic}, false},
+		{walGeom{3 << 20, 8192, xlogPageMagic}, false},
+		{walGeom{16 << 20, 3000, xlogPageMagic}, false},
+		{walGeom{0, 0, xlogPageMagic}, false},
+		{walGeom{1 << 20, 1 << 21, xlogPageMagic}, false},
 	} {
 		if tc.g.valid() != tc.ok {
 			t.Errorf("%+v valid = %v", tc.g, !tc.ok)

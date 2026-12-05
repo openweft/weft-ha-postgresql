@@ -560,7 +560,7 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 			t.Fatal(err)
 		}
 		for _, f := range tc.files {
-			g := walGeom{Seg: 16 << 20, Blk: 8192}
+			g := walGeom{Seg: 16 << 20, Blk: 8192, Magic: xlogPageMagic}
 			if err := os.WriteFile(filepath.Join(dd, "pg_wal", walFileName(uint32(f[0]), f[1], g.Seg)), newSeg(g, uint32(f[0]), f[1]).bytes(), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -575,7 +575,7 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 			t.Fatal(err)
 		}
 		c := NewLocalController(startMockPostgres(t, []mockQuery{
-			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: "16777216 8192"},
+			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: "16777216 8192 170000"},
 			walGate("t"), ctlAnswer(ctlSysID, 100, 2, 2, 3),
 			{match: "data_directory", colName: "d", colOID: 25, value: dd},
 			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(), WithTimelineFile(p))
@@ -589,7 +589,7 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 
 // The geometry the scan reads the files with comes from the server.
 func TestWalGeometryQuery_HasEveryTerm(t *testing.T) {
-	for _, term := range []string{"wal_segment_size", "wal_block_size", "pg_size_bytes"} {
+	for _, term := range []string{"wal_segment_size", "wal_block_size", "pg_size_bytes", "server_version_num"} {
 		if !strings.Contains(walGeometryQuery, term) {
 			t.Errorf("walGeometryQuery lacks %q", term)
 		}

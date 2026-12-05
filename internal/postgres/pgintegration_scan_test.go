@@ -29,7 +29,17 @@ func switchPointOf(t *testing.T, n *pgNode) (uint64, walGeom) {
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	g := walGeom{Seg: seg, Blk: blk}
+	// The magic is keyed on the server major, as readWalGeometry does: the lane
+	// runs on PostgreSQL 16 and on 17, and an unverified major fails the test.
+	num, err3 := strconv.ParseUint(n.sql(t, `SELECT current_setting('server_version_num')`), 10, 64)
+	if err3 != nil {
+		t.Fatal(err3)
+	}
+	magic, known := magicOfVersionNum(num)
+	if !known {
+		t.Fatalf("server_version_num %d is not a verified major", num)
+	}
+	g := walGeom{Seg: seg, Blk: blk, Magic: magic}
 	if !g.valid() {
 		t.Fatalf("geometry %+v", g)
 	}
@@ -61,7 +71,7 @@ func recycledFiles(t *testing.T, dir string, g walGeom) int {
 		if err != nil {
 			continue
 		}
-		if validPageMagic(binary.LittleEndian.Uint16(hdr[0:])) && binary.LittleEndian.Uint64(hdr[8:]) != segno*g.Seg {
+		if binary.LittleEndian.Uint16(hdr[0:]) == g.Magic && binary.LittleEndian.Uint64(hdr[8:]) != segno*g.Seg {
 			n++
 		}
 	}
@@ -101,7 +111,7 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 		b.sql(t, "CHECKPOINT")
 	}
 	if recycledFiles(t, waldir, g) == 0 {
-		// PostgreSQL 17 did not recycle here (it removed old segments). Do what
+		// PostgreSQL may not recycle here (it removes old segments). Do what
 		// recycling does: rename a real, older segment of timeline 2 to a
 		// future name, bytes untouched, so the first page carries an older
 		// address under a valid magic.
@@ -135,7 +145,7 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 				continue
 			}
 			t.Logf("segment %d first page header: % x", sn, d[:16])
-			if validPageMagic(binary.LittleEndian.Uint16(d[0:])) {
+			if binary.LittleEndian.Uint16(d[0:]) == g.Magic {
 				data = d
 			}
 		}
@@ -193,4 +203,39 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 // (TestRule0a_DescendantFilesPastTheSwitchSegment), never a silent pass.
 func TestPG_TwoDescendantsFirstPageTimelineOnRealWAL(t *testing.T) {
 	t.Skip("not drivable: the pgintegration harness builds two timelines; the T+2 first-page case is covered on crafted files only")
+}
+
+// TestPG_ServerMajorIsTheLanes makes the matrix honest: the lane named PG17 must
+// run a 17 server (and PG16 a 16), and the magic read from it is the one of that
+// major. WEFT_PG_MAJOR is set by CI; a local run without it is skipped explicitly.
+func TestPG_ServerMajorIsTheLanes(t *testing.T) {
+	want := os.Getenv("WEFT_PG_MAJOR")
+	if want == "" {
+		t.Skip("WEFT_PG_MAJOR is not set (CI sets it per lane)")
+	}
+	_, b, _ := buildCluster(t)
+	_, g := switchPointOf(t, b)
+	num, err := strconv.ParseUint(b.sql(t, `SELECT current_setting('server_version_num')`), 10, 64)
+	if err != nil || strconv.FormatUint(num/10000, 10) != want {
+		t.Fatalf("server_version_num %d, %v: not the lane's major %s", num, err, want)
+	}
+	if m, ok := magicOfVersionNum(num); !ok || m != g.Magic {
+		t.Fatalf("magic %#x for server_version_num %d", g.Magic, num)
+	}
+}
+
+// TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL is the post-pg_rewind case of
+// rule 0' (SUPERVISOR.md at 7b0bfc0, "a member just rewound by pg_rewind": the
+// node keeps one segment of its old sibling timeline, parsexlog.c:222-238, until a
+// restartpoint). It would pin wal_keep_size = 0, no replication slot and
+// archive_mode off (never always), promote a node to a timeline of its own, rewind
+// it onto a lineage whose highest timeline is higher, and assert that rule 0'
+// refuses it. It is NOT driven: without an archive two promotions from the same
+// parent both take timeline T+1, so a sibling timeline with an id of its own (the
+// layout 1 -> 2 -> 4 against 2 -> 3) cannot be built, and the archive that would
+// separate the ids is the archive_mode the case must leave off. The exact layout
+// (one segment of the old sibling, valid first page, h > T) is asserted on crafted
+// files in TestAdmits_RewoundNodeSiblingSegmentWindow.
+func TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL(t *testing.T) {
+	t.Skip("not drivable: without an archive two promotions of one parent both take timeline T+1, so a sibling timeline with its own id cannot be built under archive_mode off; covered on crafted files in TestAdmits_RewoundNodeSiblingSegmentWindow")
 }

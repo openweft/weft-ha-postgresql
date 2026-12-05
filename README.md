@@ -198,6 +198,27 @@ so a hostile member name cannot alter the list.
   (no record ends at S, a record continues over S, an invalid page, a short
   file, more than 65536 directory entries) leaves it refused. The scan reads
   one segment per check and keeps nothing between checks.
+  Verified majors are PostgreSQL 16 and 17, and CI runs the real-WAL tests on
+  both (lanes `pgintegration (PG16)` and `pgintegration (PG17)`). The page magic
+  is derived once per scan from `server_version_num`, queried next to the
+  geometry: 0xD113 for 16, 0xD116 for 17, and a page carrying the other major's
+  magic is not a page. An unknown or unreadable major is "cannot read": the
+  member is not fresh, an ERROR is logged, and no file is scanned.
+  Rule 0' (off-lineage refusal), quoted from go-supervise/supervisor
+  `docs/design/SUPERVISOR.md` lines 2697-2698 at 7b0bfc0: « The rule therefore
+  keys on segments with a valid first page. [...] A healthy member holds no
+  segment named for a timeline outside its own lineage, with one exception: a
+  member just rewound by `pg_rewind` (round 25, A-L1). [...] If a failover makes
+  h > T inside that window, rule 0' refuses this healthy member: "not fresh"
+  with an alert. That fails safe, and no WAL is lost. » Implemented as: a file
+  or `.partial` named for a timeline V that is not T and not in the lineage
+  (the ids of `h.history` and h), at any segment number, whose first page is
+  valid (magic of the server major, `xlp_pageaddr` = the segment start,
+  whatever its `xlp_tli`), refuses; a V below T counts too; a foreign
+  `.history` alone does not refuse. A first page that cannot be read leaves the
+  member not fresh. The real-WAL post-`pg_rewind` case is not drivable (two
+  promotions without an archive both take T+1) and is skipped explicitly; the
+  layout is tested on crafted files.
   This is not a cross-member rule: admitting a member of another timeline than
   the sync key's (ancestor of the key's timeline) needs lineage data that the
   DCS records do not carry, is not implemented, and stays refused.
