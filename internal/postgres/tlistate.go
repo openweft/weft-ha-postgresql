@@ -86,19 +86,28 @@ type lineage struct {
 	scan func(dir string, t uint32, desc []uint32, s uint64, g walGeom) (bool, error)
 }
 
-// descendants are the timelines U with t < U <= M that follow t in M's history:
-// the parents in the history file above t, and M itself.
-func (l lineage) descendants(t uint32) []uint32 {
-	var out []uint32
+// descendants are the timelines U above t that follow t in M's history: exactly
+// the ids listed in the history file after t, and M itself. Ids can skip
+// (1->2->4: 3 is not a descendant). The history file lists a chain, so the parent
+// of each id is the id before it (t for the first); From is the switch point of
+// that parent, the start of U's scan (with S_T, whichever is higher).
+func (l lineage) descendants(t uint32) []descendant {
+	ids := make([]uint32, 0, len(l.Switch)+1)
 	for u := range l.Switch {
 		if u > t {
-			out = append(out, u)
+			ids = append(ids, u)
 		}
 	}
 	if _, dup := l.Switch[l.Max]; l.Max > t && !dup {
-		out = append(out, l.Max)
+		ids = append(ids, l.Max)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]descendant, len(ids))
+	parent := t
+	for i, u := range ids {
+		out[i] = descendant{TLI: u, From: l.Switch[parent]}
+		parent = u
+	}
 	return out
 }
 
@@ -113,11 +122,17 @@ func (l lineage) admits(tli uint32) bool {
 	if !ok {
 		return false
 	}
-	scan := l.scan
-	if scan == nil {
-		scan = scanParentWAL
+	var holds bool
+	var err error
+	if l.scan != nil {
+		ids := []uint32(nil)
+		for _, u := range l.descendants(tli) {
+			ids = append(ids, u.TLI)
+		}
+		holds, err = l.scan(l.Dir, tli, ids, s, l.Geom)
+	} else {
+		holds, err = scanLineage(l.Dir, tli, l.descendants(tli), s, l.Geom)
 	}
-	holds, err := scan(l.Dir, tli, l.descendants(tli), s, l.Geom)
 	if err != nil && l.Log != nil {
 		l.Log.Error("WAL of the parent timeline cannot be read to a verdict: treating this member as not fresh (it cannot be proven to hold no WAL past the switch point)", "timeline", tli, "dir", l.Dir, "err", err)
 	}

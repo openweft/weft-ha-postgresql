@@ -182,7 +182,7 @@ func TestLineageDescendants(t *testing.T) {
 			continue
 		}
 		for i := range got {
-			if got[i] != tc.want[i] {
+			if got[i].TLI != tc.want[i] {
 				t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 			}
 		}

@@ -533,11 +533,34 @@ func openWalSeg(dir string, f walFile, g walGeom, r tliRange, in map[uint32]bool
 	return w, func() { _ = fh.Close() }, nil
 }
 
-// scanParentWAL applies rules 0-2 of the file comment to <dir> for the member's
-// timeline t, the timelines desc that follow t in its history (each in (t, h]),
-// and the switch point s of t. holds = the member holds valid WAL past s on t or
-// on a timeline of desc; a non-nil error = it cannot be decided (not fresh).
+// descendant is a timeline that follows the member's in the history file of the
+// highest timeline, with the switch point at which it left its OWN parent: ids
+// can skip (1->2->4) and the parent of U is the entry before it in that file,
+// not U-1.
+type descendant struct {
+	TLI  uint32
+	From uint64 // switch point of U's parent in the history; 0 = no bound beyond S_T
+}
+
+// scanParentWAL is scanLineage with descendants that carry no bound of their own
+// (every scan then starts at S_T).
 func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (holds bool, err error) {
+	ds := make([]descendant, len(desc))
+	for i, u := range desc {
+		ds[i] = descendant{TLI: u}
+	}
+	return scanLineage(dir, t, ds, s, g)
+}
+
+// scanLineage applies rules 0-2 of the file comment to <dir> for the member's
+// timeline t, the timelines desc listed after t in its history (each above t),
+// and the switch point s of t. holds = the member holds valid WAL past its start
+// on t or on a timeline of desc; a non-nil error = it cannot be decided (not
+// fresh). The scan of t starts at s, that of a descendant U at max(s, From_U):
+// before it a file of U is a copy or stale. Every file is judged against the
+// start of its own timeline (startOf), which is where a check of a file that is
+// outside the lineage would hook in.
+func scanLineage(dir string, t uint32, desc []descendant, s uint64, g walGeom) (holds bool, err error) {
 	if !g.valid() {
 		return false, errWalGeometry
 	}
@@ -545,21 +568,17 @@ func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (ho
 		return false, errors.New("switch point 0")
 	}
 	segS := s / g.Seg
-	low := segS + 1
-	if s%g.Seg == 0 {
-		low = segS // S starts the segment: the whole file is at or after S
-	}
-	want := make(map[uint32]bool, len(desc)+1) // t and its descendants: the files to read
-	want[t] = true
+	startOf := make(map[uint32]uint64, len(desc)+1) // t and its descendants: the files to read
+	startOf[t] = s
 	below := make(map[uint32]bool, len(desc)) // the descendants alone: valid xlp_tli of rule 0(a)
 	for _, u := range desc {
-		if u <= t {
-			return false, fmt.Errorf("descendant timeline %d is not above %d", u, t)
+		if u.TLI <= t {
+			return false, fmt.Errorf("descendant timeline %d is not above %d", u.TLI, t)
 		}
-		want[u] = true
-		below[u] = true
+		startOf[u.TLI] = max(s, u.From)
+		below[u.TLI] = true
 	}
-	files, err := listWalFiles(dir, g, func(x uint32, segno uint64) bool { return want[x] && segno >= segS })
+	files, err := listWalFiles(dir, g, func(x uint32, segno uint64) bool { _, ok := startOf[x]; return ok && segno >= segS })
 	if err != nil {
 		return false, err
 	}
@@ -567,6 +586,11 @@ func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (ho
 	// is fixed-width upper-case hex, timeline then segment, so it sorts by both.
 	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
 	for _, f := range files { // rules 1 and 0(a)
+		st := startOf[f.tli]
+		low := st/g.Seg + 1
+		if st%g.Seg == 0 {
+			low = st / g.Seg // the start begins the segment: the whole file is at or after it
+		}
 		if f.segno < low {
 			continue
 		}
@@ -586,12 +610,13 @@ func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (ho
 			return true, nil
 		}
 	}
-	if s%g.Seg == 0 {
-		return false, nil
+	want := make(map[uint32]bool, len(startOf))
+	for x := range startOf {
+		want[x] = true
 	}
-	sOff := s - segS*g.Seg
 	for _, f := range files { // rules 2 and 0(b)
-		if f.segno != segS {
+		st := startOf[f.tli]
+		if st%g.Seg == 0 || f.segno != st/g.Seg {
 			continue
 		}
 		var in map[uint32]bool
@@ -602,7 +627,7 @@ func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (ho
 		if err != nil {
 			return false, err
 		}
-		ok, err := w.holdsAtS(sOff)
+		ok, err := w.holdsAtS(st - f.segno*g.Seg)
 		closeFn()
 		if err != nil {
 			return false, fmt.Errorf("%s: %w", f.name, err)
