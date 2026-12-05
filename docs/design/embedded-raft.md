@@ -114,6 +114,15 @@ holder issues `Restart` only after its own step 4 (rev-a N3). Source checks run 
 converge (rev-b NB-e). The steady-state check asserts that no transaction ID is assigned
 (rev-b NB-g). Scenario 18 has six runs.
 
+Round 19 (rev-a DEFECT, rev-b MERGE-OK at `4abda5e`): `hba_file` could point PostgreSQL at a
+file the entrypoint never writes (rev-a D8). The entrypoint now checks it with `postgres -C`
+and refuses "hba" (exit 22) unless it is `$PGDATA/pg_hba.conf`; `ident_file` is left
+unchecked, because a user map cannot make a line match. The deployment's client lines come
+only from `$PGDATA/../ha-hba-clients.conf` (rev-a N4). The `-C` check runs again after a copy
+(rev-a N5). A runtime `ALTER SYSTEM` is a stated residual with an alarm (rev-a N6). Revokes
+name their grantor with `GRANTED BY` (rev-b NB-h), and step 0's steady state is "no xid
+assigned", not "no WAL" (rev-b NB-i).
+
 ## Context
 
 `weft-ha-postgresql` runs one operator and one PostgreSQL node on each of 3 sites.
@@ -536,13 +545,28 @@ entrypoint, before PostgreSQL starts in ANY mode:
        standby and reclone the same rewrite runs again after the copy, because `pg_rewind`
        and `pg_basebackup` bring the source's `postgresql.auto.conf`, and only then does the
        entrypoint append its own `primary_conninfo` (§6.4 "Connecting side") to that file.
-       The exit-21 check of §6.4 runs last, on the file as the server will read it. In hold
-       the file is left with no source, which is what "no primary_conninfo" below means.
+       Then the `-C` check runs again (round 19, rev-a N5 at 4abda5e), because the copy also
+       brings the source's `postgresql.conf` when it lives in `$PGDATA`: it refuses
+       "conninfo" (exit 23) unless `primary_conninfo` equals the string the entrypoint just
+       wrote and `primary_slot_name` is empty, so a copied slot name cannot leave the
+       walreceiver waiting on a slot that does not exist. The exit-21 check of §6.4 runs
+       last, on the file as the server will read it. In hold the file is left with no
+       source, which is what "no primary_conninfo" below means.
+       Residual (round 19, rev-a N6): `primary_conninfo` is `PGC_SIGHUP` (R20), so a
+       superuser's `ALTER SYSTEM` followed by a reload takes effect at once, between starts.
+       Only a superuser can do this, and the operator is the only superuser of the threat
+       model; the next start strips the value. The configure pass of §6.4 raises an alarm
+       when `pg_file_settings` shows a `primary_conninfo` from `postgresql.auto.conf` whose
+       value differs from the entrypoint's string (or any value on the primary).
        (b) *No deployment replication line.* `main` streams as the `--postgres-uri` user,
        so a cluster run on `main` has a deployment `pg_hba.conf` line with database
        `replication`; the reject lines below exclude only the two weft roles, so that line
-       would still admit a walreceiver. The entrypoint parses the deployment's client lines
-       (the lines it appends after the reject lines) and refuses "hba" (exit 22) when any
+       would still admit a walreceiver. The deployment's client lines come from one input
+       only (round 19, rev-a N4 at 4abda5e): the file `$PGDATA/../ha-hba-clients.conf`,
+       supplied by the deployment and never written by the entrypoint. The entrypoint never
+       reads them back from `$PGDATA/pg_hba.conf`, which it regenerates in full on every
+       start, so its own `include_if_exists` line is never in the parsed input. It parses that
+       file and refuses "hba" (exit 22) when any
        line's database field contains the keyword `replication`, a quoted `"replication"`,
        an `@file` reference, or when the input holds an `include`, `include_if_exists` or
        `include_dir` record; the refusal names the line. Refusing is chosen over stripping
@@ -552,6 +576,21 @@ entrypoint, before PostgreSQL starts in ANY mode:
        does in its step 2. `all` needs no check: a physical walsender matches only
        `replication` (`hba.c:997-1003`), and ordinary sessions of the weft roles meet the
        reject lines first.
+       (c) *The generated `pg_hba.conf` is the one loaded* (round 19, rev-a D8 at 4abda5e).
+       `hba_file` is `PGC_POSTMASTER` and may be set in `postgresql.conf`
+       (`guc_parameters.dat:1237`); a Debian-style layout points it under `/etc`, and then
+       PostgreSQL never reads the hold or normal file, their reject lines or the include,
+       and a `main` replication line left in that other file admits a walreceiver. The
+       entrypoint runs `postgres -D $PGDATA -C hba_file` (same mechanism as (a)) and refuses
+       "hba" (exit 22) unless the value, made absolute and cleaned (`filepath.Clean`, no
+       symlink resolution), equals `$PGDATA/pg_hba.conf`, and unless that path is a regular
+       file and not a symlink (`Lstat`) after the entrypoint writes it. `ident_file` is not
+       checked, and the reason is stated: a user map is consulted only during the
+       authentication of the line that has already matched (`check_usermap`, `hba.c:2791`,
+       called from `auth.c` with `port->hba->usermap`), after a `reject` line has ended the
+       connection (`auth.c:430`). A map can narrow who logs in under a matched line; it
+       cannot make a line match, so it cannot admit a role or a `replication` request the
+       loaded `pg_hba.conf` does not.
      standby and reclone, before the source is contacted (round 16, rev-a at 73f86eb): write
        the passfile of §6.4 "Connecting side" (temp file 0600, fsync, rename), because the
        source check, pg_rewind and pg_basebackup all read it. A secretsource reference that
@@ -675,7 +714,8 @@ refusal and result reporting:
     resolved, the password holds a newline or NUL, or the `primary_conninfo` in
     `postgresql.auto.conf` holds a `password=` key after a copy; round 15, narrowed in
     round 16 so `password_encryption` does not match, rev-a non-blocking at 73f86eb; §6.4);
-    22 hba (a deployment client line admits `replication`, or an include record; round 18);
+    22 hba (a deployment client line admits `replication`, or an include record, round 18;
+    or `hba_file` does not resolve to `$PGDATA/pg_hba.conf`, round 19);
     23 conninfo (`primary_conninfo` or `primary_slot_name` still set after the reset;
     round 18)
   - one line on the serial console:
@@ -1649,12 +1689,18 @@ known LSN. Without the rule below this is a permanent outage.
             every `pg_auth_members` row whose `member` is the role, and every function ACL
             entry naming the role (`aclexplode(proacl)` over `pg_proc`), each of which
             must be absent except the four grants (round 18, rev-b NB-e at fb8eb44: a
-            membership such as `pg_read_server_files` lifts the `genfile.c:66` limit). Any
+            membership such as `pg_read_server_files` lifts the `genfile.c:66` limit). Each
+            excess row is read with its grantor (`pg_auth_members.grantor`,
+            `aclexplode(proacl).grantor`; round 19, rev-b NB-h at 4abda5e), which step 3
+            needs. Any
             other object grant naming a weft role is not compared and not written: it is
             out of the operator's scope, stated as a residual. The operator checks `rolpassword` against the
             current password in Go (SCRAM `StoredKey` and `ServerKey` derived with the
             stored salt and iteration count). When everything matches, the step ends with no
-            transaction and no WAL, which is the steady state.
+            transaction ID assigned, which is the steady state and the precondition of the
+            sync-rep wait (`xact.c:1608-1609`). It is not "no WAL": a read can still write
+            hint-bit full-page images or prune a page without an xid (round 19, rev-b NB-i at
+            4abda5e), and those records never wait for a standby.
          1. Otherwise `BEGIN`, then four separate statements, `SET LOCAL synchronous_commit
             = local`, `SET LOCAL log_statement = 'none'`, `SET LOCAL
             log_min_duration_statement = -1` and `SET LOCAL log_min_error_statement = panic`.
@@ -1697,11 +1743,21 @@ known LSN. Without the rule below this is a permanent outage.
             `global/`, but cannot write, cannot replicate and holds no other privilege.
             That read access is what any `pg_rewind` source needs; it is a stated property,
             not a gap; §6.4 "Threats of the replication roles" below states what it exposes.
-            Then, for what step 0 found in excess, `REVOKE <role> FROM <weft role>` for each
-            membership and `REVOKE ALL ON FUNCTION <signature> FROM <weft role>` for each
-            other function grant, each with an ERROR log naming it. Since step 0 compares
-            exactly what steps 2 and 3 write and revoke, the pass after a correction finds
-            no difference and writes nothing, so the passes converge (rev-b NB-e).
+            Then, for what step 0 found in excess, `REVOKE <role> FROM <weft role> GRANTED BY
+            <grantor> CASCADE` for each membership and `REVOKE ALL ON FUNCTION <signature>
+            FROM <weft role> GRANTED BY <grantor> CASCADE` for each other function grant,
+            with the grantor step 0 read, each with an ERROR log naming it. `GRANTED BY` is
+            required (round 19, rev-b NB-h at 4abda5e): without it a superuser revokes a
+            membership as the bootstrap superuser (`user.c:2222-2223`), and a membership
+            granted by anyone else only draws a WARNING and stays (`user.c:2028-2035`); for
+            a function, a superuser acts as the owner (`acl.c:5576-5580`), so a grant made
+            by another holder of the grant option would stay too, while `GRANTED BY` uses
+            exactly that grantor (`acl.c:5554-5567`). A superuser inherits every role's
+            privileges, so the clause is always allowed. Since step 0 compares exactly what
+            steps 2 and 3 write and revoke, the pass after a correction finds no difference
+            and writes nothing, so the passes converge (rev-b NB-e). If a pass still finds
+            the same excess row after its own revoke committed, it raises an alarm and stops
+            revoking that row, rather than writing on every pass.
          4. `COMMIT`. `CONNECT` on `postgres` comes from the `PUBLIC` default.
 
          `<verifier>` is a `SCRAM-SHA-256$...` secret computed in Go from the password with a
@@ -1759,10 +1815,12 @@ known LSN. Without the rule below this is a permanent outage.
          start of the cluster, paid once. The procedure:
          1. stop writes, then stop every member's operator and PostgreSQL;
          2. install the new binary on every member, with `--replication-address`, the CA file
-            and both secretsource references, and delete the deployment's `pg_hba.conf`
-            line that admitted `main`'s replication user (round 18, rev-a D7: the entrypoint
-            refuses "hba", exit 22, while it remains; `main`'s `primary_conninfo` needs no
-            manual step, the entrypoint removes it at every start, §6.1);
+            and both secretsource references; move the deployment's client lines into
+            `$PGDATA/../ha-hba-clients.conf` without the line that admitted `main`'s
+            replication user, and remove any `hba_file` setting from the configuration
+            (round 18, rev-a D7; round 19, rev-a D8 and N4: the entrypoint refuses "hba",
+            exit 22, while either remains; `main`'s `primary_conninfo` needs no manual step,
+            the entrypoint removes it at every start, §6.1);
          3. start the members through the migration of §6.1 (`main` is `v0.6.1` plus one
             changelog commit, `fc91efb`, so it is the v0.6.x that migration adopts). Every
             member starts in `hold`, and the holder-less recovery of §6.4 promotes the member
@@ -2684,12 +2742,16 @@ Each fault is also injected at every step of the promotion path (failpoints betw
 18. **Upgrade from `main`, adoption, rotation, first pass** (§6.4 "Role", "Rotation" and
     "Upgrade from `main`"; round 16, rev-b D5 and rev-a D3 at 73f86eb; round 17, rev-a D4, D5,
     D6, N-b and rev-b NB-b at d3b4e61; round 18, rev-a D7, N1, N3 and rev-b NB-e, NB-f,
-    NB-g at fb8eb44). Six runs:
+    NB-g at fb8eb44; round 19, rev-a D8, N4, N5 and rev-b NB-h at 4abda5e). Six runs:
     1. members `{A, B, C}` on the `main` build, A primary without SSL, with writes running
        and `main`'s async fallback on, B and C carrying `main`'s `primary_conninfo` in
-       `postgresql.auto.conf`, and the deployment `pg_hba.conf` holding `main`'s
+       `postgresql.auto.conf`, and the deployment's client lines holding `main`'s
        `replication` line. Stop the world, install the new build on all three **without**
-       deleting that line: every start is refused "hba" (exit 22) and no walreceiver runs.
+       deleting that line from `ha-hba-clients.conf`: every start is refused "hba" (exit 22)
+       and no walreceiver runs. A variant (rev-a D8) leaves the line in a file under `/etc`
+       and sets `hba_file` to it in `postgresql.conf`: every start is refused "hba" (exit
+       22) too. After a clean start, a restart of the same node is not refused (rev-a N4:
+       the generated `include_if_exists` is never parsed as deployment input).
        Delete it and start again: on each node, before PostgreSQL starts,
        `postgresql.auto.conf` has no `primary_conninfo` or `primary_slot_name` and
        `postgres -C primary_conninfo` prints nothing; `pg_stat_wal_receiver` stays empty on
@@ -2699,6 +2761,8 @@ Each fault is also injected at every step of the promotion path (failpoints betw
        writes the incarnation file, and only then does A commit the `Restart` of B and C,
        which rewind and stream with no manual step. A variant plants a
        `primary_conninfo` in `postgresql.conf` on C: C is refused "conninfo" (exit 23).
+       Another (rev-a N5) sets `primary_slot_name` in A's in-`$PGDATA` `postgresql.conf`
+       before B reclones from it: B's start is refused "conninfo" (exit 23) after the copy.
        Then switch over to B and restart A as a standby:
        its start rewinds from B with `weft_rewind` (the run checks that `weft_rewind` is
        refused `pg_read_file` outside the data directory and any `INSERT`).
@@ -2714,7 +2778,10 @@ Each fault is also injected at every step of the promotion path (failpoints betw
        not wait in `SyncRepWaitForLSN`.
     6. a superuser grants `weft_rewind` membership in `pg_read_server_files` and `EXECUTE`
        on `pg_read_file(text)`: the next pass revokes both with one ERROR each, and the pass
-       after it finds no difference (rev-b NB-e).
+       after it finds no difference (rev-b NB-e). A variant (rev-b NB-h) has the membership
+       granted by a non-superuser role holding ADMIN on `pg_read_server_files`, and the
+       `EXECUTE` by a role holding it WITH GRANT OPTION: both are revoked `GRANTED BY` that
+       role, and the pass after finds no difference.
     In every run, a `configure` pass after the roles match assigns no transaction ID: with
     client writes paused and autovacuum off for the check, `pg_snapshot_xmax(
     pg_current_snapshot())` read before and after the pass is equal (round 18, rev-b NB-g:
@@ -2757,7 +2824,7 @@ Opened for this document. Line numbers refer to the local `.txt` extractions.
 | R17 | `weft-proto` v0.14.0, `weft.proto` (lines 271-285 `StartVMRequest`, 290 `StopVMRequest`, 1590-1591 `SetVMProperty`, 2465-2499 `VMProperty` and `guest_readable`, 2495-2498 its read semantics) and `guest.proto` (42, 161-171, 192-199: property delivery to the guest) | the channel used by prerequisite P1 |
 | R18 | PostgreSQL source, `src/bin/pg_rewind/pg_rewind.c` at commit `a775ff711a0ce9efaa405f9a7d92c6f49d3413f8` (opened by the author, round 9) | l.367-368 and 371-372: each side's timeline ID is `Max(minRecoveryPointTLI, checkPointCopy.ThisTimeLineID)`; l.380-385: equal IDs log "source and target cluster are on the same timeline" and set `rewind_needed = false`; l.396-401: histories and `findCommonAncestorTimeline` only in the other branch; l.462-469: no rewind needed logs "no rewind required", writes the recovery configuration when asked, and exits 0. `findCommonAncestorTimeline` itself (l.1058-1092) was not opened and is not cited |
 | R19 | PostgreSQL source at commit `a775ff711a0ce9efaa405f9a7d92c6f49d3413f8`, `src/backend/access/transam/xlogrecovery.c` and `src/backend/utils/activity/wait_event_names.txt` (opened by the author with `git show`, round 11) | `xlogrecovery.c` l.3640-3670: archive and `pg_wal` fail, then in standby mode the source becomes streaming with a walreceiver requested; 3725-3732: re-scan for the latest timeline; 3742-3761: the sleep with `WAIT_EVENT_RECOVERY_RETRIEVE_RETRY_INTERVAL`, entered only if the last failure is within `wal_retrieve_retry_interval` (3743-3744); `wait_event_names.txt` l.187: its description, "Waiting during recovery when WAL data is not available from any source" |
-| R20 | PostgreSQL source at the same commit `a775ff7…` (opened by the author with `git show` and `git grep`, round 12) | `xlogrecovery.c` l.1090-1097: standby mode with neither `primary_conninfo` nor `restore_command` only warns and polls `pg_wal`; 3850-3852: a pending walreceiver restart shuts the walreceiver down; 3875-3876: a walreceiver is launched only if `primary_conninfo` is non-empty; 3912-3915: a walreceiver that is not streaming marks the source failed; 4425-4433: a changed `primary_conninfo` requests the restart while streaming. `walreceiver.c` l.419-429: `WalRcvFetchTimeLineHistoryFiles` on every connection; 825-860: it fetches a timeline's history only if `tli != 1` and the file does not exist. `xlog.c` l.6676-6680: the end of recovery unlinks only `standby.signal` and `recovery.signal`; neither `xlog.c` nor `xlogrecovery.c` names `PG_AUTOCONF_FILENAME` (grep of both files); `guc.c` does (309-334, the parse at configuration load; 4515 onward, `AlterSystemSetConfigFile`). `hba.c` l.869: the `include_if_exists` record; 997-1003: a physical walsender matches only the `replication` keyword; 2482-2529: one bad line makes `load_hba` refuse the whole file and keep the old rules. Round 13: `postmaster.c` l.2033-2040: SIGHUP reloads the configuration and `pg_hba.conf` and ends no connection; 792-819: `-C` prints a non-runtime-computed GUC and exits. `walsender.c` l.3458-3463: a cascading walsender survives promotion as a non-cascading one. `walreceiver.c` l.694-701: the history is fetched at the end of streaming on the same connection. `guc_parameters.dat` l.2700-2706: `server_version_num` is `PGC_INTERNAL`, `PG_VERSION_NUM`. `copy.c` l.103 and `copyto.c` l.1222: `COPY ... TO` a file needs `pg_write_server_files` and an absolute path (the fallback only). This repository's `main`, `internal/postgres/postgres.go`: 127-132 `WithAllowAsyncFallback`; 340-365 `Demote` (`ALTER SYSTEM primary_conninfo` and a reload, no restart); 377-383 the doc comment and 616-617 the code that write an empty standby list as `''` under that flag; 439 reading `pg_file_settings` is superuser-only by default (from that, the doc infers a superuser operator). Round 14: `postmaster.c` l.789-792: `SelectConfigFiles` runs before `-C` is handled; `guc.c` l.1721-1725: a missing `postgresql.conf` is fatal; `main.c` l.161-172 and `port.h` l.145: `-V` prints `PG_BACKEND_VERSIONSTR` before anything else; `guc.c` l.957-979: a custom name such as `weft.incarnation` is valid; 1058-1079: its placeholder is `PGC_USERSET` and `GUC_NO_SHOW_ALL`, readable with `current_setting`; `hba.c` l.1376-1387: a `hostssl` record with `ssl` off is a configuration error. `main`: `cmd/weft-ha-postgresql/main.go` 87 and 175-181 (the recorded `ConnURI` is the local `--postgres-uri`); `internal/dcs/dcs.go` 24-33 (the member record); `internal/reconcile/reconcile.go` 395-399 (`Demote` to the leader's `ConnURI`). Round 15: `guc_parameters.dat` l.2429-2433: `primary_conninfo` is `PGC_SIGHUP`, `GUC_SUPERUSER_ONLY`; `fe-connect.c` l.209-211: the `password` option has display character `*`; 213-215: `passfile` has none; 8010-8013: a passfile with group or world access draws a warning; `libpqwalreceiver.c` l.412-424: the conninfo shown by `pg_stat_wal_receiver` replaces `*` options with `********`; `recovery_gen.c` l.55-99: `-R` and `--write-recovery-conf` write `primary_conninfo` from the live connection's `PQconninfo`; `crypt.c` l.180-194: an already-hashed password is stored as is; `fe-secure-openssl.c` l.584-690: libpq matches `iPAddress` subjectAltNames; `postmaster.c` l.1301 and 4155-4179: `postmaster.opts` is written at each start with the command line; `pg_proc.dat` l.6993-7006: `pg_read_file` carries `proacl {POSTGRES=X}`. Round 16: `pg_rewind.c` l.315: the source connection is a plain `PQconnectdb`, its only one; `hba.c` l.1019-1020: the `replication` keyword never matches a non-walsender; `libpq_source.c` l.117-120, 126, 129, 140, 148, 215, 249-256, 640: every statement `pg_rewind` sends to the source (no other `src/bin/pg_rewind/` file calls `PQexec`); `pg_proc.dat` l.6887-6889 (`pg_current_wal_flush_lsn`, no `proacl`), 6979-6991 (`pg_stat_file`), 7013-7019 (`pg_read_binary_file`), 7029-7031 (`pg_ls_dir`), all `{POSTGRES=X}`; `genfile.c` l.54-89: `convert_and_check_filename` limits a role without `pg_read_server_files` (66) to the data and log directories (73-89); `fe-connect.c` l.1459-1466: the passfile lookup uses `connhost.host`, or `hostaddr` when it is empty; 7913-7940 and 8070: passfile backslash escapes; 8057-8060: match order host, port, database, user; `fe-secure-common.c` l.93, 164, 254 and `fe-secure-openssl.c` l.621: the certificate is checked against `connhost[whichhost].host`; `postgres.c` l.1043 and 1099: `exec_simple_query` decides logging from the whole string before it runs; `guc_parameters.dat` l.1881, 1777, 1787: `log_statement`, `log_min_duration_statement`, `log_min_error_statement` are `PGC_SUSET`. Round 17: `syncrep.h` l.19: a commit waits for synchronous standbys only when `synchronous_commit > SYNCHRONOUS_COMMIT_LOCAL_FLUSH`; `xact.c` l.1609: `SyncRepWaitForLSN(XactLastRecEnd, true)` at commit; `guc_parameters.dat` l.2983: `synchronous_commit` is `PGC_USERSET`; `hba.c` l.997-1003: a physical walsender matches only `replication`, so `all` lines never admit one; 2363-2373: `host` matches SSL and non-SSL connections alike; `libpq_source.c` l.146: the `PQprepare` of the file-fetch statement; 260: `pg_tablespace_location`; `pg_proc.dat` l.6331-6333: `pg_tablespace_location` carries no `proacl`. `main`: `cmd/weft-ha-postgresql/main.go` 87 and 180 (the recorded `ConnURI` is the local `--postgres-uri`, cited by both reviewers at d3b4e61). Round 18: `pg_proc.dat` l.6915-6917 (`pg_is_in_recovery`) and 12447-12454 (`pg_control_checkpoint`) carry no `proacl`, and `src/backend/catalog/` revokes neither (grep); `postmaster.c` l.792-819 again, for `-C primary_conninfo`. `main` is `v0.6.1` plus `fc91efb` (changelog only; `git log v0.6.1..origin/main`); `postgres.go` 127-132 and 340-365 on `main` (async fallback; `Demote`'s `ALTER SYSTEM`, cited by rev-a at fb8eb44) |
+| R20 | PostgreSQL source at the same commit `a775ff7…` (opened by the author with `git show` and `git grep`, round 12) | `xlogrecovery.c` l.1090-1097: standby mode with neither `primary_conninfo` nor `restore_command` only warns and polls `pg_wal`; 3850-3852: a pending walreceiver restart shuts the walreceiver down; 3875-3876: a walreceiver is launched only if `primary_conninfo` is non-empty; 3912-3915: a walreceiver that is not streaming marks the source failed; 4425-4433: a changed `primary_conninfo` requests the restart while streaming. `walreceiver.c` l.419-429: `WalRcvFetchTimeLineHistoryFiles` on every connection; 825-860: it fetches a timeline's history only if `tli != 1` and the file does not exist. `xlog.c` l.6676-6680: the end of recovery unlinks only `standby.signal` and `recovery.signal`; neither `xlog.c` nor `xlogrecovery.c` names `PG_AUTOCONF_FILENAME` (grep of both files); `guc.c` does (309-334, the parse at configuration load; 4515 onward, `AlterSystemSetConfigFile`). `hba.c` l.869: the `include_if_exists` record; 997-1003: a physical walsender matches only the `replication` keyword; 2482-2529: one bad line makes `load_hba` refuse the whole file and keep the old rules. Round 13: `postmaster.c` l.2033-2040: SIGHUP reloads the configuration and `pg_hba.conf` and ends no connection; 792-819: `-C` prints a non-runtime-computed GUC and exits. `walsender.c` l.3458-3463: a cascading walsender survives promotion as a non-cascading one. `walreceiver.c` l.694-701: the history is fetched at the end of streaming on the same connection. `guc_parameters.dat` l.2700-2706: `server_version_num` is `PGC_INTERNAL`, `PG_VERSION_NUM`. `copy.c` l.103 and `copyto.c` l.1222: `COPY ... TO` a file needs `pg_write_server_files` and an absolute path (the fallback only). This repository's `main`, `internal/postgres/postgres.go`: 127-132 `WithAllowAsyncFallback`; 340-365 `Demote` (`ALTER SYSTEM primary_conninfo` and a reload, no restart); 377-383 the doc comment and 616-617 the code that write an empty standby list as `''` under that flag; 439 reading `pg_file_settings` is superuser-only by default (from that, the doc infers a superuser operator). Round 14: `postmaster.c` l.789-792: `SelectConfigFiles` runs before `-C` is handled; `guc.c` l.1721-1725: a missing `postgresql.conf` is fatal; `main.c` l.161-172 and `port.h` l.145: `-V` prints `PG_BACKEND_VERSIONSTR` before anything else; `guc.c` l.957-979: a custom name such as `weft.incarnation` is valid; 1058-1079: its placeholder is `PGC_USERSET` and `GUC_NO_SHOW_ALL`, readable with `current_setting`; `hba.c` l.1376-1387: a `hostssl` record with `ssl` off is a configuration error. `main`: `cmd/weft-ha-postgresql/main.go` 87 and 175-181 (the recorded `ConnURI` is the local `--postgres-uri`); `internal/dcs/dcs.go` 24-33 (the member record); `internal/reconcile/reconcile.go` 395-399 (`Demote` to the leader's `ConnURI`). Round 15: `guc_parameters.dat` l.2429-2433: `primary_conninfo` is `PGC_SIGHUP`, `GUC_SUPERUSER_ONLY`; `fe-connect.c` l.209-211: the `password` option has display character `*`; 213-215: `passfile` has none; 8010-8013: a passfile with group or world access draws a warning; `libpqwalreceiver.c` l.412-424: the conninfo shown by `pg_stat_wal_receiver` replaces `*` options with `********`; `recovery_gen.c` l.55-99: `-R` and `--write-recovery-conf` write `primary_conninfo` from the live connection's `PQconninfo`; `crypt.c` l.180-194: an already-hashed password is stored as is; `fe-secure-openssl.c` l.584-690: libpq matches `iPAddress` subjectAltNames; `postmaster.c` l.1301 and 4155-4179: `postmaster.opts` is written at each start with the command line; `pg_proc.dat` l.6993-7006: `pg_read_file` carries `proacl {POSTGRES=X}`. Round 16: `pg_rewind.c` l.315: the source connection is a plain `PQconnectdb`, its only one; `hba.c` l.1019-1020: the `replication` keyword never matches a non-walsender; `libpq_source.c` l.117-120, 126, 129, 140, 148, 215, 249-256, 640: every statement `pg_rewind` sends to the source (no other `src/bin/pg_rewind/` file calls `PQexec`); `pg_proc.dat` l.6887-6889 (`pg_current_wal_flush_lsn`, no `proacl`), 6979-6991 (`pg_stat_file`), 7013-7019 (`pg_read_binary_file`), 7029-7031 (`pg_ls_dir`), all `{POSTGRES=X}`; `genfile.c` l.54-89: `convert_and_check_filename` limits a role without `pg_read_server_files` (66) to the data and log directories (73-89); `fe-connect.c` l.1459-1466: the passfile lookup uses `connhost.host`, or `hostaddr` when it is empty; 7913-7940 and 8070: passfile backslash escapes; 8057-8060: match order host, port, database, user; `fe-secure-common.c` l.93, 164, 254 and `fe-secure-openssl.c` l.621: the certificate is checked against `connhost[whichhost].host`; `postgres.c` l.1043 and 1099: `exec_simple_query` decides logging from the whole string before it runs; `guc_parameters.dat` l.1881, 1777, 1787: `log_statement`, `log_min_duration_statement`, `log_min_error_statement` are `PGC_SUSET`. Round 17: `syncrep.h` l.19: a commit waits for synchronous standbys only when `synchronous_commit > SYNCHRONOUS_COMMIT_LOCAL_FLUSH`; `xact.c` l.1609: `SyncRepWaitForLSN(XactLastRecEnd, true)` at commit; `guc_parameters.dat` l.2983: `synchronous_commit` is `PGC_USERSET`; `hba.c` l.997-1003: a physical walsender matches only `replication`, so `all` lines never admit one; 2363-2373: `host` matches SSL and non-SSL connections alike; `libpq_source.c` l.146: the `PQprepare` of the file-fetch statement; 260: `pg_tablespace_location`; `pg_proc.dat` l.6331-6333: `pg_tablespace_location` carries no `proacl`. `main`: `cmd/weft-ha-postgresql/main.go` 87 and 180 (the recorded `ConnURI` is the local `--postgres-uri`, cited by both reviewers at d3b4e61). Round 18: `pg_proc.dat` l.6915-6917 (`pg_is_in_recovery`) and 12447-12454 (`pg_control_checkpoint`) carry no `proacl`, and `src/backend/catalog/` revokes neither (grep); `postmaster.c` l.792-819 again, for `-C primary_conninfo`. `main` is `v0.6.1` plus `fc91efb` (changelog only; `git log v0.6.1..origin/main`); `postgres.go` 127-132 and 340-365 on `main` (async fallback; `Demote`'s `ALTER SYSTEM`, cited by rev-a at fb8eb44). Round 19: `guc_parameters.dat` l.1237 (`hba_file`) and 1296 (`ident_file`), both `PGC_POSTMASTER`; `hba.c` l.2791 (`check_usermap`) and `auth.c` l.430 (`uaReject` ends the connection), the map being read from the matched line's `port->hba->usermap` (`auth.c` 1198, 1511-1516, 1884, 1952, 2786); `user.c` l.2028-2035 (a membership revoke that finds no row from that grantor only warns) and 2222-2223 (a superuser's default grantor is the bootstrap superuser); `acl.c` l.5554-5567 (`GRANTED BY` uses exactly that grantor) and 5576-5581 (a superuser acts as the object owner); `xact.c` l.1608-1609 again |
 
 ## Sources not opened
 
