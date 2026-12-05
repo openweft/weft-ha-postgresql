@@ -123,6 +123,13 @@ weft-ha-postgresql agent \
     --metrics-addr :9101
 ```
 
+Since v0.6.0 the agent refuses to start when `--etcd-session-ttl` (seconds,
+default 20 from the release after v0.6.0, which shipped 15 and so needs the flag
+set explicitly) is not strictly greater than three times `--reconcile-interval`
+(default 5s): a TTL that short lets a candidate see "no leader" before a
+standby has announced its last position. The values above leave the defaults
+valid; with a longer interval, raise the TTL with it.
+
 ### Synchronous replication and RPO 0
 
 The leader writes `synchronous_standby_names = 'ANY 1 ("a","b",...)'` over the

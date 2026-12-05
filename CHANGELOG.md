@@ -7,6 +7,35 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed
+
+- The default `--etcd-session-ttl` is now 20 s (was 15 s). v0.6.0 refuses a TTL
+  not above three times `--reconcile-interval`, and 15 s is exactly 3 x the 5 s
+  default, so an agent started without timing flags refused to start. Guard:
+  `TestAgentDefaultTimingIsValid`. Set the flag explicitly on v0.6.0.
+
+## [v0.6.0] — 2026-12-05
+
+RPO 0 for the synchronous set, in five steps (#13, #14, #16, #17, #18). User
+visible:
+
+- The agent refuses to start when `--etcd-session-ttl` is not above three times
+  `--reconcile-interval` (it was two times in the first cut of 5/5).
+- `synchronous_commit` is enforced server-wide (`on`, or `remote_apply` when the
+  operator chose it); failover refuses until it is in force. The check is a
+  policy check, not proof that a given commit waited (#17).
+- Failover compares (timeline, LSN); a member on another timeline, or whose
+  timeline is unknown, refuses the promotion.
+- Metric `weft_ha_postgresql_sync_commit_overrides` (gauge) counts roles and
+  databases that lower `synchronous_commit` below `on`.
+
+## [v0.3.0 – v0.6.0] — entries not split per tag
+
+These entries were written under one Unreleased heading while v0.3.0 to v0.5.0
+were tagged without sections, so they cannot be attributed to one tag. The
+health vocabulary, session rebuild and metrics wiring entries at the end are in
+v0.3.0; RPO 0 (5/5) is v0.6.0.
+
 ### Changed
 
 - `isMostAdvanced` now refuses to promote while any

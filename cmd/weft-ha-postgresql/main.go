@@ -94,7 +94,7 @@ func agentCmd() *cobra.Command {
 	f.StringVar(&cfg.WeftTLSServerName, "weft-tls-server-name", "", "override SNI / ServerName for cert verification (defaults to the endpoint host)")
 	f.BoolVar(&cfg.WeftInsecure, "weft-insecure", false, "dial the weft-agent without TLS (LOUD warning ; only legitimate over SSH-tunnel / WireGuard mesh ; NEVER in production)")
 	f.StringVar(&cfg.WeftProject, "weft-project", "", "weft project hosting the Postgres microVMs")
-	f.IntVar(&cfg.EtcdSessionTTLSec, "etcd-session-ttl", 15, "etcd lease TTL in seconds (failover floor)")
+	f.IntVar(&cfg.EtcdSessionTTLSec, "etcd-session-ttl", 20, "etcd lease TTL in seconds (failover floor)")
 	f.DurationVar(&cfg.FenceTimeout, "fence-timeout", 30*time.Second, "wait-for-stopped timeout during fencing")
 	f.BoolVar(&cfg.AllowAsyncFallback, "allow-async-fallback", false, "when no off-DC standby exists, write an empty synchronous_standby_names (asynchronous, RPO 0 NOT guaranteed) instead of blocking commits")
 	f.DurationVar(&period, "reconcile-interval", 5*time.Second, "reconcile loop interval")
