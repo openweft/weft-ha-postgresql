@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -96,6 +96,7 @@ type LocalController struct {
 	mu          sync.Mutex
 	pool        *pgxpool.Pool
 	lastSetting *string // last synchronous_standby_names written; logs fire on change only
+	lastTLI     uint32  // last timeline seen from a running receiver or a primary's WAL position
 }
 
 // AllowAsyncFallback reports whether WithAllowAsyncFallback was set.
@@ -222,29 +223,65 @@ func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	return uint64(lsn), nil
 }
 
-// Timeline returns the WAL timeline this server is on, announced next to
+// Timeline returns the CURRENT WAL timeline of this server, announced next to
 // FlushLSN because byte positions on different timelines are not comparable.
-// A standby that is streaming reports pg_stat_wal_receiver.received_tli (the
-// timeline of the last WAL location received and flushed, PostgreSQL 17 docs,
-// monitoring-stats, Table 27.16); otherwise, and on a primary, the timeline_id
-// column of pg_control_checkpoint() (docs, functions-info, Table 9.87: the
-// checkpoint's timeline; the docs give no description of the column, so this is
-// our reading: a promotion's end-of-recovery checkpoint carries the new
-// timeline). 0 means unknown.
+//   - A primary: the first 8 hex digits of pg_walfile_name(pg_current_wal_lsn()),
+//     the timeline ID of the segment holding its write position (PostgreSQL 17
+//     docs, continuous-archiving 25.3.6, "timelines"; functions-admin 9.28.3 for
+//     the two functions). pg_control_checkpoint() is NOT used here: it still
+//     names the old timeline after a promotion until the next checkpoint.
+//   - A standby with a running receiver: pg_stat_wal_receiver.received_tli
+//     ("Timeline number of last write-ahead log location received and flushed
+//     to disk", monitoring-stats, Table 27.16).
+//   - A standby without one: the last timeline seen here, else the
+//     timeline_id column of pg_control_checkpoint() (Table 9.87 lists it as an
+//     integer, with no prose description), which can only be too low.
+//
+// 0 means unknown, and callers refuse on it.
 func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	pool, err := c.connect(ctx)
 	if err != nil {
 		return 0, err
 	}
-	const q = `SELECT COALESCE(` +
-		`(SELECT received_tli FROM pg_stat_wal_receiver), ` +
-		`(SELECT timeline_id FROM pg_control_checkpoint()), 0)::bigint`
-	var tli int64
-	if err := pool.QueryRow(ctx, q).Scan(&tli); err != nil {
+	// One tagged text answer: w<8 hex digits> (primary), r<decimal> (receiver),
+	// c<decimal> (checkpoint), or '' (nothing known). CASE evaluates only the
+	// arm it needs (docs, functions-conditional), so the WAL-position functions,
+	// which cannot run during recovery (functions-admin, 9.28.3), are not
+	// reached on a standby.
+	const q = `SELECT COALESCE(CASE WHEN pg_is_in_recovery() THEN ` +
+		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver), ` +
+		`'c' || (SELECT timeline_id FROM pg_control_checkpoint())) ` +
+		`ELSE 'w' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END, '')`
+	var ans string
+	if err := pool.QueryRow(ctx, q).Scan(&ans); err != nil {
 		return 0, fmt.Errorf("timeline: %w", err)
 	}
-	if tli < 0 || tli > math.MaxUint32 {
-		return 0, fmt.Errorf("timeline out of range: %d", tli)
+	if ans == "" {
+		return 0, nil
+	}
+	base := 10
+	if ans[0] == 'w' {
+		base = 16
+	} else if ans[0] != 'r' && ans[0] != 'c' {
+		return 0, fmt.Errorf("timeline: unexpected answer %q", ans)
+	}
+	tli, err := strconv.ParseUint(ans[1:], base, 32)
+	if err != nil {
+		return 0, fmt.Errorf("timeline: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ans[0] == 'c' {
+		// A standby with no receiver (the old primary just died): the checkpoint
+		// timeline can still be the one before the promotion, so the last one
+		// actually received stays authoritative.
+		if c.lastTLI != 0 {
+			return c.lastTLI, nil
+		}
+		return uint32(tli), nil
+	}
+	if tli != 0 {
+		c.lastTLI = uint32(tli)
 	}
 	return uint32(tli), nil
 }

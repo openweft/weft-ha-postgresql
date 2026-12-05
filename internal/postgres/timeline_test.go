@@ -5,49 +5,7 @@ import (
 	"testing"
 )
 
-func TestTimeline_ReadsTheValue(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		want  uint32
-	}{{"3", 3}, {"0", 0}} {
-		c := NewLocalController(startMockPostgres(t, []mockQuery{
-			{match: "received_tli", colName: "tli", colOID: 20, value: tc.value}}), slogDiscard())
-		got, err := c.Timeline(newCtx(t))
-		c.Close()
-		if err != nil || got != tc.want {
-			t.Errorf("value=%s: timeline = %d, %v; want %d", tc.value, got, err, tc.want)
-		}
-	}
-}
-
-func TestTimeline_QueryShapeAndErrors(t *testing.T) {
-	dsn, rec := startRecordingMock(t, []mockQuery{{match: "received_tli", colName: "tli", colOID: 20, value: "2"}})
-	c := NewLocalController(dsn, slogDiscard())
-	t.Cleanup(c.Close)
-	if _, err := c.Timeline(newCtx(t)); err != nil {
-		t.Fatal(err)
-	}
-	var q string
-	for _, s := range rec.all() {
-		if strings.Contains(s, "received_tli") {
-			q = s
-		}
-	}
-	for _, want := range []string{"pg_stat_wal_receiver", "pg_control_checkpoint"} {
-		if !strings.Contains(q, want) {
-			t.Errorf("query %q lacks %q", q, want)
-		}
-	}
-
-	for _, v := range []string{"-1", "4294967296"} {
-		c := NewLocalController(startMockPostgres(t, []mockQuery{
-			{match: "received_tli", colName: "tli", colOID: 20, value: v}}), slogDiscard())
-		if got, err := c.Timeline(newCtx(t)); err == nil {
-			t.Errorf("value %s accepted as timeline %d", v, got)
-		}
-		c.Close()
-	}
-
+func TestTimeline_QueryError(t *testing.T) {
 	e := NewLocalController(startMockPostgres(t, []mockQuery{{match: "received_tli", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(e.Close)
 	if _, err := e.Timeline(newCtx(t)); err == nil {

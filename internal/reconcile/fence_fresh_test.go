@@ -287,12 +287,13 @@ func TestStepNoLeader_LateAnnouncementWithinTheWaitPromotes(t *testing.T) {
 	if err := r.step(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !pg.promoted || sleeps != 3 {
-		t.Fatalf("promoted=%v after %d sleeps, want promotion after 3", pg.promoted, sleeps)
+	// The first bump after b unfreezes is not trusted, the second is: 3 + 1 sleeps.
+	if !pg.promoted || sleeps != 4 {
+		t.Fatalf("promoted=%v after %d sleeps, want promotion after 4", pg.promoted, sleeps)
 	}
 }
 
-// The wait is bounded: a silent member costs about two periods of sleep.
+// The wait is bounded: a silent member costs about three periods of sleep.
 func TestStepNoLeader_WaitIsBounded(t *testing.T) {
 	store := &fakeDCS{
 		sync:    keyed("old", "a", "b"),
@@ -307,8 +308,8 @@ func TestStepNoLeader_WaitIsBounded(t *testing.T) {
 	if err := r.step(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if total < 100*time.Millisecond || total > 110*time.Millisecond {
-		t.Fatalf("slept %s for a silent member, want about 2 x 50ms", total)
+	if total < 150*time.Millisecond || total > 165*time.Millisecond {
+		t.Fatalf("slept %s for a silent member, want about 3 x 50ms", total)
 	}
 }
 

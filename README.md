@@ -189,13 +189,15 @@ so a hostile member name cannot alter the list.
   is not proof that a given commit waited for a standby.
 - **Failover decision (RPO 0, 5/5).** The old primary (the key's leader) is
   fenced first and alone; the candidate then requires a fresh announcement from
-  every sync member (waiting at most 2 x the reconcile interval), re-reads its
+  every sync member (a second announcement after the first one past the fence,
+  waiting at most 3 x the reconcile interval), re-reads its
   own position and re-runs the best-member rule on that final data. Positions
   are compared as (timeline, LSN): a member on a different timeline than the
-  key's, or the candidate itself, refuses the promotion. Only off-DC members
+  key's, or the candidate itself, refuses the promotion; timeline 0 is unknown
+  and refuses. The leader keeps the key on its current timeline. Only off-DC members
   whose walsender is `streaming` in `pg_stat_replication` enter the synchronous
   set (PostgreSQL 17 docs, monitoring, `pg_stat_replication`). At start-up the
-  agent refuses an etcd session TTL that is not above 2 x the reconcile
+  agent refuses an etcd session TTL that is not above 3 x the reconcile
   interval.
 - Patroni's caveat applies too: a backend cancelled while waiting for the
   standby makes its not-yet-replicated commit visible locally.

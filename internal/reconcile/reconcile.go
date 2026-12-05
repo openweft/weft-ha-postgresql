@@ -247,6 +247,12 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 		r.log.Warn("read sync state failed — leaving synchronous_standby_names untouched", "err", err)
 		return nil
 	}
+	// Timeline 0 means "not read": a key written with it would disable every
+	// timeline check of the failover gate, so nothing is written until it is known.
+	if snap.Self.Timeline == 0 {
+		r.log.Warn("own timeline unknown — leaving the sync key and synchronous_standby_names untouched")
+		return nil
+	}
 	if !ok || st.Leader != self {
 		// New leader (or first boot): keep the previous set so no standby that
 		// may hold an acknowledged commit drops out, and add the live ones.
@@ -259,6 +265,16 @@ func (r *Reconciler) reconcileSyncSet(ctx context.Context, snap Snapshot) error 
 			return fmt.Errorf("write sync state: %w", err)
 		}
 		return r.configure(ctx, members)
+	}
+	// A promotion moves this primary to a new timeline while the key still names
+	// the one it replaced: rewrite it (Members and Pending kept), otherwise no
+	// candidate could ever match the key after this primary dies.
+	if st.Timeline != snap.Self.Timeline {
+		st.Timeline = snap.Self.Timeline
+		if err := r.store.WriteSync(ctx, st, rev); err != nil {
+			return fmt.Errorf("write sync state: %w", err)
+		}
+		return r.configure(ctx, st.Members)
 	}
 	if add := diff(desired, st.Members); len(add) > 0 {
 		next := dcs.SyncState{Leader: self, Members: union(st.Members, add), Timeline: snap.Self.Timeline}
@@ -555,6 +571,11 @@ func (r *Reconciler) keyedGate(snap Snapshot, st dcs.SyncState) bool {
 		r.log.Info("not campaigning : own LSN not yet observed")
 		return false
 	}
+	// Timeline 0 is "unknown", never a value: like LSN 0 it refuses.
+	if snap.Self.Timeline == 0 {
+		r.log.Info("not campaigning : own timeline not yet observed")
+		return false
+	}
 	if st.Timeline != 0 && snap.Self.Timeline != st.Timeline {
 		r.log.Warn("not campaigning : own timeline differs from the sync key's", "own", snap.Self.Timeline, "key", st.Timeline)
 		return false
@@ -570,7 +591,7 @@ func (r *Reconciler) keyedGate(snap Snapshot, st dcs.SyncState) bool {
 			continue
 		}
 		m, up := live[name]
-		if !up || m.LSN == 0 {
+		if !up || m.LSN == 0 || m.Timeline == 0 {
 			missing = append(missing, name)
 			continue
 		}
@@ -612,8 +633,15 @@ func ahead(a, b dcs.Member) bool {
 
 // freshAfterFence re-reads the member list after the old primary was fenced
 // and waits until every other synchronous member has announced AFTER that
-// moment (its etcd ModRevision grew), for at most two reconcile periods, which
-// ValidateTiming keeps below the lease TTL. It returns the snapshot rebuilt
+// moment, for at most three reconcile periods, which ValidateTiming keeps below
+// the lease TTL.
+//
+// "After the fence" means a SECOND etcd ModRevision bump past the post-fence
+// base. observe reads the position before step announces it, so the first bump
+// after the base may carry a position read before the fence (the Put was in
+// flight). Steps are serial per node: the announcement after that one was read
+// by an observe that started after the first Put, hence after the base read,
+// hence after the fence. Only that second bump is trusted. It returns the snapshot rebuilt
 // from those announcements with this node's own position re-read: once the
 // old primary is stopped no commit can be acknowledged, so those positions are
 // final. It returns false when some member did not announce in time.
@@ -629,9 +657,10 @@ func (r *Reconciler) freshAfterFence(ctx context.Context, snap Snapshot, st dcs.
 	}
 	step := max(r.period/10, time.Millisecond)
 	// The loop bound is structural (polls reads, each followed by one step of
-	// sleep: about two periods in all), so no condition inside it can make the
+	// sleep: about three periods in all), so no condition inside it can make the
 	// wait unbounded.
-	polls := int(2 * r.period / step)
+	polls := int(3 * r.period / step)
+	first := map[string]int64{} // first bump seen past base: still possibly stale
 	var stale []string
 	fresh := false
 	for i := 0; i <= polls && ctx.Err() == nil; i++ {
@@ -640,7 +669,7 @@ func (r *Reconciler) freshAfterFence(ctx context.Context, snap Snapshot, st dcs.
 			r.log.Warn("not promoting : cannot read members after fencing", "err", err)
 			return snap, false
 		}
-		stale = freshness(members, st.Members, snap.Self.Name, base)
+		stale = freshness(members, st.Members, snap.Self.Name, base, first)
 		if len(stale) == 0 {
 			fresh = true
 			break
@@ -664,8 +693,10 @@ func (r *Reconciler) freshAfterFence(ctx context.Context, snap Snapshot, st dcs.
 }
 
 // freshness returns the members of want (except self) that are absent or whose
-// announcement did not advance past base.
-func freshness(members []dcs.Member, want []string, self string, base map[string]int64) []string {
+// announcement has not advanced twice past base. The first version above base
+// is recorded in first (mutated) and still counts as stale; only a later one is
+// fresh.
+func freshness(members []dcs.Member, want []string, self string, base, first map[string]int64) []string {
 	have := map[string]int64{}
 	for _, m := range members {
 		have[m.Name] = m.Version
@@ -675,7 +706,14 @@ func freshness(members []dcs.Member, want []string, self string, base map[string
 		if n == self {
 			continue
 		}
-		if v, ok := have[n]; !ok || v <= base[n] {
+		v, ok := have[n]
+		switch {
+		case !ok || v <= base[n]:
+			stale = append(stale, n)
+		case first[n] == 0:
+			first[n] = v
+			stale = append(stale, n)
+		case v <= first[n]:
 			stale = append(stale, n)
 		}
 	}
@@ -727,12 +765,15 @@ func livePeers(snap Snapshot) []string {
 // exists only during the first ticks before a reconciler has read pg_lsn, so
 // the block is brief.
 func (r *Reconciler) isMostAdvanced(snap Snapshot) bool {
+	if snap.Self.Timeline == 0 {
+		return false
+	}
 	best := snap.Self
 	for _, m := range snap.Members {
 		if m.Name == snap.Self.Name {
 			continue
 		}
-		if m.LSN == 0 {
+		if m.LSN == 0 || m.Timeline == 0 {
 			return false
 		}
 		// (timeline, LSN) order; the name breaks exact ties only, so lexical

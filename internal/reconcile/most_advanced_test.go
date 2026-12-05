@@ -17,7 +17,7 @@ func TestIsMostAdvanced_SoloNodeWins(t *testing.T) {
 			{Name: "n1", LSN: 100},
 		},
 	}
-	if !r.isMostAdvanced(snap) {
+	if !r.isMostAdvanced(withTL(snap)) {
 		t.Error("solo node should always be most-advanced")
 	}
 }
@@ -35,7 +35,7 @@ func TestIsMostAdvanced_HigherLSNPeerWins(t *testing.T) {
 			{Name: "zz-canonical", LSN: 999},
 		},
 	}
-	if r.isMostAdvanced(snap) {
+	if r.isMostAdvanced(withTL(snap)) {
 		t.Error("aa-fresh@10 must NOT win against zz-canonical@999 ; lexical-name tie-break would silently truncate WAL")
 	}
 }
@@ -51,7 +51,7 @@ func TestIsMostAdvanced_HigherLSNSelfWins(t *testing.T) {
 			{Name: "zz-canonical", LSN: 999},
 		},
 	}
-	if !r.isMostAdvanced(snap) {
+	if !r.isMostAdvanced(withTL(snap)) {
 		t.Error("zz-canonical@999 should win against aa-fresh@10 ; the LSN gap is decisive")
 	}
 }
@@ -69,7 +69,7 @@ func TestIsMostAdvanced_EqualLSNLexTieBreak_LowerNameWins(t *testing.T) {
 			{Name: "zz", LSN: 500},
 		},
 	}
-	if !r.isMostAdvanced(snap) {
+	if !r.isMostAdvanced(withTL(snap)) {
 		t.Error("equal-LSN : lexically lower name (aa) should win against zz")
 	}
 }
@@ -85,7 +85,7 @@ func TestIsMostAdvanced_EqualLSNLexTieBreak_HigherNameLoses(t *testing.T) {
 			{Name: "zz", LSN: 500},
 		},
 	}
-	if r.isMostAdvanced(snap) {
+	if r.isMostAdvanced(withTL(snap)) {
 		t.Error("equal-LSN : lexically higher name (zz) must NOT win ; would create competing campaigns")
 	}
 }
@@ -103,7 +103,7 @@ func TestIsMostAdvanced_PeerWithZeroLSNBlocks(t *testing.T) {
 			{Name: "n2", LSN: 0}, // cold-start, no observation yet
 		},
 	}
-	if r.isMostAdvanced(snap) {
+	if r.isMostAdvanced(withTL(snap)) {
 		t.Error("a peer with LSN=0 must block promotion until its LSN is known")
 	}
 }
@@ -122,7 +122,7 @@ func TestIsMostAdvanced_ThreeWayEqualLSN(t *testing.T) {
 	winners := 0
 	for _, self := range members {
 		snap := Snapshot{Self: self, Members: members}
-		if r.isMostAdvanced(snap) {
+		if r.isMostAdvanced(withTL(snap)) {
 			winners++
 		}
 	}
@@ -142,7 +142,7 @@ func TestIsMostAdvanced_ThreeWayMixedLSN(t *testing.T) {
 	}
 	for _, self := range members {
 		snap := Snapshot{Self: self, Members: members}
-		got := r.isMostAdvanced(snap)
+		got := r.isMostAdvanced(withTL(snap))
 		want := self.Name == "charlie"
 		if got != want {
 			t.Errorf("self=%s LSN=%d : got isMostAdvanced=%v ; want %v (highest-LSN wins regardless of name)", self.Name, self.LSN, got, want)
@@ -163,7 +163,7 @@ func TestIsMostAdvanced_AllPeersUnobserved(t *testing.T) {
 			{Name: "n3", LSN: 0},
 		},
 	}
-	if r.isMostAdvanced(snap) {
+	if r.isMostAdvanced(withTL(snap)) {
 		t.Error("when all peers are unobserved, promotion must wait")
 	}
 }

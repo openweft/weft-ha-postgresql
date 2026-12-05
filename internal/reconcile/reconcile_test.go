@@ -41,16 +41,29 @@ type fakePG struct {
 	auditErr    error
 	auditCalls  int
 
-	timeline     uint32   // value Timeline returns
-	timelineErr  error    // Timeline fails with it
-	notStreaming []string // standbys with no pg_stat_replication row in 'streaming'
-	streamErr    error    // StreamingAmong fails with it
+	timeline        uint32   // value Timeline returns (0 reads as 1: see Timeline)
+	timelineUnknown bool     // Timeline answers 0, "not read", with no error
+	timelineErr     error    // Timeline fails with it
+	notStreaming    []string // standbys with no pg_stat_replication row in 'streaming'
+	streamErr       error    // StreamingAmong fails with it
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
 
+// Timeline: an unset timeline reads as 1, because the gate refuses an unknown
+// (0) timeline and most tests are not about timelines; timelineUnknown asks for
+// the real 0.
 func (f *fakePG) Timeline(ctx context.Context) (uint32, error) {
-	return f.timeline, f.timelineErr
+	if f.timelineErr != nil {
+		return 0, f.timelineErr
+	}
+	if f.timelineUnknown {
+		return 0, nil
+	}
+	if f.timeline == 0 {
+		return 1, nil
+	}
+	return f.timeline, nil
 }
 
 // StreamingAmong returns the names not listed in notStreaming.
@@ -157,6 +170,9 @@ type fakeDCS struct {
 	membersErr map[int]error   // Members call number (1-based) -> error
 	membersN   int
 
+	rawTimelines bool                                          // Members keeps Timeline 0 instead of stamping 1 on it
+	script       func(call int, out []dcs.Member) []dcs.Member // rewrites Members' answer (call is 1-based)
+
 	sync     *dcs.SyncState
 	syncRev  int64
 	syncErr  error
@@ -172,7 +188,27 @@ func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, err
 	if f.sync == nil {
 		return dcs.SyncState{}, 0, false, nil
 	}
-	return *f.sync, f.syncRev, true, nil
+	st := *f.sync
+	if st.Timeline == 0 && !f.rawTimelines {
+		st.Timeline = 1 // a key of the current format always names a timeline
+	}
+	return st, f.syncRev, true, nil
+}
+
+// withTL stamps timeline 1 on every position of snap that has none, for tests
+// that compare positions and are not about timelines (0 refuses).
+func withTL(snap Snapshot) Snapshot {
+	if snap.Self.Timeline == 0 {
+		snap.Self.Timeline = 1
+	}
+	ms := append([]dcs.Member(nil), snap.Members...)
+	for i := range ms {
+		if ms[i].Timeline == 0 {
+			ms[i].Timeline = 1
+		}
+	}
+	snap.Members = ms
+	return snap
 }
 func (f *fakeDCS) WriteSync(ctx context.Context, st dcs.SyncState, prevRev int64) error {
 	if f.writeErr != nil {
@@ -228,6 +264,12 @@ func (f *fakeDCS) Members(ctx context.Context) ([]dcs.Member, error) {
 		} else {
 			out[i].Version = f.epoch + 1
 		}
+		if out[i].Timeline == 0 && !f.rawTimelines {
+			out[i].Timeline = 1
+		}
+	}
+	if f.script != nil {
+		out = f.script(f.membersN, out)
 	}
 	return out, nil
 }
