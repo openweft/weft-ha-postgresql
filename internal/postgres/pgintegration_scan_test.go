@@ -61,7 +61,7 @@ func recycledFiles(t *testing.T, dir string, g walGeom) int {
 		if err != nil {
 			continue
 		}
-		if binary.LittleEndian.Uint16(hdr[0:]) == xlogPageMagic && binary.LittleEndian.Uint64(hdr[8:]) != segno*g.Seg {
+		if validPageMagic(binary.LittleEndian.Uint16(hdr[0:])) && binary.LittleEndian.Uint64(hdr[8:]) != segno*g.Seg {
 			n++
 		}
 	}
@@ -135,7 +135,7 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 				continue
 			}
 			t.Logf("segment %d first page header: % x", sn, d[:16])
-			if binary.LittleEndian.Uint16(d[0:]) == xlogPageMagic {
+			if validPageMagic(binary.LittleEndian.Uint16(d[0:])) {
 				data = d
 			}
 		}

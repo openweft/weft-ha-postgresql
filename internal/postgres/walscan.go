@@ -75,7 +75,8 @@ import (
 // bound exceeded. That costs liveness only.
 
 const (
-	xlogPageMagic   = 0xD116
+	xlogPageMagic   = 0xD116 // PostgreSQL 17, read from REL_17_STABLE
+	xlogPageMagic16 = 0xD113 // PostgreSQL 16, read from real pg_wal files in CI (PG16 lane)
 	xlpFirstContrec = 0x0001
 	xlpLongHeader   = 0x0002
 	xlpAllFlags     = 0x000F
@@ -83,6 +84,11 @@ const (
 	walLongHdrSize  = 40 // MAXALIGN(40)
 	walRecHdrSize   = 24 // SizeOfXLogRecord
 )
+
+// validPageMagic reports whether m is the XLOG_PAGE_MAGIC of a supported major
+// version (16 and 17). A page of any other magic reads as invalid, which makes
+// the scan blind rather than wrong: other majors are unverified.
+func validPageMagic(m uint16) bool { return m == xlogPageMagic || m == xlogPageMagic16 }
 
 // walMaxDirEntries bounds the entries read from pg_wal: past it the scan gives no
 // verdict. A variable so that a test can lower it.
@@ -140,7 +146,7 @@ func parsePageHeader(b []byte, r tliRange, addr uint64, g walGeom, first bool) (
 	}
 	le := binary.LittleEndian
 	info := le.Uint16(b[2:])
-	if le.Uint16(b[0:]) != xlogPageMagic || info&^xlpAllFlags != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
+	if !validPageMagic(le.Uint16(b[0:])) || info&^xlpAllFlags != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
 		return pageHdr{}, false
 	}
 	h := pageHdr{info: info, tli: le.Uint32(b[4:]), remLen: le.Uint32(b[16:]), size: walShortHdrSize}
