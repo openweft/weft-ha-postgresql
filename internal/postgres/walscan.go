@@ -228,27 +228,25 @@ func (w *walSeg) readRecord(pos uint64, wantCRC bool) (rec walRecord, err error)
 	if pos%8 != 0 {
 		return rec, errors.New("unaligned record position")
 	}
-	pg, err := w.page(pos / w.g.Blk)
-	if err != nil {
-		return rec, err
-	}
-	o := pos % w.g.Blk
-	if o+8 > w.g.Blk {
-		return rec, errWalPage
-	}
-	tot := binary.LittleEndian.Uint32(pg[o:])
-	if tot < walRecHdrSize {
-		return rec, errWalNotRec
-	}
-	rec.Tot = tot
 	var hdr [walRecHdrSize]byte
 	got, crc := 0, uint32(0)
-	remaining, cur := uint64(tot), pos
-	for remaining > 0 {
-		if pg, err = w.page(cur / w.g.Blk); err != nil {
+	remaining, cur := uint64(0), pos
+	for first := true; first || remaining > 0; first = false {
+		pg, err := w.page(cur / w.g.Blk) // the one place a page is read
+		if err != nil {
 			return rec, err
 		}
-		o = cur % w.g.Blk
+		o := cur % w.g.Blk
+		if first {
+			if o+8 > w.g.Blk {
+				return rec, errWalPage
+			}
+			tot := binary.LittleEndian.Uint32(pg[o:])
+			if tot < walRecHdrSize {
+				return rec, errWalNotRec
+			}
+			rec.Tot, remaining = tot, uint64(tot)
+		}
 		n := min(remaining, w.g.Blk-o)
 		chunk := pg[o : o+n]
 		c := copy(hdr[got:], chunk)
@@ -448,20 +446,31 @@ func firstPageValid(path string, r tliRange, in map[uint32]bool, segno uint64, g
 		return false, err
 	}
 	defer func() { _ = f.Close() }()
+	if _, err := statRegular(f); err != nil {
+		return false, fmt.Errorf("%s: %w", path, err)
+	}
+	return pageValid(f, filepath.Base(path), r, in, segno, g)
+}
+
+// statRegular is the size of an open file that must be a regular one: a
+// directory, a device or a pipe named like a segment is not WAL.
+func statRegular(f *os.File) (int64, error) {
 	st, err := f.Stat()
-	if err != nil {
-		return false, err
+	if err != nil || !st.Mode().IsRegular() {
+		return 0, fmt.Errorf("not a regular file (%v)", err)
 	}
-	if !st.Mode().IsRegular() {
-		return false, fmt.Errorf("%s is not a regular file", path)
-	}
+	return st.Size(), nil
+}
+
+// pageValid reads the first page of a segment from rd (name is for messages).
+func pageValid(rd io.ReaderAt, name string, r tliRange, in map[uint32]bool, segno uint64, g walGeom) (bool, error) {
 	buf := make([]byte, g.Blk)
-	n, err := f.ReadAt(buf, 0)
+	n, err := rd.ReadAt(buf, 0)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
 	if uint64(n) < g.Blk {
-		return false, fmt.Errorf("%s: %w", filepath.Base(path), errWalShort)
+		return false, fmt.Errorf("%s: %w", name, errWalShort)
 	}
 	h, ok := parsePageHeader(buf[:n], r, segno*g.Seg, g, true)
 	return ok && inLineage(in, h.tli), nil
@@ -482,6 +491,13 @@ func listWalFiles(dir string, g walGeom, keep func(tli uint32, segno uint64) boo
 		return nil, err
 	}
 	defer func() { _ = d.Close() }()
+	return listWalNames(d, dir, g, keep)
+}
+
+// listWalNames is listWalFiles over any directory reader.
+func listWalNames(d interface {
+	Readdirnames(n int) ([]string, error)
+}, dir string, g walGeom, keep func(tli uint32, segno uint64) bool) ([]walFile, error) {
 	var out []walFile
 	for seen := 0; ; {
 		names, rerr := d.Readdirnames(256)
@@ -509,12 +525,12 @@ func openWalSeg(dir string, f walFile, g walGeom, r tliRange, in map[uint32]bool
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := fh.Stat()
-	if err != nil || !st.Mode().IsRegular() {
+	size, err := statRegular(fh)
+	if err != nil {
 		_ = fh.Close()
-		return nil, nil, fmt.Errorf("%s: not a regular file (%v)", f.name, err)
+		return nil, nil, fmt.Errorf("%s: %w", f.name, err)
 	}
-	w := newWalSeg(fh, uint64(st.Size()), g, r, f.segno*g.Seg)
+	w := newWalSeg(fh, uint64(size), g, r, f.segno*g.Seg)
 	w.in = in
 	return w, func() { _ = fh.Close() }, nil
 }
@@ -549,16 +565,9 @@ func scanParentWAL(dir string, t uint32, desc []uint32, s uint64, g walGeom) (ho
 	if err != nil {
 		return false, err
 	}
-	// A stable order, so that a verdict never depends on the directory's.
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].tli != files[j].tli {
-			return files[i].tli < files[j].tli
-		}
-		if files[i].segno != files[j].segno {
-			return files[i].segno < files[j].segno
-		}
-		return files[i].name < files[j].name
-	})
+	// A stable order, so that a verdict never depends on the directory's: the name
+	// is fixed-width upper-case hex, timeline then segment, so it sorts by both.
+	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
 	for _, f := range files { // rules 1 and 0(a)
 		if f.segno < low {
 			continue

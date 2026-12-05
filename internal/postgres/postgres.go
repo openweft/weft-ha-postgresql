@@ -267,13 +267,12 @@ func (c *LocalController) filePosition(ctx context.Context, pool rowQuerier) uin
 	if err == nil {
 		g, err = readWalGeometry(ctx, pool)
 	}
-	var pos uint64
+	var pos uint64 // walEndPosition returns 0 with any error
 	if err == nil {
 		pos, err = walEndPosition(filepath.Join(dd, "pg_wal"), g)
 	}
 	if err != nil {
 		c.log.Debug("no file position for the ranking: the SQL positions stand", "err", err)
-		return 0
 	}
 	return pos
 }
