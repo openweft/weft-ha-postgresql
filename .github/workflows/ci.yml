@@ -26,7 +26,8 @@ jobs:
   # Real-PostgreSQL full-cluster cold start (build tag pgintegration). The
   # runner is a non-root user, which initdb requires.
   pgintegration:
-    runs-on: ubuntu-latest
+    # ubuntu-latest is 26.04 (resolute), whose archive has no postgresql-16.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6

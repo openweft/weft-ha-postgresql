@@ -575,6 +575,18 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 	}
 }
 
+// The end of WAL E compared with the switch point is the greatest of the receive
+// position, the replay position and the end of the highest local segment. The
+// mock cannot run SQL, so the three terms are pinned in the text and measured on
+// a real server by TestPG_EndOfWALCountsLocalSegments (pgintegration).
+func TestEndOfWALQuery_HasEveryTerm(t *testing.T) {
+	for _, term := range []string{"pg_last_wal_receive_lsn()", "pg_last_wal_replay_lsn()", "pg_ls_waldir()", "wal_segment_size", "{24}"} {
+		if !strings.Contains(endOfWALQuery, term) {
+			t.Errorf("endOfWALQuery lacks %q: a restarted member would under-estimate its end of WAL", term)
+		}
+	}
+}
+
 // PostgreSQL creates the first segment of the new timeline BEFORE writing its
 // .history file (xlog.c, REL_17_STABLE). After a crash in that window pg_wal holds
 // a segment on T+1 and no T+1.history: the member must be refused (not fresh),

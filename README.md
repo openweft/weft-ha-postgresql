@@ -176,7 +176,7 @@ so a hostile member name cannot alter the list.
   Ancestor admission, local to one member: a member recorded on timeline T is
   still admitted when `<data_directory>/pg_wal/<T+1>.history` (read from disk,
   so the agent must run beside the data directory, like the timeline file)
-  lists T as a parent and the member's end of WAL, `max(received, replayed)`,
+  lists T as a parent and the member's end of WAL, `max(received, replayed, end of the highest segment in pg_wal)` (after a restart the walreceiver restarts at a segment boundary, so received and replayed alone can under-state it; the segment term over-estimates and so only refuses more),
   is at or before that switch point (`readTimeLineHistory`, `timeline.c`). A
   history that cannot be read, or an unknown end of WAL, leaves it refused.
   This is not a cross-member rule: admitting a member of another timeline than

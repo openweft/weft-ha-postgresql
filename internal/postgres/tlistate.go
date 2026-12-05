@@ -77,7 +77,7 @@ type controlFacts struct {
 // parent; past S it holds WAL of a later timeline and T is too low.
 type lineage struct {
 	Switch map[uint32]uint64 // parent timeline -> its switch point, from M.history
-	End    uint64            // the member's end of WAL: max(received, replayed); 0 if unknown
+	End    uint64            // the member's end of WAL: max(received, replayed, end of the highest local segment); 0 if unknown
 }
 
 // admits reports whether a member on tli has not crossed tli's switch point.
@@ -131,9 +131,25 @@ func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
 	return out, nil
 }
 
-// endOfWALQuery is the member's end of WAL as a plain integer: the greater of
-// the last received and the last replayed position (GREATEST ignores a NULL).
-const endOfWALQuery = `/* weft-end-of-wal */ SELECT COALESCE(pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0'::pg_lsn)::numeric(40,0)::text, '0')`
+// endOfWALQuery is the member's end of WAL E as a plain integer: the greatest of
+// the last received position, the last replayed position and the end of the
+// highest segment file in pg_wal (GREATEST ignores a NULL).
+//
+// Received and replayed alone under-estimate E after a restart. The startup
+// process replays the local WAL, then asks the walreceiver to stream from a
+// segment boundary: RequestXLogStreaming rounds the start down to the segment
+// start and sets flushedUpto to it (REL_17_STABLE walreceiverfuncs.c), and the
+// view can read 'streaming' before anything is flushed. A member that flushed
+// past the switch point S, acknowledged, and crashed before its record was
+// rewritten would then show E <= S and wrongly admit a stale parent timeline,
+// which breaks RPO 0. The segment term is an over-estimate (a whole segment),
+// so it can only refuse more, never admit more: a liveness cost, not a safety one.
+const endOfWALQuery = `/* weft-end-of-wal */ SELECT COALESCE(GREATEST(
+	pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0'::pg_lsn)::numeric(40,0),
+	(SELECT max(((('x' || substr(name, 9, 8))::bit(32)::bigint)::numeric * (4294967296 / s.sz) + ('x' || substr(name, 17, 8))::bit(32)::bigint + 1) * s.sz)
+		FROM pg_ls_waldir(), (SELECT pg_size_bytes(current_setting('wal_segment_size')) AS sz) s
+		WHERE name ~ '^[0-9A-F]{24}([.]partial)?$')
+	)::numeric(40,0)::text, '0')`
 
 // readLineage reads <dd>/pg_wal/<M>.history and the member's end of WAL.
 func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32) (*lineage, error) {
