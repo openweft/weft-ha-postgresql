@@ -191,7 +191,18 @@ so a hostile member name cannot alter the list.
   closing and opening is logged and exported as `wal_gate_closed`. `Demote`
   deletes the file; an image that re-clones or rewinds the data directory MUST
   delete it too. A legacy key with timeline 0 uses the member's own exact
-  timeline as the guard. `restore_command` is not checked by the agent. The WAL gate's third arm (the startup process waiting in
+  timeline as the guard. **`restore_command` gate.** A standby whose effective
+  `restore_command` is non-empty can fetch WAL, newer WAL included, from an
+  archive behind the operator's back, so its announced position bounds nothing.
+  The setting (`PGC_SIGHUP`: a reload changes it) is read from the running
+  server before every announcement of a standby and before `pg_promote`; if it
+  is non-empty, or cannot be read, the member announces timeline 0 (not fresh,
+  so `missing`) and `Promote` is refused (`ErrRestoreCommand`), each with an
+  ERROR log line on the agent's logger. Clear it and reload to be electable. A
+  primary is not gated. The in-memory timeline is dropped, like the file, when
+  `system_identifier` differs or the checkpoint went back under a running agent.
+  The end of WAL counts recycled segments still in `pg_wal`, a known
+  over-estimate that costs liveness only. The WAL gate's third arm (the startup process waiting in
   `RecoveryRetrieveRetryInterval`) can flap while a slow `restore_command` runs
   (`xlogrecovery.c`), which only delays the announcement. A receive LSN stays
   non-NULL after the walreceiver dies; a node that forked off while its receiver

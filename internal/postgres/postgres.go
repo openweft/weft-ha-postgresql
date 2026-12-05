@@ -101,9 +101,10 @@ type LocalController struct {
 	lastSetting *string // last synchronous_standby_names written; logs fire on change only
 	lastTLI     uint32  // last timeline seen from a running receiver or a primary's WAL position
 
-	tliPath      string // persisted-timeline file (see tlistate.go); "" until resolved
-	persistedTLI uint32 // timeline this process last wrote to it
-	gateClosed   bool   // last gate state logged, so each transition is logged once
+	tliPath      string        // persisted-timeline file (see tlistate.go); "" until resolved
+	persistedTLI uint32        // timeline this process last wrote to it
+	seenFacts    *controlFacts // cluster identity and checkpoint last read while announcing lastTLI
+	gateClosed   bool          // last gate state logged, so each transition is logged once
 }
 
 // AllowAsyncFallback reports whether WithAllowAsyncFallback was set.
@@ -297,6 +298,34 @@ func walEnded(ctx context.Context, pool rowQuerier) (bool, error) {
 	return ans == "t", nil
 }
 
+// restoreCommandQuery reads restore_command as the running server holds it
+// (PGC_SIGHUP, guc_tables.c REL_17_STABLE, group WAL_ARCHIVE_RECOVERY: a reload
+// changes it, so it is read each time, never cached). current_setting with
+// missing_ok=true answers NULL for a server that lacks the setting.
+const restoreCommandQuery = `SELECT COALESCE(current_setting('restore_command', true), '')`
+
+// ErrRestoreCommand marks a refusal: the standby may fetch WAL from an archive
+// behind the operator's back, so the position it announces no longer bounds
+// what it can replay, and it must not be promoted on the strength of it.
+var ErrRestoreCommand = errors.New("restore_command is set or unreadable")
+
+// restoreCommandClear reports whether the effective restore_command is empty.
+// A setting that cannot be read counts as not clear: an answer we could not
+// get is not a negative. The failure is alerted on the operator channel the
+// codebase already uses (slog Error on the controller's logger).
+func (c *LocalController) restoreCommandClear(ctx context.Context, pool rowQuerier, what string) bool {
+	var rc string
+	if err := pool.QueryRow(ctx, restoreCommandQuery).Scan(&rc); err != nil {
+		c.log.Error("restore_command cannot be read: treating this standby as not fresh", "while", what, "err", err)
+		return false
+	}
+	if rc != "" {
+		c.log.Error("restore_command is set on this standby: it can fetch WAL (including WAL newer than its announced position) from an archive, so its position is not trustworthy; clear restore_command and reload", "while", what)
+		return false
+	}
+	return true
+}
+
 // ErrPrivileges marks an answer that is final: the agent's role lacks what the
 // election needs. A connection error is not one (Postgres may still be starting).
 var ErrPrivileges = errors.New("insufficient privileges")
@@ -408,6 +437,10 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	if ans == "" {
 		return 0, nil
 	}
+	if ans[0] != 'w' && !c.restoreCommandClear(ctx, pool, "announce") {
+		// Not fresh: TLI 0 becomes `missing` through the existing path.
+		return 0, nil
+	}
 	base := 10
 	if ans[0] == 'w' {
 		base = 16
@@ -480,6 +513,9 @@ func (c *LocalController) Promote(ctx context.Context) error {
 	pool, err := c.connect(ctx)
 	if err != nil {
 		return err
+	}
+	if !c.restoreCommandClear(ctx, pool, "promote") {
+		return fmt.Errorf("pg_promote refused: %w", ErrRestoreCommand)
 	}
 	var ok bool
 	if err := pool.QueryRow(ctx, "SELECT pg_promote(wait => true, wait_seconds => 60)").Scan(&ok); err != nil {

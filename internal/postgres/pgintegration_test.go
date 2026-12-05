@@ -10,6 +10,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -287,6 +288,44 @@ func TestPG_EndOfWALCountsLocalSegments(t *testing.T) {
 		t.Fatalf("segment %s on disk: E = %s, want the end of that segment %s (replay was %s)", name, got, want, replay)
 	}
 	os.Remove(filepath.Join(a.dir, "pg_wal", name))
+}
+
+// TestPG_RestoreCommandRefusal sets restore_command on a live streaming standby,
+// reloads (PGC_SIGHUP: no restart), and asserts on a real PostgreSQL that the
+// member announces timeline 0 (not fresh) and that Promote is refused without
+// reaching pg_promote; after the setting is cleared and reloaded it announces 2
+// again. Not covered here: an archive that actually delivers newer WAL.
+func TestPG_RestoreCommandRefusal(t *testing.T) {
+	_, _, c := buildCluster(t)
+	ctx := context.Background()
+	ctrl := c.controller()
+	defer ctrl.Close()
+	if tli, err := ctrl.Timeline(ctx); err != nil || tli != 2 {
+		t.Fatalf("before: timeline = %d, %v; want 2", tli, err)
+	}
+	reload := func(want string) {
+		waitFor(t, "restore_command to read "+want, 30*time.Second, func() bool {
+			c.sql(t, "SELECT pg_reload_conf()")
+			v, ok := trySQL(c, "SELECT current_setting('restore_command')")
+			return ok && v == want
+		})
+	}
+	c.sql(t, "ALTER SYSTEM SET restore_command = 'false'")
+	reload("false")
+	if tli, err := ctrl.Timeline(ctx); err != nil || tli != 0 {
+		t.Fatalf("restore_command set: timeline = %d, %v; want 0 (not fresh)", tli, err)
+	}
+	if err := ctrl.Promote(ctx); !errors.Is(err, ErrRestoreCommand) {
+		t.Fatalf("restore_command set: Promote = %v; want ErrRestoreCommand", err)
+	}
+	if v := c.sql(t, "SELECT pg_is_in_recovery()"); v != "t" {
+		t.Fatalf("the refused member left recovery (pg_is_in_recovery = %s)", v)
+	}
+	c.sql(t, "ALTER SYSTEM RESET restore_command")
+	reload("")
+	if tli, err := ctrl.Timeline(ctx); err != nil || tli != 2 {
+		t.Fatalf("restore_command cleared: timeline = %d, %v; want 2", tli, err)
+	}
 }
 
 // TestPG_TimelineFileAbsentIsNotFresh removes the persisted file of a

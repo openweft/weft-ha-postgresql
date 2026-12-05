@@ -9,6 +9,13 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Fixed
 
+- `restore_command` gate. A standby with a non-empty effective `restore_command`
+  (read from the running server before each announcement and before
+  `pg_promote`) announces timeline 0, and `Promote` is refused with
+  `ErrRestoreCommand`; an unreadable setting counts the same. Alerts are ERROR
+  lines on the agent's logger. The cached in-memory timeline is dropped when the
+  system identifier changes or the checkpoint goes back under a running agent.
+  A test artifact `internal/postgres/.weft-timeline.json` is removed and ignored.
 - RPO 0 hole at cold start. A standby replays its local `pg_wal` before its
   walreceiver starts (PostgreSQL `xlogrecovery.c`, `WaitForWALToBecomeAvailable`),
   yet it accepts connections once consistent, so it announced its replay position,

@@ -417,6 +417,14 @@ func (c *LocalController) persistTimeline(ctx context.Context, pool rowQuerier, 
 	if err == nil {
 		f, err = c.readFacts(ctx, pool)
 	}
+	if err == nil {
+		// The identity the in-memory timeline is vouched for under: a later
+		// restore under a running agent changes it (see recordedTimeline).
+		seen := f
+		c.mu.Lock()
+		c.seenFacts = &seen
+		c.mu.Unlock()
+	}
 	if err == nil && written {
 		// Written by this process, but the file may since have been lost, torn
 		// by a crash between write and fsync, or refused: re-establish it on
@@ -476,6 +484,19 @@ func (c *LocalController) recoverTimeline(ctx context.Context, pool rowQuerier) 
 // with its reason label.
 func (c *LocalController) recordedTimeline(ctx context.Context, pool rowQuerier, facts controlFacts, cached uint32) (uint32, string, error) {
 	if cached != 0 {
+		// The in-memory value was seen under an identity; a restore done while
+		// the agent keeps running (another cluster, or an older checkpoint) makes
+		// it a statement about a data directory that is gone. Drop it, as the
+		// persisted record is dropped for the same two reasons (validate).
+		c.mu.Lock()
+		seen := c.seenFacts
+		c.mu.Unlock()
+		if seen != nil && (seen.SystemID != facts.SystemID || facts.CheckpointLSN < seen.CheckpointLSN) {
+			c.mu.Lock()
+			c.lastTLI, c.seenFacts = 0, nil
+			c.mu.Unlock()
+			return 0, "cached-identity", fmt.Errorf("the cached timeline %d was seen on system identifier %s at checkpoint %d, this data directory is %s at %d: it was restored under a running agent", cached, seen.SystemID, seen.CheckpointLSN, facts.SystemID, facts.CheckpointLSN)
+		}
 		if err := facts.lowerBound(cached); err != nil {
 			return 0, "cached", err
 		}

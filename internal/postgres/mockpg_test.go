@@ -140,6 +140,10 @@ func answerQuery(be *pgproto3.Backend, sql string, answers []mockQuery) {
 			break
 		}
 	}
+	if a == nil && strings.Contains(sql, "current_setting('restore_command'") {
+		// The common case: no archive configured. A test that cares lists its own answer.
+		a = &mockQuery{colName: "coalesce", colOID: 25, value: ""}
+	}
 	if a == nil {
 		send(be, &pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601", Message: "weft-mock: no canned answer for query"})
 		send(be, &pgproto3.ReadyForQuery{TxStatus: 'I'})
