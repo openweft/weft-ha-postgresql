@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/openweft/weft-ha-postgresql/internal/config"
+	"github.com/openweft/weft-ha-postgresql/internal/postgres"
 )
 
 // The agent refuses, before it starts anything, an etcd session TTL that is not
@@ -65,5 +69,122 @@ func TestAgentDefaultTimingIsValid(t *testing.T) {
 	}
 	if err := config.ValidateTiming(ttl, interval); err != nil {
 		t.Fatalf("default --etcd-session-ttl %d with --reconcile-interval %s: %v", ttl, interval, err)
+	}
+}
+
+// timeline-override refuses, before touching anything, a call that does not
+// name the local server and a non-zero timeline; and a call it cannot carry
+// out (no member, unreachable server) fails without printing a success line.
+func TestTimelineOverrideRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no flags", []string{"timeline-override"}, "--postgres-uri"},
+		{"timeline 0", []string{"timeline-override", "--postgres-uri", "postgres://x@127.0.0.1:1/db", "--member", "m1", "--timeline", "0"}, "non-zero --timeline"},
+		{"no uri", []string{"timeline-override", "--member", "m1", "--timeline", "3"}, "--postgres-uri"},
+		{"no member", []string{"timeline-override", "--postgres-uri", "postgres://x@127.0.0.1:1/db", "--timeline", "3"}, "member"},
+		{"unreachable server", []string{"timeline-override", "--postgres-uri", "postgres://x@127.0.0.1:1/db?connect_timeout=1", "--member", "m1", "--timeline", "3"}, ""},
+		{"positional argument", []string{"timeline-override", "extra"}, "unknown command"},
+	} {
+		root := rootCmd()
+		var out, errb bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&errb)
+		root.SetArgs(tc.args)
+		err := root.ExecuteContext(context.Background())
+		if err == nil {
+			t.Errorf("%s: accepted", tc.name)
+			continue
+		}
+		if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %q, want it to mention %q", tc.name, err, tc.want)
+		}
+		if strings.Contains(out.String(), "recorded") {
+			t.Errorf("%s: printed a success line: %q", tc.name, out.String())
+		}
+	}
+}
+
+// The command is registered on the root, with its three flags.
+func TestTimelineOverrideIsRegistered(t *testing.T) {
+	c, _, err := rootCmd().Find([]string{"timeline-override"})
+	if err != nil || c.Name() != "timeline-override" {
+		t.Fatalf("not registered: %v", err)
+	}
+	for _, f := range []string{"postgres-uri", "member", "timeline"} {
+		if c.Flags().Lookup(f) == nil {
+			t.Errorf("flag --%s missing", f)
+		}
+	}
+}
+
+// A reconciler error is reported while the agent runs, and is the shutdown
+// itself once the context is cancelled.
+func TestRunResult(t *testing.T) {
+	boom := errors.New("boom")
+	if err := runResult(context.Background(), boom); !errors.Is(err, boom) {
+		t.Errorf("live context: %v; want the error", err)
+	}
+	if err := runResult(context.Background(), nil); err != nil {
+		t.Errorf("no error: %v", err)
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := runResult(cctx, boom); err != nil {
+		t.Errorf("cancelled context: %v; want nil", err)
+	}
+}
+
+// The election starts only after the role check passed.
+func TestStartElectionRunsOnlyAfterTheRoleCheck(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second) // a missing guard retries; it must not hang
+	defer stop()
+	ran := 0
+	run := func() error { ran++; return nil }
+	ok := func(context.Context) error { return nil }
+	if err := startElection(ctx, ok, time.Millisecond, log, run); err != nil || ran != 1 {
+		t.Fatalf("healthy role: err=%v ran=%d; want nil, 1", err, ran)
+	}
+	want := errors.New("boom")
+	if err := startElection(ctx, ok, time.Millisecond, log, func() error { return want }); !errors.Is(err, want) {
+		t.Errorf("run error not returned: %v", err)
+	}
+	refused := func(context.Context) error { return fmt.Errorf("%w: no", postgres.ErrPrivileges) }
+	ran = 0
+	if err := startElection(ctx, refused, time.Millisecond, log, run); err == nil || ran != 0 {
+		t.Errorf("refused role: err=%v ran=%d; want an error and no run", err, ran)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := startElection(cctx, ok, time.Millisecond, log, run); err != nil || ran != 0 {
+		t.Errorf("cancelled: err=%v ran=%d; want nil and no run", err, ran)
+	}
+}
+
+// A refused role ends the start with an error; a cancelled context is a normal
+// shutdown; a healthy role passes.
+func TestRequirePrivileges(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second) // a missing guard retries; it must not hang
+	defer stop()
+	if err := requirePrivileges(ctx, func(context.Context) error { return nil }, time.Millisecond, log); err != nil {
+		t.Errorf("healthy role: %v", err)
+	}
+	refused := fmt.Errorf("%w: no pg_monitor", postgres.ErrPrivileges)
+	err := requirePrivileges(ctx, func(context.Context) error { return refused }, time.Millisecond, log)
+	if err == nil || !errors.Is(err, postgres.ErrPrivileges) || !strings.Contains(err.Error(), "cannot take part in the election") {
+		t.Errorf("refused role: %v; want a wrapped ErrPrivileges", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := requirePrivileges(cctx, func(context.Context) error { return errors.New("down") }, time.Millisecond, log); err != nil {
+		t.Errorf("cancelled while waiting: %v; want nil (normal shutdown)", err)
+	}
+	// Cancelled AND refused: still a refusal only if the context is alive.
+	if err := requirePrivileges(cctx, func(context.Context) error { return refused }, time.Millisecond, log); err != nil {
+		t.Errorf("cancelled context with a refusal: %v; want nil", err)
 	}
 }

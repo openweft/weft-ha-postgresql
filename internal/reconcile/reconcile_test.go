@@ -463,7 +463,8 @@ func TestStepNoLeader_DefersOnEqualLSNLexTieBreak(t *testing.T) {
 }
 
 func TestStepNoLeader_SingleNodeClusterPromotesItself(t *testing.T) {
-	pg := &fakePG{role: postgres.RoleReplica}
+	// A node that cannot vouch for a position (LSN 0) never promotes, even alone.
+	pg := &fakePG{role: postgres.RoleReplica, lsn: 100}
 	store := &fakeDCS{
 		members: []dcs.Member{{Name: "only"}},
 	}

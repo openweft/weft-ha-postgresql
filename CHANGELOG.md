@@ -17,12 +17,29 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `pg_last_wal_receive_lsn()` is not NULL or the startup process waits in
   `RecoveryRetrieveRetryInterval` (`pg_stat_activity`, `backend_type = 'startup'`).
   The agent's role needs superuser or `pg_read_all_stats` to see that wait event;
-  without it the standby refuses (safe, not live).
-- The timeline no longer falls back to `pg_control_checkpoint()`, which can be
-  older than the replayed timeline. SQL exposes no exact replay timeline, so a
-  standby with no running receiver announces the last timeline it received in
-  this agent's lifetime, else 0 (refusal). Cost: a cold-started standby cannot be
-  promoted before it has received once.
+  without it the agent now refuses to start (see Changed).
+- The timeline no longer falls back to `pg_control_checkpoint()` alone, which can
+  be older than the replayed timeline. A standby with no running receiver
+  announces the timeline persisted in `<data_directory>.weft-timeline.json`
+  (written on every receiver or primary announcement, atomic and fsynced, bound
+  to `system_identifier` and the checkpoint location, deleted by `Demote`), so a
+  cluster whose members all restart at once elects one without a human. When the
+  file is absent, unreadable or refused, the node announces the `pg_control`
+  floor, `max(checkpoint timeline, min_recovery_end_timeline)`: it can
+  under-state the timeline, never over-state it.
+- A standby whose own LSN or timeline cannot be read after fencing no longer
+  promotes on its pre-fence values, and `isMostAdvanced` refuses own LSN 0.
+
+### Changed
+
+- The agent's PostgreSQL role must be able to read `pg_read_all_stats` (or be a
+  superuser), `pg_control_*`, `pg_ls_waldir()` and `data_directory`; grant
+  `pg_monitor`. The agent exits at startup with an explanation otherwise, instead
+  of running with an election that cannot work.
+- New metrics: `wal_gate_closed`, `timeline_refusals_total{reason}`.
+- Not changed: a member whose timeline differs from the sync key's still refuses
+  the promotion; admitting a member on an ancestor timeline needs the timeline
+  lineage and is not part of this release.
 
 ## [v0.6.1] — 2026-12-05
 

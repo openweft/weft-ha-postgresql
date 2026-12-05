@@ -149,9 +149,33 @@ so a hostile member name cannot alter the list.
   slowly is not outvoted. A standby still replaying its local WAL (cold start)
   announces 0, a refusal, until it has received WAL or its startup process waits
   in `RecoveryRetrieveRetryInterval`; reading that wait event needs superuser or
-  `pg_read_all_stats`. With no running receiver the timeline is the last one
-  received by this agent, else 0: a cold-started standby is not promotable until
-  it has received once.
+  `pg_read_all_stats`. The agent REFUSES TO START when its role cannot read what
+  the election needs (`pg_read_all_stats` or superuser, `pg_control_*`,
+  `pg_ls_waldir`, `data_directory`): without them the receiver columns are NULL
+  and failover would stall silently. Grant `pg_monitor` (which includes
+  `pg_read_all_stats` and `pg_read_all_settings`).
+  The timeline of a standby with a running receiver is the receiver's. With no
+  receiver (a full-cluster cold start) it is the timeline this agent persisted
+  when it last announced one from a receiver or as a primary, in
+  `<data_directory>.weft-timeline.json` (Go option `WithTimelineFile` overrides the path),
+  written atomically and fsynced. The file is bound to `pg_control`'s
+  `system_identifier` and checkpoint location and is refused if the cluster
+  differs, the checkpoint went back, or the value is below the checkpoint
+  timeline, `min_recovery_end_timeline` or a timeline named in `pg_wal`. A
+  refusal falls back to the `pg_control` floor, `max(checkpoint timeline,
+  min_recovery_end_timeline)`, which can under-state the timeline and never
+  over-state it (pg_wal names are not used: a `.history` file can name a
+  timeline the node never followed); 0 when `pg_control` proves none. Refusals
+  are logged and counted in `timeline_refusals_total{reason}`; the WAL gate
+  closing and opening is logged and exported as `wal_gate_closed`. `Demote`
+  deletes the file; an image that re-clones or rewinds the data directory MUST
+  delete it too. A member whose timeline is not the sync key's is still refused
+  (an ancestor timeline cannot be told from a divergent one without the
+  timeline lineage). The WAL gate's third arm (the startup process waiting in
+  `RecoveryRetrieveRetryInterval`) can flap while a slow `restore_command` runs
+  (`xlogrecovery.c`), which only delays the announcement. A receive LSN stays
+  non-NULL after the walreceiver dies; a node that forked off while its receiver
+  was down is out of scope here.
 - **Durable sync set.** The members Postgres may be waiting on are kept in the
   etcd key `/weft-ha-postgresql/<cluster>/sync` (`{leader, members, pending}`,
   written by compare-and-swap on the key's revision). Growing the set writes the

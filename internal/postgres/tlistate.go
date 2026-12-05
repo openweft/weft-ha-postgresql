@@ -1,0 +1,563 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/openweft/weft-ha-postgresql/internal/metrics"
+)
+
+// The persisted timeline.
+//
+// SQL exposes no exact REPLAY timeline of a standby (see Timeline), and a
+// standby that has no walreceiver (a full-cluster cold start, one agent restart
+// during a failover) has nothing to read it from: without a persisted value
+// every member would announce 0, keyedGate and isMostAdvanced would refuse them
+// all, and nobody would be promoted. So the agent writes the timeline it
+// announces to a file beside the data directory and reads it back only when
+// the file can be shown to describe THIS data directory's lineage.
+//
+// The announced timeline is EXACT or it is 0 ("not fresh"). A value that is too
+// HIGH lets the node win an election for WAL it does not hold; one that is too
+// LOW is just as unsafe, because the election ranks by (timeline, LSN): a node
+// really ahead on timeline T that announces T-1 loses to a peer on T that holds
+// less, and the acknowledged commits between them are rewound away. So no path
+// here ever derives a timeline from pg_control or pg_wal to rank with (they are
+// lower bounds only: they refuse a file, they never replace it). Every refusal
+// announces 0, which the reconciler treats as "not heard from": the election
+// WAITS for the member, it does not exclude it. The file can be wrong after a
+// restore, a pg_rewind or a re-clone, so it is bound to the cluster and checked
+// against pg_control before it is trusted.
+
+// tliStateVersion is the file format version; an unknown one is refused.
+const tliStateVersion = 1
+
+// tliStateMaxBytes bounds what is read back: the file holds four short fields.
+const tliStateMaxBytes = 4096
+
+// tliRecord is the persisted announcement.
+//
+// CheckpointLSN is the pg_control checkpoint location when the timeline was
+// first recorded. A checkpoint location only grows along one lineage, so a
+// current one BELOW it means the data directory went back in time (restored
+// from an older backup, rewound): the file then describes a lineage this
+// directory no longer holds and is refused.
+type tliRecord struct {
+	Version       int    `json:"version"`
+	SystemID      string `json:"system_identifier"`
+	CheckpointLSN uint64 `json:"checkpoint_lsn"`
+	Timeline      uint32 `json:"timeline"`
+}
+
+// controlFacts is what pg_control and pg_wal say about this data directory.
+type controlFacts struct {
+	SystemID       string   // pg_control_system().system_identifier
+	CheckpointLSN  uint64   // pg_control_checkpoint().checkpoint_lsn
+	CheckpointTLI  uint32   // pg_control_checkpoint().timeline_id: a lower bound
+	MinRecoveryTLI uint32   // pg_control_recovery().min_recovery_end_timeline: a lower bound
+	WaldirMaxTLI   uint32   // highest timeline named by a file in pg_wal (segments, .history, .partial)
+	Lineage        *lineage // nil unless readFacts could prove where WaldirMaxTLI's history left each parent
+}
+
+// lineage is what the history file of the highest timeline M in pg_wal says
+// about the member's own timeline T below it. A standby catching up after a
+// failover holds M.history (the walreceiver fetches every history file up to the
+// primary's timeline, walreceiver.c in REL_17_STABLE, around :447-457 and
+// :837-868) yet still streams on T, the timeline of its own read position
+// (xlogrecovery.c around :3874). Such a member is on T exactly while its end of
+// WAL is at or before the switch point S that M.history records for T as a
+// parent; past S it holds WAL of a later timeline and T is too low.
+type lineage struct {
+	Switch map[uint32]uint64 // parent timeline -> its switch point, from M.history
+	End    uint64            // the member's end of WAL: max(received, replayed); 0 if unknown
+}
+
+// admits reports whether a member on tli has not crossed tli's switch point.
+// An unknown end of WAL, an unknown parent or no lineage at all admit nothing.
+func (l *lineage) admits(tli uint32) bool {
+	if l == nil || l.End == 0 {
+		return false
+	}
+	s, ok := l.Switch[tli]
+	return ok && l.End <= s
+}
+
+// historyEntry is one parsed line of a timeline history file.
+type historyEntry struct {
+	TLI    uint32 // the parent timeline
+	Switch uint64 // where the child left it
+}
+
+// historyMaxBytes bounds what is read of a history file: one short line per
+// ancestor.
+const historyMaxBytes = 1 << 20
+
+// parseHistory reads a timeline history file the way readTimeLineHistory does
+// (REL_17_STABLE src/backend/access/transam/timeline.c): leading whitespace is
+// skipped, blank lines and lines starting with '#' are ignored, every other line
+// is "%u\t%X/%X" (parent timeline, switch point; the rest is the free-text
+// reason), parent timelines must strictly increase, and all of them must be
+// below the child timeline whose file this is. Anything else is refused.
+func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
+	var out []historyEntry
+	var last uint32
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimLeft(line, " \t\r\v\f")
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		var tli, hi, lo uint32
+		// Scanf's "\t" matches any run of white space, as sscanf's does.
+		if n, _ := fmt.Sscanf(line, "%d\t%x/%x", &tli, &hi, &lo); n != 3 {
+			return nil, fmt.Errorf("syntax error in history file: %q", line)
+		}
+		if len(out) > 0 && tli <= last {
+			return nil, fmt.Errorf("invalid data in history file: timeline IDs must be in increasing sequence (%q)", line)
+		}
+		last = tli
+		out = append(out, historyEntry{TLI: tli, Switch: uint64(hi)<<32 | uint64(lo)})
+	}
+	if len(out) > 0 && child <= last {
+		return nil, fmt.Errorf("invalid data in history file: timeline IDs must be less than child timeline's ID %d", child)
+	}
+	return out, nil
+}
+
+// endOfWALQuery is the member's end of WAL as a plain integer: the greater of
+// the last received and the last replayed position (GREATEST ignores a NULL).
+const endOfWALQuery = `/* weft-end-of-wal */ SELECT COALESCE(pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0'::pg_lsn)::numeric(40,0)::text, '0')`
+
+// readLineage reads <dd>/pg_wal/<M>.history and the member's end of WAL.
+func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32) (*lineage, error) {
+	f, err := os.Open(filepath.Join(dd, "pg_wal", fmt.Sprintf("%08X.history", m)))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, historyMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read history of timeline %d: %w", m, err)
+	}
+	if len(data) > historyMaxBytes {
+		return nil, fmt.Errorf("history of timeline %d is larger than %d bytes", m, historyMaxBytes)
+	}
+	entries, err := parseHistory(data, m)
+	if err != nil {
+		return nil, err
+	}
+	var row string
+	if err := pool.QueryRow(ctx, endOfWALQuery).Scan(&row); err != nil {
+		return nil, fmt.Errorf("read end of WAL: %w", err)
+	}
+	end, err := strconv.ParseUint(row, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("end of WAL %q: %w", row, err)
+	}
+	l := &lineage{Switch: make(map[uint32]uint64, len(entries)), End: end}
+	for _, e := range entries {
+		l.Switch[e.TLI] = e.Switch
+	}
+	return l, nil
+}
+
+// controlQuery returns the five facts as one space-separated text row. The
+// timeline of a WAL file is the first 8 hex digits of its name, for a segment
+// (24 hex digits) and for a history file (8 hex digits, then ".history").
+// pg_ls_waldir lists every regular file of pg_wal (genfile.c, pg_ls_waldir ->
+// pg_ls_dir_files(XLOGDIR) with no name filter), so a .history file counts.
+const controlQuery = `SELECT
+	(SELECT system_identifier::text FROM pg_control_system()) || ' ' ||
+	(SELECT pg_wal_lsn_diff(checkpoint_lsn, '0/0'::pg_lsn)::numeric(40,0)::text FROM pg_control_checkpoint()) || ' ' ||
+	(SELECT timeline_id::text FROM pg_control_checkpoint()) || ' ' ||
+	(SELECT min_recovery_end_timeline::text FROM pg_control_recovery()) || ' ' ||
+	COALESCE((SELECT max(('x' || substr(name, 1, 8))::bit(32)::bigint) FROM pg_ls_waldir()
+		WHERE name ~ '^[0-9A-F]{24}' OR name ~ '^[0-9A-F]{8}[.]history$'), 0)::text`
+
+func readControl(ctx context.Context, pool rowQuerier) (controlFacts, error) {
+	var row string
+	if err := pool.QueryRow(ctx, controlQuery).Scan(&row); err != nil {
+		return controlFacts{}, fmt.Errorf("read pg_control: %w", err)
+	}
+	return parseControl(row)
+}
+
+func parseControl(row string) (controlFacts, error) {
+	f := strings.Fields(row)
+	if len(f) != 5 {
+		return controlFacts{}, fmt.Errorf("pg_control facts: unexpected answer %q", row)
+	}
+	var out controlFacts
+	var err error
+	out.SystemID = f[0]
+	if _, err = strconv.ParseUint(out.SystemID, 10, 64); err != nil {
+		return controlFacts{}, fmt.Errorf("pg_control facts: system identifier: %w", err)
+	}
+	if out.CheckpointLSN, err = strconv.ParseUint(f[1], 10, 64); err != nil {
+		return controlFacts{}, fmt.Errorf("pg_control facts: checkpoint lsn: %w", err)
+	}
+	for i, dst := range []*uint32{&out.CheckpointTLI, &out.MinRecoveryTLI, &out.WaldirMaxTLI} {
+		v, err := strconv.ParseUint(f[2+i], 10, 32)
+		if err != nil {
+			return controlFacts{}, fmt.Errorf("pg_control facts: timeline %d: %w", i, err)
+		}
+		*dst = uint32(v)
+	}
+	return out, nil
+}
+
+// lowerBound refuses a timeline the node's own files prove too low: below the
+// checkpoint's or the minimum recovery end timeline (pg_control lower bounds,
+// not exact values), or below a timeline some file in pg_wal already names (the
+// node received or replayed WAL of that timeline after the value was recorded).
+func (f controlFacts) lowerBound(tli uint32) error {
+	switch {
+	case tli == 0:
+		return errors.New("timeline 0")
+	case tli < f.CheckpointTLI:
+		return fmt.Errorf("timeline %d is below the checkpoint timeline %d", tli, f.CheckpointTLI)
+	case tli < f.MinRecoveryTLI:
+		return fmt.Errorf("timeline %d is below min_recovery_end_timeline %d", tli, f.MinRecoveryTLI)
+	case tli < f.WaldirMaxTLI && !f.Lineage.admits(tli):
+		return fmt.Errorf("timeline %d is below a timeline named in pg_wal (%d)", tli, f.WaldirMaxTLI)
+	}
+	return nil
+}
+
+// validate checks a persisted record against the facts: same format, same
+// cluster, a checkpoint that has not gone back, and the lower bounds.
+func (r tliRecord) validate(f controlFacts) error {
+	switch {
+	case r.Version != tliStateVersion:
+		return fmt.Errorf("unknown file version %d", r.Version)
+	case r.SystemID != f.SystemID:
+		return fmt.Errorf("system identifier %s is not this cluster's %s", r.SystemID, f.SystemID)
+	case f.CheckpointLSN < r.CheckpointLSN:
+		return fmt.Errorf("checkpoint %d is behind the recorded %d: the data directory went back in time", f.CheckpointLSN, r.CheckpointLSN)
+	}
+	return f.lowerBound(r.Timeline)
+}
+
+// writeTLIFile replaces path atomically and durably: a temporary file in the
+// same directory is written and fsynced, renamed over path, and the directory is
+// fsynced, so after a power loss the file is the old content or the new, never
+// a prefix.
+func writeTLIFile(path string, r tliRecord) error {
+	dir := filepath.Dir(path)
+	var (
+		data []byte
+		tmp  *os.File
+	)
+	// One loop, one guard: the first failing step ends the write, and the
+	// temporary file is removed whenever it was created.
+	steps := []func() (err error){
+		func() (err error) { data, err = json.Marshal(r); return },
+		func() (err error) { tmp, err = os.CreateTemp(dir, filepath.Base(path)+".tmp*"); return },
+		func() error { _, err := tmp.Write(data); return err },
+		func() error { return tmp.Sync() },
+		func() error { return tmp.Close() },
+		func() error { return os.Rename(tmp.Name(), path) },
+		func() error { return syncDir(dir) },
+	}
+	for _, step := range steps {
+		if err := step(); err != nil {
+			if tmp != nil { // after the rename the name no longer exists: the removal is a no-op
+				_ = tmp.Close()
+				_ = os.Remove(tmp.Name())
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// syncDir makes the directory entries durable. The error of a missing
+// directory is the Open error itself (errors.Is os.ErrNotExist).
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err == nil {
+		err = d.Sync()
+		_ = d.Close()
+	}
+	return err
+}
+
+// readTLIFile reads at most tliStateMaxBytes; a missing file is os.ErrNotExist.
+func readTLIFile(path string) (tliRecord, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return tliRecord{}, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, tliStateMaxBytes+1))
+	if err != nil {
+		return tliRecord{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	if len(data) > tliStateMaxBytes {
+		return tliRecord{}, errors.New("file too large")
+	}
+	var r tliRecord
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return tliRecord{}, err
+	}
+	return r, nil
+}
+
+// removeTLIFile deletes the file and makes the deletion durable.
+func removeTLIFile(path string) error {
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// WithTimelineFile sets where the timeline is persisted. The default is
+// <data_directory>.weft-timeline.json, next to the data directory (read from
+// SHOW data_directory, which needs superuser or pg_read_all_settings). An empty
+// path keeps the default.
+func WithTimelineFile(path string) Option {
+	return func(c *LocalController) { c.tliPath = path }
+}
+
+// timelinePath resolves the file, once.
+func (c *LocalController) timelinePath(ctx context.Context, pool rowQuerier) (string, error) {
+	c.mu.Lock()
+	p := c.tliPath
+	c.mu.Unlock()
+	if p != "" {
+		return p, nil
+	}
+	dd, err := dataDir(ctx, pool)
+	if err != nil {
+		return "", err
+	}
+	p = dd + ".weft-timeline.json"
+	c.mu.Lock()
+	c.tliPath = p
+	c.mu.Unlock()
+	return p, nil
+}
+
+// dataDir reads the server's data_directory (superuser or pg_read_all_settings).
+func dataDir(ctx context.Context, pool rowQuerier) (string, error) {
+	var dd string
+	if err := pool.QueryRow(ctx, `SELECT current_setting('data_directory')`).Scan(&dd); err != nil {
+		return "", fmt.Errorf("read data_directory: %w", err)
+	}
+	dd = filepath.Clean(dd)
+	if !filepath.IsAbs(dd) || dd == string(filepath.Separator) {
+		return "", fmt.Errorf("data_directory %q is not usable", dd)
+	}
+	return dd, nil
+}
+
+// readFacts is readControl plus, when pg_wal names a timeline above the
+// checkpoint's, the lineage proof that lets a member that has not crossed the
+// switch point keep its own timeline (see lineage). A lineage that cannot be
+// read is not an error: without it the member stays refused, as before.
+func (c *LocalController) readFacts(ctx context.Context, pool rowQuerier) (controlFacts, error) {
+	f, err := readControl(ctx, pool)
+	if err != nil || f.WaldirMaxTLI <= f.CheckpointTLI {
+		return f, err
+	}
+	dd, derr := dataDir(ctx, pool)
+	if derr == nil {
+		var l *lineage
+		if l, derr = readLineage(ctx, pool, dd, f.WaldirMaxTLI); derr == nil {
+			f.Lineage = l
+		}
+	}
+	if derr != nil {
+		c.log.Debug("no lineage proof for the higher timeline in pg_wal: the recorded timeline stays refused", "pg_wal_timeline", f.WaldirMaxTLI, "err", derr)
+	}
+	return f, nil
+}
+
+// persistTimeline records tli, which the node is announcing now from a receiver
+// or as a primary. It writes only when the value changed since the last write of
+// this process, and never fails the announcement: without the file only the
+// cold-start liveness is lost, and that is logged.
+func (c *LocalController) persistTimeline(ctx context.Context, pool rowQuerier, tli uint32) {
+	if tli == 0 {
+		return
+	}
+	c.mu.Lock()
+	written := c.persistedTLI == tli
+	c.mu.Unlock()
+	path, err := c.timelinePath(ctx, pool)
+	var f controlFacts
+	if err == nil {
+		f, err = c.readFacts(ctx, pool)
+	}
+	if err == nil && written {
+		// Written by this process, but the file may since have been lost, torn
+		// by a crash between write and fsync, or refused: re-establish it on
+		// the next period instead of waiting for the next timeline switch.
+		rec, rerr := readTLIFile(path)
+		if rerr == nil && rec.Timeline == tli && rec.validate(f) == nil {
+			return
+		}
+		if rerr == nil {
+			rerr = rec.validate(f)
+		}
+		if rerr != nil {
+			c.noteRefusal("rewritten", fmt.Errorf("record for timeline %d lost or refused while streaming: %w", tli, rerr))
+		} else {
+			c.noteRefusal("rewritten", fmt.Errorf("record names timeline %d, the receiver is on %d", rec.Timeline, tli))
+		}
+	}
+	if err == nil {
+		err = writeTLIFile(path, tliRecord{Version: tliStateVersion, SystemID: f.SystemID, CheckpointLSN: f.CheckpointLSN, Timeline: tli})
+	}
+	if err != nil {
+		c.log.Warn("cannot persist the announced timeline: a cold start of this node will announce timeline 0 until it receives WAL", "timeline", tli, "err", err)
+		return
+	}
+	c.mu.Lock()
+	c.persistedTLI = tli
+	c.mu.Unlock()
+}
+
+// recoverTimeline answers for a standby without a receiver whose WAL gate is
+// open: the timeline this process last saw, else the persisted one, either only
+// if the node's own files do not contradict it. 0 means unknown.
+func (c *LocalController) recoverTimeline(ctx context.Context, pool rowQuerier) (uint32, error) {
+	facts, err := c.readFacts(ctx, pool)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	cached := c.lastTLI
+	c.mu.Unlock()
+	tli, reason, refusal := c.recordedTimeline(ctx, pool, facts, cached)
+	if refusal == nil {
+		return tli, nil
+	}
+	c.noteRefusal(reason, refusal)
+	// Second exact source, used ONLY because the recorded value is absent or
+	// refused. Nothing derived from pg_control or pg_wal can stand in for it.
+	if exact, ok := c.replayedTimeline(ctx, pool, facts); ok {
+		c.persistTimeline(ctx, pool, exact)
+		return exact, nil
+	}
+	return 0, nil
+}
+
+// recordedTimeline is the in-memory value, else the persisted one, accepted only
+// when the node's own files do not contradict it. A non-nil error is a refusal,
+// with its reason label.
+func (c *LocalController) recordedTimeline(ctx context.Context, pool rowQuerier, facts controlFacts, cached uint32) (uint32, string, error) {
+	if cached != 0 {
+		if err := facts.lowerBound(cached); err != nil {
+			return 0, "cached", err
+		}
+		return cached, "", nil
+	}
+	path, err := c.timelinePath(ctx, pool)
+	if err != nil {
+		return 0, "no-path", err
+	}
+	rec, err := readTLIFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return 0, "unreadable", err
+		}
+		return 0, "absent", err
+	}
+	if err := rec.validate(facts); err != nil {
+		return 0, "mismatch", err
+	}
+	return rec.Timeline, "", nil
+}
+
+// replayedTimeline reads pg_stat_recovery.last_replayed_tli, the timeline of the
+// last record the startup process replayed, where the server has the view
+// (to_regclass answers NULL where it does not: it is in PostgreSQL 20devel, not
+// in 17). It is exact, but still checked against the lower bounds. ok is false
+// when the view is absent, empty, unreadable or contradicted.
+func (c *LocalController) replayedTimeline(ctx context.Context, pool rowQuerier, facts controlFacts) (uint32, bool) {
+	var ans string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(to_regclass('pg_catalog.pg_stat_recovery')::text, '')`).Scan(&ans); err != nil || ans == "" {
+		return 0, false
+	}
+	var row string
+	scanErr := pool.QueryRow(ctx, `SELECT COALESCE((SELECT last_replayed_tli::text FROM pg_catalog.pg_stat_recovery), '')`).Scan(&row)
+	v, parseErr := strconv.ParseUint(row, 10, 32)
+	if scanErr != nil || parseErr != nil || facts.lowerBound(uint32(v)) != nil {
+		return 0, false
+	}
+	c.log.Info("announcing the timeline from pg_stat_recovery.last_replayed_tli: the persisted one is absent or refused", "timeline", v)
+	return uint32(v), true
+}
+
+// noteRefusal counts a refusal of the recorded timeline and logs it, with its
+// reason, when the reason changes. The member then announces 0 (not fresh): the
+// election waits for it.
+func (c *LocalController) noteRefusal(reason string, err error) {
+	metrics.TimelineRefusals.WithLabelValues(reason).Inc()
+	// Every refusal is logged: a member that is not fresh blocks the decision,
+	// and an operator must see each period it stays so.
+	c.log.Warn("recorded timeline refused: not fresh unless its receiver is streaming, so no election proceeds without this member until it streams or an operator runs timeline-override", "reason", reason, "err", err)
+}
+
+// OverrideTimeline is the documented operator override for a member whose
+// recorded timeline is lost or refused and that has no receiver: it records tli,
+// which the operator asserts is the exact replay timeline of this member, bound
+// to the cluster and the current checkpoint like any other record. It is logged
+// at WARN naming the member. Values below pg_control's lower bounds are refused.
+func OverrideTimeline(ctx context.Context, uri, member string, tli uint32, log *slog.Logger) error {
+	if member == "" {
+		return errors.New("timeline override: --member is required")
+	}
+	c := NewLocalController(uri, log)
+	defer c.Close()
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	facts, err := c.readFacts(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if err := facts.lowerBound(tli); err != nil {
+		return fmt.Errorf("timeline override refused: %w", err)
+	}
+	path, err := c.timelinePath(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if err := writeTLIFile(path, tliRecord{Version: tliStateVersion, SystemID: facts.SystemID, CheckpointLSN: facts.CheckpointLSN, Timeline: tli}); err != nil {
+		return fmt.Errorf("timeline override: %w", err)
+	}
+	log.Warn("OPERATOR OVERRIDE: persisted timeline set by hand", "member", member, "timeline", tli, "system_identifier", facts.SystemID, "file", path)
+	return nil
+}
+
+// forgetTimeline clears what is remembered about the timeline, in memory and on
+// disk: after Demote the node is going to follow another lineage, and after a
+// rewind or a re-clone the file describes one it no longer holds.
+func (c *LocalController) forgetTimeline(ctx context.Context, pool rowQuerier) {
+	c.mu.Lock()
+	c.lastTLI = 0
+	c.persistedTLI = 0
+	c.mu.Unlock()
+	path, err := c.timelinePath(ctx, pool)
+	if err == nil {
+		err = removeTLIFile(path)
+	}
+	if err != nil {
+		c.log.Warn("cannot clear the persisted timeline", "err", err)
+	}
+}

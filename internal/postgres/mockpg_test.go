@@ -26,6 +26,8 @@ type mockQuery struct {
 	colOID   uint32 // pg type OID (16=bool, 20=int8); pgx picks the decoder from it
 	value    string
 	queryErr string
+	// queryCode is the SQLSTATE of the error (default XX000).
+	queryCode string
 }
 
 // startMockPostgres runs an in-process, pure-Go Postgres-wire server (no initdb,
@@ -145,7 +147,11 @@ func answerQuery(be *pgproto3.Backend, sql string, answers []mockQuery) {
 		return
 	}
 	if a.queryErr != "" {
-		send(be, &pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: a.queryErr})
+		code := a.queryCode
+		if code == "" {
+			code = "XX000"
+		}
+		send(be, &pgproto3.ErrorResponse{Severity: "ERROR", Code: code, Message: a.queryErr})
 		send(be, &pgproto3.ReadyForQuery{TxStatus: 'I'})
 		_ = be.Flush()
 		return

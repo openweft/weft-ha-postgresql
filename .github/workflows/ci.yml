@@ -23,6 +23,24 @@ jobs:
       - run: go vet ./...
       - run: go test ./... -race
 
+  # Real-PostgreSQL full-cluster cold start (build tag pgintegration). The
+  # runner is a non-root user, which initdb requires.
+  pgintegration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: true
+      - name: install PostgreSQL 16
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - run: go vet -tags pgintegration ./internal/postgres
+      - run: go test -tags pgintegration -run 'TestPG_' -count=1 -v -timeout 15m ./internal/postgres
+
   build:
     runs-on: ubuntu-latest
     needs: test

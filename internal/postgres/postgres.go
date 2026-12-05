@@ -11,9 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/openweft/weft-ha-postgresql/internal/metrics"
@@ -98,6 +100,10 @@ type LocalController struct {
 	pool        *pgxpool.Pool
 	lastSetting *string // last synchronous_standby_names written; logs fire on change only
 	lastTLI     uint32  // last timeline seen from a running receiver or a primary's WAL position
+
+	tliPath      string // persisted-timeline file (see tlistate.go); "" until resolved
+	persistedTLI uint32 // timeline this process last wrote to it
+	gateClosed   bool   // last gate state logged, so each transition is logged once
 }
 
 // AllowAsyncFallback reports whether WithAllowAsyncFallback was set.
@@ -210,6 +216,7 @@ func (c *LocalController) FlushLSN(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	c.noteGate(ended)
 	if !ended {
 		return 0, nil
 	}
@@ -255,6 +262,29 @@ const walEndedQuery = `SELECT CASE
 		WHERE backend_type = 'startup' AND wait_event = 'RecoveryRetrieveRetryInterval') THEN 't'
 	ELSE 'f' END`
 
+// noteGate gives the closed-gate state its own log line (on each transition) and
+// metric. The gate can also read false when the role lacks pg_read_all_stats
+// (wait_event is hidden); CheckPrivileges refuses that at startup.
+func (c *LocalController) noteGate(ended bool) {
+	c.mu.Lock()
+	changed := c.gateClosed == ended // gateClosed is the previous state: closed == !ended
+	c.gateClosed = !ended
+	c.mu.Unlock()
+	if ended {
+		metrics.WALGateClosed.Set(0)
+	} else {
+		metrics.WALGateClosed.Set(1)
+	}
+	if !changed {
+		return
+	}
+	if ended {
+		c.log.Info("WAL gate open: this standby has reached the end of the WAL it holds and announces its position")
+	} else {
+		c.log.Warn("WAL gate closed: this standby is still replaying local WAL (or cannot read the startup process's wait event); announcing LSN 0, not electable yet")
+	}
+}
+
 type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
@@ -267,6 +297,70 @@ func walEnded(ctx context.Context, pool rowQuerier) (bool, error) {
 	return ans == "t", nil
 }
 
+// ErrPrivileges marks an answer that is final: the agent's role lacks what the
+// election needs. A connection error is not one (Postgres may still be starting).
+var ErrPrivileges = errors.New("insufficient privileges")
+
+const statsRoleQuery = `SELECT CASE WHEN pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') ` +
+	`OR COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false) THEN 't' ELSE 'f' END`
+
+// CheckPrivileges verifies, before the first election, that the agent's role can
+// read what the election is built on, instead of letting a node silently stay
+// unpromotable. Without pg_read_all_stats (or superuser) the receiver columns of
+// pg_stat_wal_receiver are NULL for a role that does not own the walreceiver
+// (walreceiver.c, pg_stat_get_wal_receiver: nulls unless has_privs_of_role(
+// GetUserId(), ROLE_PG_READ_ALL_STATS)), so a standby would announce LSN 0 and
+// timeline 0 forever; the control query needs pg_control_* and pg_ls_waldir (the
+// pg_monitor role grants the last), and the data directory path needs
+// pg_read_all_settings. Each is exercised by running it, not inferred from role
+// names. A failure that is a refusal wraps ErrPrivileges.
+func (c *LocalController) CheckPrivileges(ctx context.Context) error {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	var ans string
+	if err := pool.QueryRow(ctx, statsRoleQuery).Scan(&ans); err != nil {
+		return privErr("read role membership", err)
+	}
+	if ans != "t" {
+		return fmt.Errorf("%w: the role needs pg_read_all_stats (or superuser): without it pg_stat_wal_receiver hides the receive position and a standby is never promotable (GRANT pg_monitor TO <role>)", ErrPrivileges)
+	}
+	if _, err := readControl(ctx, pool); err != nil {
+		return privErr("pg_control_*/pg_ls_waldir (GRANT pg_monitor TO <role>)", err)
+	}
+	if _, err := c.timelinePath(ctx, pool); err != nil {
+		return privErr("data_directory (GRANT pg_read_all_settings TO <role>, or set a timeline file path)", err)
+	}
+	return nil
+}
+
+func privErr(what string, err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "42501" {
+		return fmt.Errorf("%w: %s: %v", ErrPrivileges, what, err)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// WaitPrivileges runs CheckPrivileges until it answers: a refusal is returned at
+// once, any other error (Postgres still starting) is retried every interval
+// until ctx ends.
+func WaitPrivileges(ctx context.Context, check func(context.Context) error, interval time.Duration, log *slog.Logger) error {
+	for {
+		err := check(ctx)
+		if err == nil || errors.Is(err, ErrPrivileges) {
+			return err
+		}
+		log.Warn("waiting for postgres to verify the agent's privileges", "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
 // Timeline returns the CURRENT WAL timeline of this server, announced next to
 // FlushLSN because byte positions on different timelines are not comparable.
 //   - A primary: the first 8 hex digits of pg_walfile_name(pg_current_wal_lsn()),
@@ -274,19 +368,25 @@ func walEnded(ctx context.Context, pool rowQuerier) (bool, error) {
 //     docs, continuous-archiving 25.3.6, "timelines"; functions-admin 9.28.3 for
 //     the two functions). pg_control_checkpoint() is NOT used here: it still
 //     names the old timeline after a promotion until the next checkpoint.
-//   - A standby with a running receiver: pg_stat_wal_receiver.received_tli
+//   - A standby whose receiver is 'streaming': pg_stat_wal_receiver.received_tli
 //     ("Timeline number of last write-ahead log location received and flushed
 //     to disk", monitoring-stats, Table 27.16).
-//   - A standby without one: the last timeline received here, if the WAL gate
-//     (walEnded) is open; else 0. SQL exposes no exact REPLAY timeline:
-//     pg_last_wal_replay_lsn() calls GetXLogReplayRecPtr(NULL), dropping the
-//     TLI (xlogfuncs.c:391), and pg_control_recovery() returns only
-//     min_recovery_end_timeline (pg_proc.dat:12458-12462). The checkpoint
-//     timeline (pg_control_checkpoint) can be older than the replayed one, so
-//     it is no longer used: refusing costs liveness (a cold-started standby
-//     whose receiver never ran in this agent's lifetime cannot be promoted
-//     until it receives once), guessing costs RPO 0.
+//   - A standby without one: if the WAL gate (walEnded) is open, the last
+//     timeline seen by this process, else the PERSISTED one (tlistate.go: a file
+//     beside the data directory, bound to the cluster's system identifier and a
+//     checkpoint location, refused on any mismatch or when pg_control or pg_wal
+//     prove it too low); else, only where the server has it,
+//     pg_stat_recovery.last_replayed_tli (PostgreSQL 20devel, monitoring.sgml:
+//     2112, 2172; absent in 17, probed with to_regclass); else 0, and 0 BLOCKS
+//     the election until the member is heard from or an operator runs
+//     OverrideTimeline. SQL exposes no other exact REPLAY timeline in the
+//     versions we target: pg_last_wal_replay_lsn() drops the TLI
+//     (xlogfuncs.c:391), pg_control_recovery() returns only
+//     min_recovery_end_timeline (pg_proc.dat:12458-12462), and the checkpoint
+//     timeline can be older than the replayed one, so neither is ever announced.
 //
+// A timeline is persisted whenever it is announced from a receiver or as a
+// primary, so a full-cluster cold start (no receiver anywhere) still has one.
 // 0 means unknown, and callers refuse on it.
 func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	pool, err := c.connect(ctx)
@@ -299,7 +399,7 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	// which cannot run during recovery (functions-admin, 9.28.3), are not
 	// reached on a standby.
 	const q = `SELECT COALESCE(CASE WHEN pg_is_in_recovery() THEN ` +
-		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver), 'n') ` +
+		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver WHERE status = 'streaming'), 'n') ` +
 		`ELSE 'w' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END, '')`
 	var ans string
 	if err := pool.QueryRow(ctx, q).Scan(&ans); err != nil {
@@ -313,18 +413,17 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 		base = 16
 	} else if ans[0] == 'n' && len(ans) == 1 {
 		// A standby with no receiver (the old primary just died, or a cold
-		// start): only the last timeline actually received is usable, and only
-		// once local WAL is exhausted.
+		// start): only a recorded timeline is usable, and only once local WAL
+		// is exhausted.
 		ended, err := walEnded(ctx, pool)
 		if err != nil {
 			return 0, err
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
+		c.noteGate(ended)
 		if !ended {
 			return 0, nil
 		}
-		return c.lastTLI, nil
+		return c.recoverTimeline(ctx, pool)
 	} else if ans[0] != 'r' {
 		return 0, fmt.Errorf("timeline: unexpected answer %q", ans)
 	}
@@ -332,10 +431,12 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	if err != nil {
 		return 0, fmt.Errorf("timeline: %w", err)
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if tli != 0 {
+		// Durable before it is announced: write, fsync, rename, fsync the directory.
+		c.persistTimeline(ctx, pool, uint32(tli))
+		c.mu.Lock()
 		c.lastTLI = uint32(tli)
+		c.mu.Unlock()
 	}
 	return uint32(tli), nil
 }
@@ -407,6 +508,9 @@ func (c *LocalController) Demote(ctx context.Context, leaderConnURI string) erro
 	// Escape single quotes in the conninfo so the SQL stays well-formed
 	// even when the operator's password contains them.
 	safe := strings.ReplaceAll(leaderConnURI, "'", "''")
+	// The node is about to follow another lineage: what it remembered of its own
+	// timeline must not be announced again (in memory or after a restart).
+	c.forgetTimeline(ctx, pool)
 	stmt := fmt.Sprintf("ALTER SYSTEM SET primary_conninfo = '%s'", safe)
 	if _, err := pool.Exec(ctx, stmt); err != nil {
 		return fmt.Errorf("alter system primary_conninfo: %w", err)

@@ -576,7 +576,14 @@ func (r *Reconciler) keyedGate(snap Snapshot, st dcs.SyncState) bool {
 		r.log.Info("not campaigning : own timeline not yet observed")
 		return false
 	}
-	if st.Timeline != 0 && snap.Self.Timeline != st.Timeline {
+	// A key with Timeline 0 (written before the field existed) names no timeline,
+	// and "no timeline" must never switch the guard off: the member's own exact
+	// timeline then stands for it, so every other member must be on that same one.
+	keyTL := st.Timeline
+	if keyTL == 0 {
+		keyTL = snap.Self.Timeline
+	}
+	if snap.Self.Timeline != keyTL {
 		r.log.Warn("not campaigning : own timeline differs from the sync key's", "own", snap.Self.Timeline, "key", st.Timeline)
 		return false
 	}
@@ -595,7 +602,7 @@ func (r *Reconciler) keyedGate(snap Snapshot, st dcs.SyncState) bool {
 			missing = append(missing, name)
 			continue
 		}
-		if st.Timeline != 0 && m.Timeline != st.Timeline {
+		if m.Timeline != keyTL {
 			diverged = append(diverged, name)
 			continue
 		}
@@ -608,7 +615,7 @@ func (r *Reconciler) keyedGate(snap Snapshot, st dcs.SyncState) bool {
 		return false
 	}
 	if len(diverged) > 0 {
-		r.log.Warn("not campaigning : synchronous members not on the sync key's timeline — positions are not comparable", "members", diverged, "key", st.Timeline)
+		r.log.Warn("not campaigning : synchronous members not on the sync key's timeline — positions are not comparable", "members", diverged, "key", keyTL)
 		return false
 	}
 	if best.Name != self {
@@ -682,13 +689,22 @@ func (r *Reconciler) freshAfterFence(ctx context.Context, snap Snapshot, st dcs.
 	}
 	out := snap
 	out.Members = members
-	if lsn, err := r.pg.FlushLSN(ctx); err == nil && lsn != 0 {
-		out.LocalLSN = lsn
-		out.Self.LSN = lsn
+	// Our own position, re-read: 0 (or an error) means the node can no longer vouch
+	// for what it holds (the WAL gate closed, the timeline unknown), and a stale
+	// pre-fence value must not stand in for it.
+	lsn, err := r.pg.FlushLSN(ctx)
+	if err != nil || lsn == 0 {
+		r.log.Warn("not promoting : own LSN unreadable after fencing", "err", err)
+		return snap, false
 	}
-	if tl, err := r.pg.Timeline(ctx); err == nil {
-		out.Self.Timeline = tl
+	tl, err := r.pg.Timeline(ctx)
+	if err != nil || tl == 0 {
+		r.log.Warn("not promoting : own timeline unreadable after fencing", "err", err)
+		return snap, false
 	}
+	out.LocalLSN = lsn
+	out.Self.LSN = lsn
+	out.Self.Timeline = tl
 	return out, true
 }
 
@@ -765,7 +781,8 @@ func livePeers(snap Snapshot) []string {
 // exists only during the first ticks before a reconciler has read pg_lsn, so
 // the block is brief.
 func (r *Reconciler) isMostAdvanced(snap Snapshot) bool {
-	if snap.Self.Timeline == 0 {
+	// Our own 0 is a refusal too: an LSN or timeline of 0 is "cannot vouch".
+	if snap.Self.Timeline == 0 || snap.Self.LSN == 0 {
 		return false
 	}
 	best := snap.Self
@@ -774,6 +791,13 @@ func (r *Reconciler) isMostAdvanced(snap Snapshot) bool {
 			continue
 		}
 		if m.LSN == 0 || m.Timeline == 0 {
+			return false
+		}
+		// No key here, so no key timeline: this node's own exact timeline stands
+		// for it, as in keyedGate. A peer on another timeline holds WAL whose
+		// LSN is not comparable with ours, so the node refuses instead of ranking.
+		if m.Timeline != snap.Self.Timeline {
+			r.log.Warn("not campaigning : a member is on another timeline — positions are not comparable", "member", m.Name, "own", snap.Self.Timeline, "member_timeline", m.Timeline)
 			return false
 		}
 		// (timeline, LSN) order; the name breaks exact ties only, so lexical

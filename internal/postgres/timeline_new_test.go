@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -17,12 +18,13 @@ func TestTimeline_Sources(t *testing.T) {
 		{"primary: WAL file name", "w00000003", 3},
 		{"primary: hex, not decimal", "w0000000A", 10},
 		{"standby: receiver", "r4", 4},
-		{"standby, no receiver, no cache: nothing exact, refuse", "n", 0},
+		{"standby, no receiver, no cache, no file: not fresh (0), never the checkpoint timeline 1", "n", 0},
 		{"nothing known", "", 0},
 	} {
 		c := NewLocalController(startMockPostgres(t, []mockQuery{
-			walGate("t"),
-			{match: "received_tli", colName: "tli", colOID: 25, value: tc.value}}), slogDiscard())
+			walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
+			{match: "received_tli", colName: "tli", colOID: 25, value: tc.value}}), slogDiscard(),
+			WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 		got, err := c.Timeline(newCtx(t))
 		c.Close()
 		if err != nil || got != tc.want {
@@ -42,8 +44,9 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 		t.Fatalf("streaming: %d, %v; want 5", got, err)
 	}
 	c.Close()
-	dsn2 := startMockPostgres(t, []mockQuery{walGate("t"), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
-	c2 := NewLocalController(dsn2, slogDiscard())
+	dsn2 := startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
+	c2 := NewLocalController(dsn2, slogDiscard(), WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 	t.Cleanup(c2.Close)
 	c2.lastTLI = 5
 	if got, err := c2.Timeline(newCtx(t)); err != nil || got != 5 {

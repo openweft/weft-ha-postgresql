@@ -40,10 +40,28 @@ var (
 		Name:      "sync_commit_overrides",
 		Help:      "Per-role or per-database synchronous_commit settings below on (outside the RPO 0 contract).",
 	})
+
+	// WALGateClosed is 1 while this standby announces LSN 0 because it has not
+	// finished replaying the WAL it already holds (it cannot vouch for a
+	// position and is not electable), 0 otherwise.
+	WALGateClosed = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "weft_ha_postgresql",
+		Name:      "wal_gate_closed",
+		Help:      "1 while the standby still replays local WAL or cannot read the gate and announces LSN 0 (not electable).",
+	})
+
+	// TimelineRefusals counts the times a standby without a receiver announced
+	// timeline 0 because no trustworthy persisted timeline existed, by reason
+	// (absent, unreadable, mismatch, cached, no-path).
+	TimelineRefusals = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "weft_ha_postgresql",
+		Name:      "timeline_refusals_total",
+		Help:      "Timeline announcements refused (timeline 0) for want of a trustworthy persisted timeline, by reason.",
+	}, []string{"reason"})
 )
 
 func init() {
-	prometheus.MustRegister(NodeRole, FailoversTotal, SyncCommitOverrides)
+	prometheus.MustRegister(NodeRole, FailoversTotal, SyncCommitOverrides, WALGateClosed, TimelineRefusals)
 }
 
 // Server serves /metrics.
