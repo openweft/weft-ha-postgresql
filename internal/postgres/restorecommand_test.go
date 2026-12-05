@@ -143,19 +143,18 @@ func TestTimeline_CachedValueDroppedOnRestoreUnderRunningAgent(t *testing.T) {
 	}
 }
 
-// admits must refuse, not panic, on no lineage at all and on an unknown end.
-func TestLineage_AdmitsNilAndUnknownEnd(t *testing.T) {
-	var none *lineage
-	if none.admits(2) {
-		t.Error("a nil lineage admitted a timeline")
+// admits must refuse, not panic, on a zero lineage and on an unknown end.
+func TestLineage_AdmitsZeroAndUnknownEnd(t *testing.T) {
+	if (lineage{}).admits(2) {
+		t.Error("a zero lineage admitted a timeline")
 	}
-	if (&lineage{Switch: map[uint32]uint64{2: 100}}).admits(2) {
+	if (lineage{Switch: map[uint32]uint64{2: 100}, scan: noWAL}).admits(2) {
 		t.Error("an unknown end of WAL (0) admitted a timeline")
 	}
-	if !(&lineage{Switch: map[uint32]uint64{2: 100}, End: 100}).admits(2) {
+	if !(lineage{Switch: map[uint32]uint64{2: 100}, End: 100, scan: noWAL}).admits(2) {
 		t.Error("an end at the switch point was refused")
 	}
-	if (&lineage{Switch: map[uint32]uint64{2: 100}, End: 101}).admits(2) {
+	if (lineage{Switch: map[uint32]uint64{2: 100}, End: 101, scan: noWAL}).admits(2) {
 		t.Error("an end past the switch point was admitted")
 	}
 }

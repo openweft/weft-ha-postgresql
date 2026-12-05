@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -70,7 +71,7 @@ func TestTLIRecord_Validate(t *testing.T) {
 
 func TestParseControl(t *testing.T) {
 	f, err := parseControl("7400000000000000001 4294967296 2 3 4")
-	if err != nil || f != (controlFacts{SystemID: "7400000000000000001", CheckpointLSN: 4294967296, CheckpointTLI: 2, MinRecoveryTLI: 3, WaldirMaxTLI: 4}) {
+	if err != nil || !reflect.DeepEqual(f, controlFacts{SystemID: "7400000000000000001", CheckpointLSN: 4294967296, CheckpointTLI: 2, MinRecoveryTLI: 3, WaldirMaxTLI: 4}) {
 		t.Fatalf("parseControl = %+v, %v", f, err)
 	}
 	for _, bad := range []string{"", "1 2 3 4", "1 2 3 4 5 6", "x 2 3 4 5", "1 -2 3 4 5", "1 2 3 4 4294967296", "1 2 a 4 5"} {

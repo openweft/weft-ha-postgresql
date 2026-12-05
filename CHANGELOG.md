@@ -46,8 +46,12 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   override is used. Blocking is safe, under-ranking is not: a liveness cost.
 - Ancestor admission, local to one member: a member recorded on timeline T is
   admitted if `<data_directory>/pg_wal/<T+1>.history` names T as a parent and
-  its end of WAL (`max(received, replayed, end of the highest segment in pg_wal)`; the segment term is a deliberate over-estimate that can only refuse more, a liveness cost) is at or before the switch point;
-  an unreadable history leaves it refused.
+  its end of WAL (`max(received, replayed)`) is at or before the switch point
+  and a scan of the member's own `pg_wal` finds no WAL of T at or after it
+  (valid first pages of later segments; a CRC-checked walk of the switch
+  segment, so recycled files with stale bytes are ignored). An unreadable
+  history, or a scan that cannot decide (no record ends at the switch point, a
+  record continues over it, an invalid page, a short file), leaves it refused.
 - A standby whose own LSN or timeline cannot be read after fencing no longer
   promotes on its pre-fence values, and `isMostAdvanced` refuses own LSN 0.
 

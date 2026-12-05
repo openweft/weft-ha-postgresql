@@ -59,12 +59,12 @@ type tliRecord struct {
 
 // controlFacts is what pg_control and pg_wal say about this data directory.
 type controlFacts struct {
-	SystemID       string   // pg_control_system().system_identifier
-	CheckpointLSN  uint64   // pg_control_checkpoint().checkpoint_lsn
-	CheckpointTLI  uint32   // pg_control_checkpoint().timeline_id: a lower bound
-	MinRecoveryTLI uint32   // pg_control_recovery().min_recovery_end_timeline: a lower bound
-	WaldirMaxTLI   uint32   // highest timeline named by a file in pg_wal (segments, .history, .partial)
-	Lineage        *lineage // nil unless readFacts could prove where WaldirMaxTLI's history left each parent
+	SystemID       string  // pg_control_system().system_identifier
+	CheckpointLSN  uint64  // pg_control_checkpoint().checkpoint_lsn
+	CheckpointTLI  uint32  // pg_control_checkpoint().timeline_id: a lower bound
+	MinRecoveryTLI uint32  // pg_control_recovery().min_recovery_end_timeline: a lower bound
+	WaldirMaxTLI   uint32  // highest timeline named by a file in pg_wal (segments, .history, .partial)
+	Lineage        lineage // zero (admits nothing) unless readFacts could prove where WaldirMaxTLI's history left each parent
 }
 
 // lineage is what the history file of the highest timeline M in pg_wal says
@@ -77,17 +77,31 @@ type controlFacts struct {
 // parent; past S it holds WAL of a later timeline and T is too low.
 type lineage struct {
 	Switch map[uint32]uint64 // parent timeline -> its switch point, from M.history
-	End    uint64            // the member's end of WAL: max(received, replayed, end of the highest local segment); 0 if unknown
+	End    uint64            // the member's end of WAL: max(received, replayed); 0 if unknown
+	Dir    string            // <PGDATA>/pg_wal, where the files of the parent timeline are read
+	Geom   walGeom           // wal_segment_size and wal_block_size
+	// scan is a test seam; nil means scanTimelineWAL.
+	scan func(dir string, tli uint32, s uint64, g walGeom) (bool, error)
 }
 
-// admits reports whether a member on tli has not crossed tli's switch point.
-// An unknown end of WAL, an unknown parent or no lineage at all admit nothing.
-func (l *lineage) admits(tli uint32) bool {
-	if l == nil || l.End == 0 {
+// admits reports whether a member on tli has not crossed tli's switch point S:
+// its received and replayed positions are at or before S AND the files of pg_wal
+// hold no WAL of tli at or after S (walscan.go). An unknown end of WAL, an unknown
+// parent, a zero lineage, or WAL that cannot be read to a verdict admit nothing.
+func (l lineage) admits(tli uint32) bool {
+	if l.End == 0 {
 		return false
 	}
 	s, ok := l.Switch[tli]
-	return ok && l.End <= s
+	if !ok || l.End > s {
+		return false
+	}
+	scan := l.scan
+	if scan == nil {
+		scan = scanTimelineWAL
+	}
+	present, err := scan(l.Dir, tli, s, l.Geom)
+	return err == nil && !present
 }
 
 // historyEntry is one parsed line of a timeline history file.
@@ -131,25 +145,21 @@ func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
 	return out, nil
 }
 
-// endOfWALQuery is the member's end of WAL E as a plain integer: the greatest of
-// the last received position, the last replayed position and the end of the
-// highest segment file in pg_wal (GREATEST ignores a NULL).
+// endOfWALQuery is the member's end of WAL E as a plain integer: the greater of
+// the last received position and the last replayed position (GREATEST ignores a
+// NULL), 0 when neither is known.
 //
-// Received and replayed alone under-estimate E after a restart. The startup
-// process replays the local WAL, then asks the walreceiver to stream from a
-// segment boundary: RequestXLogStreaming rounds the start down to the segment
-// start and sets flushedUpto to it (REL_17_STABLE walreceiverfuncs.c), and the
-// view can read 'streaming' before anything is flushed. A member that flushed
-// past the switch point S, acknowledged, and crashed before its record was
-// rewritten would then show E <= S and wrongly admit a stale parent timeline,
-// which breaks RPO 0. The segment term is an over-estimate (a whole segment),
-// so it can only refuse more, never admit more: a liveness cost, not a safety one.
-const endOfWALQuery = `/* weft-end-of-wal */ SELECT COALESCE(GREATEST(
-	pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0'::pg_lsn)::numeric(40,0),
-	(SELECT max(((('x' || substr(name, 9, 8))::bit(32)::bigint)::numeric * (4294967296 / s.sz) + ('x' || substr(name, 17, 8))::bit(32)::bigint + 1) * s.sz)
-		FROM pg_ls_waldir(), (SELECT pg_size_bytes(current_setting('wal_segment_size')) AS sz) s
-		WHERE name ~ '^[0-9A-F]{24}([.]partial)?$')
-	)::numeric(40,0)::text, '0')`
+// Received and replayed alone can under-estimate what the member holds after a
+// restart: the startup process replays the local WAL, then the walreceiver
+// streams from a segment start and the view can read 'streaming' before anything
+// is flushed (REL_17_STABLE walreceiverfuncs.c). Nor can the name of the highest
+// segment stand in, since PostgreSQL recycles old segments under future names. So
+// E only gates the cheap case and lineage.admits then reads the files of
+// pg_wal (walscan.go) for WAL of the parent timeline at or after the switch point.
+const endOfWALQuery = `/* weft-end-of-wal */ SELECT COALESCE(pg_wal_lsn_diff(GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), '0/0'::pg_lsn)::numeric(40,0)::text, '0')`
+
+// walGeometryQuery returns "<wal_segment_size in bytes> <wal_block_size>".
+const walGeometryQuery = `/* weft-wal-geometry */ SELECT pg_size_bytes(current_setting('wal_segment_size'))::text || ' ' || current_setting('wal_block_size')`
 
 // readLineage reads <dd>/pg_wal/<M>.history and the member's end of WAL.
 func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32) (*lineage, error) {
@@ -177,7 +187,19 @@ func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32) (*li
 	if err != nil {
 		return nil, fmt.Errorf("end of WAL %q: %w", row, err)
 	}
-	l := &lineage{Switch: make(map[uint32]uint64, len(entries)), End: end}
+	var geomRow string
+	if err := pool.QueryRow(ctx, walGeometryQuery).Scan(&geomRow); err != nil {
+		return nil, fmt.Errorf("read WAL geometry: %w", err)
+	}
+	var seg, blk uint64
+	if n, _ := fmt.Sscanf(geomRow, "%d %d", &seg, &blk); n != 2 {
+		return nil, fmt.Errorf("WAL geometry %q", geomRow)
+	}
+	g := walGeom{Seg: seg, Blk: blk}
+	if !g.valid() {
+		return nil, fmt.Errorf("WAL geometry %q: %w", geomRow, errWalGeometry)
+	}
+	l := &lineage{Switch: make(map[uint32]uint64, len(entries)), End: end, Dir: filepath.Join(dd, "pg_wal"), Geom: g}
 	for _, e := range entries {
 		l.Switch[e.TLI] = e.Switch
 	}
@@ -392,7 +414,7 @@ func (c *LocalController) readFacts(ctx context.Context, pool rowQuerier) (contr
 	if derr == nil {
 		var l *lineage
 		if l, derr = readLineage(ctx, pool, dd, f.WaldirMaxTLI); derr == nil {
-			f.Lineage = l
+			f.Lineage = *l
 		}
 	}
 	if derr != nil {

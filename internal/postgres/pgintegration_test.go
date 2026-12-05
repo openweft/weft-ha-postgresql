@@ -253,43 +253,6 @@ func TestPG_FullClusterColdStart(t *testing.T) {
 	}
 }
 
-// TestPG_EndOfWALCountsLocalSegments is the crash-and-restart case: after a
-// restart the receive and replay positions can sit at or before the switch point
-// S while pg_wal still holds a segment past S that was flushed before the crash.
-// The end of WAL E must then be the end of that segment, not the replay position.
-// A standby with no reachable primary has no receive LSN and a replay LSN far
-// below a segment planted 0xF0 segments in.
-func TestPG_EndOfWALCountsLocalSegments(t *testing.T) {
-	a, _, c := buildCluster(t)
-	c.stop(t)
-	a.stop(t)
-	os.WriteFile(filepath.Join(a.dir, "standby.signal"), nil, 0o600)
-	a.conf(t, "primary_conninfo = 'host=127.0.0.1 port=1 user=postgres connect_timeout=1'")
-	a.start(t)
-	replay := a.sql(t, `SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0'::pg_lsn)::numeric(40,0)::text`)
-	segSize, err := strconv.ParseUint(a.sql(t, `SELECT pg_size_bytes(current_setting('wal_segment_size'))`), 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The real segments already on disk end at or after the replay position, on a
-	// segment boundary: E is the end of the segment holding the replay position.
-	base, err1 := strconv.ParseUint(a.sql(t, endOfWALQuery), 10, 64)
-	rep, err2 := strconv.ParseUint(replay, 10, 64)
-	if err1 != nil || err2 != nil || base < rep || base%segSize != 0 {
-		t.Fatalf("no extra segment: E = %d (%v), replay = %d (%v); want E >= replay on a segment boundary", base, err1, rep, err2)
-	}
-	// Timeline 2, log 0, segment 0xF0: ends at (0xF0+1) segments.
-	name := "00000002" + "00000000" + "000000F0"
-	if err := os.WriteFile(filepath.Join(a.dir, "pg_wal", name), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	want := strconv.FormatUint(0xF1*segSize, 10)
-	if got := a.sql(t, endOfWALQuery); got != want {
-		t.Fatalf("segment %s on disk: E = %s, want the end of that segment %s (replay was %s)", name, got, want, replay)
-	}
-	os.Remove(filepath.Join(a.dir, "pg_wal", name))
-}
-
 // TestPG_RestoreCommandRefusal sets restore_command on a live streaming standby,
 // reloads (PGC_SIGHUP: no restart), and asserts on a real PostgreSQL that the
 // member announces timeline 0 (not fresh) and that Promote is refused without

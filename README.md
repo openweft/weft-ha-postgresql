@@ -176,9 +176,18 @@ so a hostile member name cannot alter the list.
   Ancestor admission, local to one member: a member recorded on timeline T is
   still admitted when `<data_directory>/pg_wal/<T+1>.history` (read from disk,
   so the agent must run beside the data directory, like the timeline file)
-  lists T as a parent and the member's end of WAL, `max(received, replayed, end of the highest segment in pg_wal)` (after a restart the walreceiver restarts at a segment boundary, so received and replayed alone can under-state it; the segment term over-estimates and so only refuses more),
-  is at or before that switch point (`readTimeLineHistory`, `timeline.c`). A
-  history that cannot be read, or an unknown end of WAL, leaves it refused.
+  lists T as a parent and the member's end of WAL, `max(received, replayed)`,
+  is at or before that switch point (`readTimeLineHistory`, `timeline.c`) and
+  the member's own `pg_wal` holds no WAL of T at or after the switch point S
+  (after a restart received and replayed alone can under-state what was
+  flushed). That is read from the files: valid first pages (magic, timeline,
+  page address) of later segments of T, then a CRC-checked walk of the switch
+  segment to the record ending exactly at S and a check for a record chained
+  after S, so stale bytes of a recycled file are not mistaken for WAL. A history
+  that cannot be read, an unknown end of WAL, or a scan that cannot decide
+  (no record ends at S, a record continues over S, an invalid page, a short
+  file, more than 65536 directory entries) leaves it refused. The scan reads
+  one segment per check and keeps nothing between checks.
   This is not a cross-member rule: admitting a member of another timeline than
   the sync key's (ancestor of the key's timeline) needs lineage data that the
   DCS records do not carry, is not implemented, and stays refused.
@@ -201,8 +210,7 @@ so a hostile member name cannot alter the list.
   ERROR log line on the agent's logger. Clear it and reload to be electable. A
   primary is not gated. The in-memory timeline is dropped, like the file, when
   `system_identifier` differs or the checkpoint went back under a running agent.
-  The end of WAL counts recycled segments still in `pg_wal`, a known
-  over-estimate that costs liveness only. The WAL gate's third arm (the startup process waiting in
+  The WAL gate's third arm (the startup process waiting in
   `RecoveryRetrieveRetryInterval`) can flap while a slow `restore_command` runs
   (`xlogrecovery.c`), which only delays the announcement. A receive LSN stays
   non-NULL after the walreceiver dies; a node that forked off while its receiver
