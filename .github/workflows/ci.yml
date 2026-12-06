@@ -25,7 +25,7 @@ jobs:
 
   # Real-PostgreSQL full-cluster cold start (build tag pgintegration). The
   # runner is a non-root user, which initdb requires.
-  # One lane per verified major (16 and 17): the real-WAL tests run on both and
+  # One lane per verified major (16, 17 and 19): the real-WAL tests run on all three and
   # the WAL page magic is read from the server major.
   pgintegration:
     name: pgintegration (PG${{ matrix.pg }})
@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ['16', '17']
+        pg: ['16', '17', '19']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6

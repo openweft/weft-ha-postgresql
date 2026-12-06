@@ -159,6 +159,21 @@ type historyEntry struct {
 	Switch uint64 // where the child left it
 }
 
+// parseLSN reads "H/L", each half hex, padded or not, each within 32 bits. A
+// half with a non-hex character, an empty half or a value over 32 bits is refused.
+func parseLSN(s string) (uint64, error) {
+	h, l, _ := strings.Cut(s, "/") // a missing half is "", which ParseUint refuses
+	hi, err := strconv.ParseUint(h, 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid LSN %q: %w", s, err)
+	}
+	lo, err := strconv.ParseUint(l, 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid LSN %q: %w", s, err)
+	}
+	return hi<<32 | lo, nil
+}
+
 // historyMaxBytes bounds what is read of a history file: one short line per
 // ancestor.
 const historyMaxBytes = 1 << 20
@@ -177,11 +192,14 @@ func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
 		if line == "" || line[0] == '#' {
 			continue
 		}
-		var tli, hi, lo uint32
-		// Scanf's "\t" matches any run of white space, as sscanf's does.
-		if n, _ := fmt.Sscanf(line, "%d\t%x/%x", &tli, &hi, &lo); n != 3 {
+		// Two empty tokens are appended: a short line then fails the parses below.
+		fields := append(strings.Fields(line), "", "")
+		t64, terr := strconv.ParseUint(fields[0], 10, 32)
+		sw, lerr := parseLSN(fields[1])
+		if terr != nil || lerr != nil {
 			return nil, fmt.Errorf("syntax error in history file: %q", line)
 		}
+		tli, hi, lo := uint32(t64), uint32(sw>>32), uint32(sw)
 		if len(out) > 0 && tli <= last {
 			return nil, fmt.Errorf("invalid data in history file: timeline IDs must be in increasing sequence (%q)", line)
 		}

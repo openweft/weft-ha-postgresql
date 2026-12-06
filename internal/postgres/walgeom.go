@@ -30,7 +30,7 @@ import (
 //     not parsed here. Checks, in this order: the layout comes from PG_VERSION;
 //     the "pg_control version number" is read; its byte order (a swapped number
 //     is a byte-order refusal, never a version one); its exact value, the major's
-//     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is
+//     (controlVersion: 1300 for 16, 1700 for 17, 1905 for 19), else refused (no layout is
 //     tried until one fits) - all judged on the FIRST read and never retried; then
 //     the CRC. A CRC failure is only a WARNING on stderr (PG17) or stdout (PG16), exit 0: only that
 //     step is retried (a torn read; see controlReadRetries), then refused. A
@@ -187,7 +187,7 @@ func parseControlData(out []byte) (seg, blk uint64, err error) {
 }
 
 // controlVersion maps a verified major to its PG_CONTROL_VERSION (1300 on 16,
-// 1700 on 17: the ControlFileData layout moves between them). The layout is the
+// 1700 on 17, 1905 on 19: the ControlFileData layout moves between them). The layout is the
 // one pg_controldata of that major prints, so the version it reports must be the
 // major's; a mismatch (a pg_controldata of another major, or a pg_control of
 // another major than PG_VERSION says) is refused, never re-read under another
