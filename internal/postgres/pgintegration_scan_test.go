@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -288,6 +289,22 @@ func TestPG_RealControlFileUnderAFrenchParentLocale(t *testing.T) {
 	oldVersion := runControlVersion
 	runControlVersion = realRunControlVersion
 	t.Cleanup(func() { runControlVersion = oldVersion })
+
+	// Precondition: with this parent environment, pg_controldata run directly
+	// (not through controlCommand) really speaks French. Otherwise the test
+	// below would pass without the LC_ALL=C pin, proving nothing.
+	raw, rerr := exec.Command("pg_controldata", "--", src).CombinedOutput()
+	if rerr != nil {
+		t.Fatalf("pg_controldata under the French parent env: %v\n%s", rerr, raw)
+	}
+	if strings.Contains(string(raw), "pg_control version number") {
+		msg := "pg_controldata did not speak French under LC_ALL=fr_FR.UTF-8 (locale or message catalog missing):\n" + string(raw)
+		if os.Getenv("CI") != "" {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
+	}
+	t.Logf("precondition met, pg_controldata speaks French; first line: %q", strings.SplitN(string(raw), "\n", 2)[0])
 
 	ctx := context.Background()
 	if seg, blk, err := readControlGeometry(ctx, src, major); err != nil || seg != 16<<20 || blk != 8192 {
