@@ -196,13 +196,17 @@ func (c *LocalController) connect(ctx context.Context) (*pgxpool.Pool, error) {
 		c.promoteGranted(ctx, conn)
 		return nil
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := newPoolFn(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotConnected, err)
 	}
 	c.pool = pool
 	return pool, nil
 }
+
+// newPoolFn is the seam of pool creation: pgxpool refuses a config only when it
+// was not made by ParseConfig, which connect never passes, so a test makes it fail.
+var newPoolFn = pgxpool.NewWithConfig
 
 // Close releases the connection pool. Safe to call multiple times.
 func (c *LocalController) Close() {

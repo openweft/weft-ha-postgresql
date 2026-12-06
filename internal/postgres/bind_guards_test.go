@@ -532,8 +532,16 @@ func TestCurrentSwitch(t *testing.T) {
 	if _, _, _, err = mockCtl(t, nil, walDir(t, hist)).CurrentSwitch(ctx); err == nil {
 		t.Error("a refusing server: no error")
 	}
-	if _, _, _, err = mockCtl(t, []mockQuery{timelineAnswer("w00000002")}, walDir(t, nil)).CurrentSwitch(ctx); err == nil {
-		t.Error("no history file: no error")
+	if _, _, _, err = mockCtl(t, []mockQuery{timelineAnswer("w00000002")}, walDir(t, nil)).CurrentSwitch(ctx); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no history file: err = %v; want the open error", err)
+	}
+	// A data directory the server does not give is that failure, not the
+	// absence of a history file under an empty path.
+	if _, _, _, err = mockCtl(t, []mockQuery{timelineAnswer("w00000002")}, "").CurrentSwitch(ctx); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unknown data directory: err = %v; want the data directory error", err)
+	}
+	if _, err = mockCtl(t, []mockQuery{timelineAnswer("w00000002")}, "").Holes(ctx); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Holes, unknown data directory: err = %v; want the data directory error", err)
 	}
 	_, _, _, err = mockCtl(t, []mockQuery{timelineAnswer("w00000002")}, walDir(t, map[string]string{"00000002.history": "# nothing\n"})).CurrentSwitch(ctx)
 	if err == nil || !strings.Contains(err.Error(), "empty") {
@@ -670,8 +678,8 @@ func TestCommitLineage(t *testing.T) {
 	// Cancelling where standby.signal cannot be created.
 	c, dd, tok = bindNode(t, false, false, nil)
 	readOnlyDir(t, dd)
-	if err := c.CommitLineage(ctx, BindResult{Kind: BindCancelled, Token: tok}); err == nil {
-		t.Error("no standby.signal possible: no error")
+	if err := c.CommitLineage(ctx, BindResult{Kind: BindCancelled, Token: tok}); err == nil || !strings.HasPrefix(err.Error(), "standby.signal: ") {
+		t.Errorf("no standby.signal possible: err = %v; want the creation error", err)
 	}
 	if _, ok := listOf(t, dd).Pending(); !ok {
 		t.Error("the pending entry was dropped although standby.signal failed")
