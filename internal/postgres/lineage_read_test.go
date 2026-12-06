@@ -25,25 +25,15 @@ func (r fakeRow) Scan(dest ...any) error {
 	return nil
 }
 
-// fakePool answers the end-of-WAL query with row and the geometry query with a
-// 16 MiB segment and 8 KiB blocks.
+// fakePool answers the end-of-WAL query with row and the live-major query with
+// 17.
 type fakePool struct{ row fakeRow }
 
 func (p fakePool) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
-	if strings.Contains(sql, "weft-wal-geometry") {
-		return fakeRow{val: "16777216 8192 170000"}
+	if strings.Contains(sql, "weft-server-major") {
+		return fakeRow{val: "170000"}
 	}
 	return p.row
-}
-
-// geomPool answers the geometry query with geom and everything else with "100".
-type geomPool struct{ geom fakeRow }
-
-func (p geomPool) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
-	if strings.Contains(sql, "weft-wal-geometry") {
-		return p.geom
-	}
-	return fakeRow{val: "100"}
 }
 
 // noWAL is a scan that finds no WAL of the parent timeline.
@@ -57,35 +47,33 @@ func TestReadLineage_RefusesAnUnusableGeometry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dd, "pg_wal", "00000003.history"), []byte("2\t0/5000000\tx\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	down := livePool{err: errors.New("connection refused")}
 	for _, tc := range []struct {
-		name string
-		geom fakeRow
-		want string
+		name       string
+		seg, blk   uint64
+		wantSubstr string
 	}{
-		{"server error", fakeRow{err: errors.New("down")}, "read WAL geometry"},
-		{"not numbers", fakeRow{val: "a b"}, "WAL geometry"},
-		{"one number", fakeRow{val: "16777216"}, "WAL geometry"},
-		{"segment not a power of two", fakeRow{val: "16777217 8192 170000"}, "unusable"},
-		{"segment too small", fakeRow{val: "524288 8192 170000"}, "unusable"},
-		{"block too large", fakeRow{val: "16777216 131072 170000"}, "unusable"},
-		{"block not a power of two", fakeRow{val: "16777216 8000 170000"}, "unusable"},
-		{"segment smaller than block", fakeRow{val: "0 8192 170000"}, "unusable"},
-		{"no version", fakeRow{val: "16777216 8192"}, "WAL geometry"},
-		{"major 15", fakeRow{val: "16777216 8192 150013"}, "not verified"},
-		{"major 18", fakeRow{val: "16777216 8192 180000"}, "not verified"},
+		{"segment not a power of two", 16<<20 + 1, 8192, "unusable"},
+		{"segment too small", 1 << 19, 8192, "unusable"},
+		{"block too large", 16 << 20, 1 << 17, "unusable"},
+		{"block not a power of two", 16 << 20, 8000, "unusable"},
+		{"segment smaller than block", 0, 8192, "unusable"},
 	} {
-		l, err := readLineage(context.Background(), geomPool{tc.geom}, dd, 3, nil)
-		if err == nil || l != nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: lineage = %+v, err = %v; want an error containing %q", tc.name, l, err, tc.want)
+		useGeometry(t, dd, "17", tc.seg, tc.blk)
+		l, err := readLineage(context.Background(), down, dd, 3, nil)
+		if err == nil || l != nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Errorf("%s: lineage = %+v, err = %v; want an error containing %q", tc.name, l, err, tc.wantSubstr)
 		}
 	}
-	l, err := readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192 170004"}}, dd, 3, nil)
+	useGeometry(t, dd, "17", 16<<20, 8192)
+	l, err := readLineage(context.Background(), livePool{num: "170004"}, dd, 3, nil)
 	if err != nil || l.Geom != (walGeom{Seg: 16 << 20, Blk: 8192, Magic: xlogPageMagic}) || l.Dir != filepath.Join(dd, "pg_wal") {
 		t.Errorf("good geometry: %+v, %v", l, err)
 	}
-	l, err = readLineage(context.Background(), geomPool{fakeRow{val: "16777216 8192 160002"}}, dd, 3, nil)
+	useGeometry(t, dd, "16", 16<<20, 8192)
+	l, err = readLineage(context.Background(), down, dd, 3, nil)
 	if err != nil || l.Geom.Magic != xlogPageMagic16 {
-		t.Errorf("good geometry on 16: %+v, %v", l, err)
+		t.Errorf("good geometry on 16, nothing running: %+v, %v", l, err)
 	}
 }
 
@@ -100,21 +88,35 @@ func TestReadLineage_UnknownMajorAlertsAndNeverScans(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dd, "pg_wal", "00000003.history"), []byte("2\t0/5000000\tx\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range []fakeRow{
-		{val: "16777216 8192 150013"},
-		{val: "16777216 8192 180000"},
-		{val: "16777216 8192 0"},
-		{val: "16777216 8192 x"},
-		{err: errors.New("down")},
+	down := livePool{err: errors.New("connection refused")}
+	pv := filepath.Join(dd, "PG_VERSION")
+	for _, tc := range []struct {
+		name  string
+		setup func()
+		pool  rowQuerier
+	}{
+		{"major 15", func() { useGeometry(t, dd, "15", 16<<20, 8192) }, down},
+		{"major 18", func() { useGeometry(t, dd, "18", 16<<20, 8192) }, down},
+		{"major 0", func() { useGeometry(t, dd, "0", 16<<20, 8192) }, down},
+		{"PG_VERSION garbage", func() { useGeometry(t, dd, "x", 16<<20, 8192) }, down},
+		{"PG_VERSION missing", func() { useGeometry(t, dd, "17", 16<<20, 8192); _ = os.Remove(pv) }, down},
+		{"file 17, live 16", func() { useGeometry(t, dd, "17", 16<<20, 8192) }, livePool{num: "160002"}},
+		{"pg_controldata fails", func() {
+			useGeometry(t, dd, "17", 16<<20, 8192)
+			stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
+				return nil, nil, errors.New("unreadable pg_control")
+			})
+		}, down},
 	} {
+		tc.setup()
 		var buf strings.Builder
 		log := slog.New(slog.NewTextHandler(&buf, nil))
-		l, err := readLineage(context.Background(), geomPool{row}, dd, 3, log)
+		l, err := readLineage(context.Background(), tc.pool, dd, 3, log)
 		if err == nil || l != nil {
-			t.Errorf("%+v: lineage = %+v, err = %v; want an error", row, l, err)
+			t.Errorf("%s: lineage = %+v, err = %v; want an error", tc.name, l, err)
 		}
 		if !strings.Contains(buf.String(), "level=ERROR") {
-			t.Errorf("%+v: no Error alert in %q", row, buf.String())
+			t.Errorf("%s: no Error alert in %q", tc.name, buf.String())
 		}
 	}
 }
@@ -146,6 +148,7 @@ func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
 		if err := tc.setup(filepath.Join(dd, "pg_wal", "00000003.history")); err != nil {
 			t.Fatal(err)
 		}
+		useGeometry(t, dd, "17", 16<<20, 8192)
 		l, err := readLineage(context.Background(), tc.pool, dd, 3, nil)
 		if tc.want == "" {
 			if err != nil || l == nil || l.Max != 3 || l.Switch[2] != 0x5000000 {

@@ -265,7 +265,7 @@ func (c *LocalController) filePosition(ctx context.Context, pool rowQuerier) uin
 	dd, err := dataDir(ctx, pool)
 	var g walGeom
 	if err == nil {
-		g, err = readWalGeometry(ctx, pool)
+		g, err = readWalGeometry(ctx, pool, dd)
 	}
 	var pos uint64 // walEndPosition returns 0 with any error
 	if err == nil {

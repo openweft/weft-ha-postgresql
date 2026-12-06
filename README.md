@@ -200,10 +200,15 @@ so a hostile member name cannot alter the list.
   one segment per check and keeps nothing between checks.
   Verified majors are PostgreSQL 16 and 17, and CI runs the real-WAL tests on
   both (lanes `pgintegration (PG16)` and `pgintegration (PG17)`). The page magic
-  is derived once per scan from `server_version_num`, queried next to the
-  geometry: 0xD113 for 16, 0xD116 for 17, and a page carrying the other major's
-  magic is not a page. An unknown or unreadable major is "cannot read": the
-  member is not fresh, an ERROR is logged, and no file is scanned.
+  is derived once per scan from the major in `PG_VERSION` and the WAL geometry
+  (segment size, block size) from `pg_controldata`, both read offline: nothing
+  needs a running server. `pg_controldata` is the source because pg_control is
+  the file the server itself trusts for the geometry, and it is readable while
+  the server is down. When a live server answers, its major must agree with
+  `PG_VERSION`. The magic is 0xD113 for 16 and 0xD116 for 17, and a page
+  carrying the other major's magic is not a page. An unknown or unreadable
+  major, or unreadable geometry, is "cannot read": the member is not fresh, an
+  ERROR is logged, and no file is scanned.
   Rule 0' (off-lineage refusal), quoted from go-supervise/supervisor
   `docs/design/SUPERVISOR.md` lines 2697-2698 at 7b0bfc0: « The rule therefore
   keys on segments with a valid first page. [...] A healthy member holds no

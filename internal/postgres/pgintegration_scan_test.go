@@ -222,6 +222,13 @@ func TestPG_ServerMajorIsTheLanes(t *testing.T) {
 	if m, ok := magicOfVersionNum(num); !ok || m != g.Magic {
 		t.Fatalf("magic %#x for server_version_num %d", g.Magic, num)
 	}
+	// The offline sources agree with the live server, with no pool at all.
+	if v, err := readPGVersion(b.dir); err != nil || v != num/10000 {
+		t.Fatalf("PG_VERSION = %d, %v; want %d", v, err, num/10000)
+	}
+	if off, err := readWalGeometry(context.Background(), nil, b.dir); err != nil || off != g {
+		t.Fatalf("offline geometry = %+v, %v; want %+v", off, err, g)
+	}
 }
 
 // TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL is the post-pg_rewind case of

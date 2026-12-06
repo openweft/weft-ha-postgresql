@@ -1,0 +1,177 @@
+package postgres
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The WAL geometry and the major are read OFFLINE, from the data directory, so
+// that a full-cluster cold start (nothing running, server_version_num
+// unreachable) can still judge every member:
+//
+//   - the major from <PGDATA>/PG_VERSION (trimmed, decimal), looked up in the table
+//     of verified majors (majorMagic);
+//   - wal_segment_size and wal_block_size from pg_control, through pg_controldata.
+//     Source chosen: the pg_controldata binary of the installation rather than a
+//     parse of global/pg_control here. The layout of ControlFileData moves between
+//     majors (CheckPoint grew a field in 17), so a hand parse would need one table
+//     per major and could read a wrong offset on a major it was not checked against;
+//     pg_controldata is built from the same headers as the server, verifies the CRC
+//     itself, and its two lines are stable. Its CRC failure is only a WARNING on
+//     stderr with exit 0, so any stderr output, a non-zero exit, a missing binary or
+//     a missing or repeated line is "cannot read": not fresh plus an alert.
+//
+// When a server IS running its server_version_num must agree with PG_VERSION; a
+// disagreement is refused.
+var (
+	errWalMajorMismatch = errors.New("the running server's major differs from PG_VERSION")
+	errPGVersion        = errors.New("PG_VERSION cannot be read as a major version")
+	errControlData      = errors.New("pg_controldata gave no usable WAL geometry")
+)
+
+// controlDataMaxBytes bounds what is read of pg_controldata's output (about 3 KB
+// in practice).
+const controlDataMaxBytes = 64 << 10
+
+// controlDataTimeout bounds one pg_controldata run.
+const controlDataTimeout = 30 * time.Second
+
+// serverMajorQuery returns server_version_num of the running server: a cross-check
+// of PG_VERSION, never the source of the major.
+const serverMajorQuery = `/* weft-server-major */ SELECT current_setting('server_version_num')`
+
+// runControlData runs pg_controldata on a data directory and returns its stdout
+// and stderr. A variable so that a test can replace the binary.
+var runControlData = func(ctx context.Context, dd string) (stdout, stderr []byte, err error) {
+	bin, err := exec.LookPath("pg_controldata")
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
+	defer cancel()
+	var out, errb cappedBuffer
+	cmd := exec.CommandContext(ctx, bin, "--", dd)
+	// Labels are translated; C keeps them as parseControlData reads them.
+	cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err = cmd.Run()
+	return out.b, errb.b, err
+}
+
+// cappedBuffer keeps at most controlDataMaxBytes+1 bytes: one more than the bound
+// is enough to tell that the bound was exceeded.
+type cappedBuffer struct{ b []byte }
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := controlDataMaxBytes + 1 - len(c.b); room > 0 {
+		c.b = append(c.b, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// readPGVersion reads the major from <dd>/PG_VERSION.
+func readPGVersion(dd string) (uint64, error) {
+	f, err := os.Open(filepath.Join(dd, "PG_VERSION"))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errPGVersion, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, 64))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errPGVersion, err)
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errPGVersion, err)
+	}
+	return v, nil
+}
+
+// parseControlData reads "Bytes per WAL segment" and "WAL block size" from the
+// output of pg_controldata. Each label must appear exactly once.
+func parseControlData(out []byte) (seg, blk uint64, err error) {
+	var nSeg, nBlk int
+	for _, line := range strings.Split(string(out), "\n") {
+		label, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		var dst *uint64
+		switch strings.TrimSpace(label) {
+		case "Bytes per WAL segment":
+			dst, nSeg = &seg, nSeg+1
+		case "WAL block size":
+			dst, nBlk = &blk, nBlk+1
+		default:
+			continue
+		}
+		v, perr := strconv.ParseUint(strings.TrimSpace(val), 10, 64)
+		if perr != nil {
+			return 0, 0, fmt.Errorf("%w: %q: %w", errControlData, line, perr)
+		}
+		*dst = v
+	}
+	if nSeg != 1 || nBlk != 1 {
+		return 0, 0, fmt.Errorf("%w: segment size lines %d, block size lines %d", errControlData, nSeg, nBlk)
+	}
+	return seg, blk, nil
+}
+
+// readControlGeometry takes wal_segment_size and wal_block_size from pg_control.
+func readControlGeometry(ctx context.Context, dd string) (seg, blk uint64, err error) {
+	stdout, stderr, err := runControlData(ctx, dd)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", errControlData, err)
+	}
+	if len(stdout) > controlDataMaxBytes || len(stderr) > controlDataMaxBytes {
+		return 0, 0, fmt.Errorf("%w: output larger than %d bytes", errControlData, controlDataMaxBytes)
+	}
+	if len(bytes.TrimSpace(stderr)) != 0 { // a bad CRC is a warning with exit 0
+		return 0, 0, fmt.Errorf("%w: stderr: %q", errControlData, bytes.TrimSpace(stderr))
+	}
+	return parseControlData(stdout)
+}
+
+// readWalGeometry resolves the geometry and the page magic of the data directory
+// dd offline (see the top of this file). A live server's major, when one answers,
+// must agree.
+func readWalGeometry(ctx context.Context, pool rowQuerier, dd string) (walGeom, error) {
+	major, err := readPGVersion(dd)
+	if err != nil {
+		return walGeom{}, err
+	}
+	magic, ok := majorMagic[major]
+	if !ok {
+		return walGeom{}, fmt.Errorf("PG_VERSION %d: %w", major, errWalMajor)
+	}
+	seg, blk, err := readControlGeometry(ctx, dd)
+	if err != nil {
+		return walGeom{}, err
+	}
+	g := walGeom{Seg: seg, Blk: blk, Magic: magic}
+	if !g.valid() {
+		return walGeom{}, fmt.Errorf("WAL geometry %d/%d: %w", seg, blk, errWalGeometry)
+	}
+	if pool != nil {
+		var row string
+		if pool.QueryRow(ctx, serverMajorQuery).Scan(&row) == nil { // no answer: no server runs
+			num, err := strconv.ParseUint(strings.TrimSpace(row), 10, 64)
+			if err != nil {
+				return walGeom{}, fmt.Errorf("server_version_num %q: %w", row, err)
+			}
+			if num/10000 != major {
+				return walGeom{}, fmt.Errorf("server_version_num %d, PG_VERSION %d: %w", num, major, errWalMajorMismatch)
+			}
+		}
+	}
+	return g, nil
+}

@@ -56,8 +56,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   WAL held in `pg_wal` (ranking only; admission is unchanged by it). An unreadable
   history, or a scan that cannot decide (no record ends at the switch point, a
   record continues over it, an invalid page, a short file), leaves it refused.
-- The WAL page magic is derived from the server major (`server_version_num`,
-  16 and 17 verified), not accepted from either: an unknown major refuses with an
+- The WAL page magic is derived from the major in `PG_VERSION` and the WAL
+  geometry from `pg_controldata`, both read offline (a live server's major must
+  agree; 16 and 17 verified), not accepted from either: an unknown major refuses with an
   alert before any file is scanned, and the other major's magic is invalid. Rule
   0' refuses a member whose `pg_wal` holds a valid segment of a timeline outside
   the lineage. CI runs the real-WAL tests on PostgreSQL 16 and 17.

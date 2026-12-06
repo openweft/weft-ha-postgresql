@@ -194,34 +194,6 @@ func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
 	return out, nil
 }
 
-// walGeometryQuery returns "<wal_segment_size in bytes> <wal_block_size>
-// <server_version_num>": the geometry of the files and the major that fixes the
-// page magic they carry.
-const walGeometryQuery = `/* weft-wal-geometry */ SELECT pg_size_bytes(current_setting('wal_segment_size'))::text || ' ' || current_setting('wal_block_size') || ' ' || current_setting('server_version_num')`
-
-// readWalGeometry reads wal_segment_size, wal_block_size and the page magic of
-// the server's major (server_version_num, through the table of verified majors).
-// A major that is not in the table is errWalMajor, before any file is scanned.
-func readWalGeometry(ctx context.Context, pool rowQuerier) (walGeom, error) {
-	var geomRow string
-	if err := pool.QueryRow(ctx, walGeometryQuery).Scan(&geomRow); err != nil {
-		return walGeom{}, fmt.Errorf("read WAL geometry: %w", err)
-	}
-	var seg, blk, num uint64
-	if n, _ := fmt.Sscanf(geomRow, "%d %d %d", &seg, &blk, &num); n != 3 {
-		return walGeom{}, fmt.Errorf("WAL geometry %q", geomRow)
-	}
-	magic, ok := magicOfVersionNum(num)
-	if !ok {
-		return walGeom{}, fmt.Errorf("server_version_num %d: %w", num, errWalMajor)
-	}
-	g := walGeom{Seg: seg, Blk: blk, Magic: magic}
-	if !g.valid() {
-		return walGeom{}, fmt.Errorf("WAL geometry %q: %w", geomRow, errWalGeometry)
-	}
-	return g, nil
-}
-
 // readLineage reads <dd>/pg_wal/<M>.history and the WAL geometry.
 func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32, log *slog.Logger) (*lineage, error) {
 	f, err := os.Open(filepath.Join(dd, "pg_wal", fmt.Sprintf("%08X.history", m)))
@@ -240,10 +212,10 @@ func readLineage(ctx context.Context, pool rowQuerier, dd string, m uint32, log 
 	if err != nil {
 		return nil, err
 	}
-	g, err := readWalGeometry(ctx, pool)
+	g, err := readWalGeometry(ctx, pool, dd)
 	if err != nil {
 		if log != nil {
-			log.Error("the server's WAL geometry or major version cannot be read: treating this member as not fresh, no WAL file is scanned", "err", err)
+			log.Error("the WAL geometry or major version cannot be read offline (PG_VERSION, pg_control) or disagrees with the running server: treating this member as not fresh, no WAL file is scanned", "err", err)
 		}
 		return nil, err
 	}

@@ -400,31 +400,11 @@ func TestScanParentWAL_ErrorOfTheFirstFileByName(t *testing.T) {
 	}
 }
 
-func TestReadWalGeometry_ErrorsByKind(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		row     string
-		isGeom  bool // the error is errWalGeometry
-		isMajor bool // the error is errWalMajor
-		wantErr bool
-		magic   uint16
-	}{
-		{"abc", false, false, true, 0},
-		{"16777216", false, false, true, 0},
-		{"16777216 8192", false, false, true, 0},
-		{"16777217 8192 160000", true, false, true, 0},
-		{"16777216 8192 160000", false, false, false, xlogPageMagic16},
-		{"16777216 8192 160004", false, false, false, xlogPageMagic16},
-		{"16777216 8192 170000", false, false, false, xlogPageMagic},
-		{"16777216 8192 170013", false, false, false, xlogPageMagic},
-		{"16777216 8192 150013", false, true, true, 0},
-		{"16777216 8192 180000", false, true, true, 0},
-		{"16777216 8192 90624", false, true, true, 0},
-		{"16777216 8192 0", false, true, true, 0},
-	} {
-		g, err := readWalGeometry(ctx, geomPool{fakeRow{val: tc.row}})
-		if (err != nil) != tc.wantErr || errors.Is(err, errWalGeometry) != tc.isGeom || errors.Is(err, errWalMajor) != tc.isMajor || g.Magic != tc.magic {
-			t.Errorf("%q: %+v, %v", tc.row, g, err)
-		}
+func TestReadWalGeometry_GeometryErrorIsTyped(t *testing.T) {
+	dd := t.TempDir()
+	useGeometry(t, dd, "16", 16<<20+1, 8192)
+	g, err := readWalGeometry(context.Background(), nil, dd)
+	if !errors.Is(err, errWalGeometry) || g != (walGeom{}) {
+		t.Errorf("%+v, %v; want errWalGeometry", g, err)
 	}
 }

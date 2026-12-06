@@ -61,6 +61,7 @@ func TestFlushLSN_FilePositionRanksAStandby(t *testing.T) {
 		{"primary ignores the files", "f", "4242", 4242},
 	} {
 		dd := t.TempDir()
+		useGeometry(t, dd, "17", g.Seg, g.Blk)
 		if err := os.Rename(dir, filepath.Join(dd, "pg_wal")); err != nil {
 			t.Fatal(err)
 		}
@@ -69,7 +70,7 @@ func TestFlushLSN_FilePositionRanksAStandby(t *testing.T) {
 			{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: tc.lsn},
 			{match: "pg_is_in_recovery", colName: "r", colOID: 16, value: tc.recovery},
 			{match: "data_directory", colName: "d", colOID: 25, value: dd},
-			{match: "weft-wal-geometry", colName: "g", colOID: 25, value: strconv.FormatUint(g.Seg, 10) + " " + strconv.FormatUint(g.Blk, 10) + " 170000"},
+			{match: "weft-server-major", colName: "g", colOID: 25, value: "170000"},
 		}), slogDiscard())
 		got, err := c.FlushLSN(newCtx(t))
 		c.Close()

@@ -86,17 +86,18 @@ const (
 )
 
 // majorMagic holds the verified server majors only, each with its
-// XLOG_PAGE_MAGIC. The expected magic is derived ONCE per scan from the server's
-// major (walGeom.Magic) and a page is judged against that one value: a page of
+// XLOG_PAGE_MAGIC. The expected magic is derived ONCE per scan from the major in
+// PG_VERSION, read offline with the geometry from pg_controldata (readWalGeometry;
+// a live server's major must agree) as walGeom.Magic, and a page is judged against that one value: a page of
 // the other major's magic is invalid. A major that is not in the table cannot be
 // read (errWalMajor): the member is not fresh and an alert is raised before any
 // file is scanned. Reading an unknown magic as "an invalid page" would make rules
 // 0, 1 and 2 see "no valid WAL past S" and admit (fail-open).
 var majorMagic = map[uint64]uint16{16: xlogPageMagic16, 17: xlogPageMagic}
 
-// magicOfVersionNum returns the page magic of the major of server_version_num
+// magicOfVersionNum returns the page magic of the major of a server_version_num
 // (PostgreSQL 10 and later: major * 10000 + minor), false for a major that is not
-// verified.
+// verified. Production reads the major from PG_VERSION; tests use this form.
 func magicOfVersionNum(num uint64) (uint16, bool) {
 	m, ok := majorMagic[num/10000]
 	return m, ok
