@@ -40,7 +40,6 @@ func (p fakePool) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 func noWAL(string, uint32, []uint32, uint64, walGeom) (bool, error) { return false, nil }
 
 func TestReadLineage_RefusesAnUnusableGeometry(t *testing.T) {
-	defer failOnPanic(t)
 	dd := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
 		t.Fatal(err)
@@ -82,7 +81,6 @@ func TestReadLineage_RefusesAnUnusableGeometry(t *testing.T) {
 // and no WAL file scanned. Reading its pages against a guessed magic would make
 // rules 0, 1 and 2 see "no valid WAL past S" and admit.
 func TestReadLineage_UnknownMajorAlertsAndNeverScans(t *testing.T) {
-	defer failOnPanic(t)
 	dd := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
 		t.Fatal(err)
@@ -127,7 +125,6 @@ func TestReadLineage_UnknownMajorAlertsAndNeverScans(t *testing.T) {
 // missing, unreadable, oversize or malformed history file. A refusal leaves the
 // member not fresh, so every one of them is asserted here by itself.
 func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
-	defer failOnPanic(t)
 	const good = "2\t0/5000000\tno recovery target specified\n"
 	for _, tc := range []struct {
 		name  string
@@ -168,7 +165,6 @@ func TestReadLineage_RefusesWhatItCannotReadInFull(t *testing.T) {
 // admits rests on the scan of pg_wal alone: false for a zero lineage and an
 // unknown parent, false when the scan finds WAL, true when it finds none.
 func TestLineageAdmits_Table(t *testing.T) {
-	defer failOnPanic(t)
 	sw := map[uint32]uint64{2: 50}
 	if (lineage{}).admits(2) {
 		t.Error("zero lineage admitted")
@@ -208,7 +204,6 @@ func TestLineageAdmits_Table(t *testing.T) {
 }
 
 func TestLineageDescendants(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name string
 		l    lineage
@@ -237,7 +232,6 @@ func TestLineageDescendants(t *testing.T) {
 // A scan that cannot reach a verdict leaves the member not fresh AND raises an
 // ERROR alert on the controller logger; a clean verdict raises none.
 func TestLineageAdmits_AlertsWhenTheWALCannotBeRead(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name  string
 		scan  func(string, uint32, []uint32, uint64, walGeom) (bool, error)
@@ -267,7 +261,6 @@ func TestLineageAdmits_AlertsWhenTheWALCannotBeRead(t *testing.T) {
 // Each cause of "cannot read", through the real scan on crafted files, is not
 // fresh and raises the alert.
 func TestLineageAdmits_EachCannotReadCauseAlerts(t *testing.T) {
-	defer failOnPanic(t)
 	const s = segS*(1<<20) + endOff
 	g := testGeom
 	for _, tc := range []struct {

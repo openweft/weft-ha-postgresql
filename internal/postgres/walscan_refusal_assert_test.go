@@ -22,7 +22,6 @@ func noPanic(t *testing.T, name string, f func()) {
 
 // The first-page header of a short buffer is refused, at 19 bytes and at 0.
 func TestParsePageHeader_ShortBufferIsRefused(t *testing.T) {
-	defer failOnPanic(t)
 	for _, n := range []int{0, 1, 19} {
 		noPanic(t, "short header", func() {
 			if _, ok := parsePageHeader(make([]byte, n), exactTLI(2), 0, smallGeom, false); ok {
@@ -34,7 +33,6 @@ func TestParsePageHeader_ShortBufferIsRefused(t *testing.T) {
 
 // A name that is not 24 characters is not a segment name, on either side of 24.
 func TestParseWalName_LengthIsExactly24(t *testing.T) {
-	defer failOnPanic(t)
 	good := walFileName(2, 3, testGeom.Seg)
 	if len(good) != 24 {
 		t.Fatalf("walFileName gave %q", good)
@@ -54,7 +52,6 @@ func TestParseWalName_LengthIsExactly24(t *testing.T) {
 // An invalid geometry is refused by scanLineage before any file is looked at:
 // the member is not fresh.
 func TestScanLineage_InvalidGeometryIsRefusedFirst(t *testing.T) {
-	defer failOnPanic(t)
 	noPanic(t, "scanLineage", func() {
 		dir := t.TempDir()
 		for _, g := range []walGeom{{}, {Seg: testGeom.Seg, Blk: testGeom.Blk}, {Seg: testGeom.Seg, Blk: testGeom.Blk, Magic: 0xffff}} {
@@ -67,7 +64,6 @@ func TestScanLineage_InvalidGeometryIsRefusedFirst(t *testing.T) {
 
 // A failing read inside a record is returned as that error, never a record.
 func TestReadRecord_PageErrorIsReturned(t *testing.T) {
-	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	img.rec(100)
 	w := &walSeg{r: &fakeReader{failAt: 1, failErr: errTestBoom}, size: smallGeom.Seg, g: smallGeom, tli: exactTLI(2), base: img.base()}
@@ -80,7 +76,6 @@ func TestReadRecord_PageErrorIsReturned(t *testing.T) {
 
 // A directory where the switch segment's file should be is refused, not walked.
 func TestScanLineage_UnopenableSegmentIsRefusedWithoutCrashing(t *testing.T) {
-	defer failOnPanic(t)
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, walFileName(tlT, segS, testGeom.Seg)), 0o700); err != nil {
 		t.Fatal(err)

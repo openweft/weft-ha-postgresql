@@ -33,7 +33,6 @@ func commitAnswers(current string) []mockQuery {
 }
 
 func TestSyncCommitInForce_Verdict(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		setting string
 		want    bool
@@ -48,7 +47,6 @@ func TestSyncCommitInForce_Verdict(t *testing.T) {
 }
 
 func TestEnsureSyncCommit_WritesOnWhenBelowOn(t *testing.T) {
-	defer failOnPanic(t)
 	for _, weak := range []string{"off", "local", "remote_write"} {
 		dsn, rec := startRecordingMock(t, commitAnswers(weak))
 		c := NewLocalController(dsn, slogDiscard())
@@ -68,7 +66,6 @@ func TestEnsureSyncCommit_WritesOnWhenBelowOn(t *testing.T) {
 }
 
 func TestEnsureSyncCommit_LeavesOnAndRemoteApplyAlone(t *testing.T) {
-	defer failOnPanic(t)
 	for _, ok := range []string{"on", "remote_apply"} {
 		dsn, rec := startRecordingMock(t, commitAnswers(ok))
 		c := NewLocalController(dsn, slogDiscard())
@@ -85,7 +82,6 @@ func TestEnsureSyncCommit_LeavesOnAndRemoteApplyAlone(t *testing.T) {
 }
 
 func TestEnsureSyncCommit_Errors(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name    string
 		answers []mockQuery
@@ -113,31 +109,16 @@ func TestEnsureSyncCommit_Errors(t *testing.T) {
 }
 
 func TestSyncCommit_ReadAndConnectErrors(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_file_settings", queryErr: "boom"}}), slogDiscard())
 	got, err := c.SyncCommitInForce(newCtx(t))
 	c.Close()
 	if err == nil || got || !strings.Contains(err.Error(), "read synchronous_commit") {
 		t.Fatalf("query failure: %v, %v; want false and a read error", got, err)
 	}
-
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	if got, err := bad.SyncCommitInForce(newCtx(t)); err == nil || got {
-		t.Fatalf("SyncCommitInForce bad DSN: %v, %v", got, err)
-	}
-	if err := bad.EnsureSyncCommit(newCtx(t)); err == nil {
-		t.Fatal("EnsureSyncCommit bad DSN: no error")
-	}
-	if n, err := bad.AuditSyncCommitOverrides(newCtx(t)); err == nil || n != 0 {
-		t.Fatalf("AuditSyncCommitOverrides bad DSN: %d, %v", n, err)
-	}
 }
 
 func TestAuditSyncCommitOverrides_CountsLogsAndExports(t *testing.T) {
-	defer
 	// Three entries: two weak, one "on". The count is decided in Go.
-	failOnPanic(t)
 
 	dsn, rec := startRecordingMock(t, []mockQuery{{match: "pg_db_role_setting", colName: "string_agg", colOID: 25,
 		value: "synchronous_commit=off\nsynchronous_commit=on\nsynchronous_commit=remote_write"}})
@@ -186,7 +167,6 @@ func TestAuditSyncCommitOverrides_CountsLogsAndExports(t *testing.T) {
 // D1 (review of c37a38c): the old SQL took substr(s, 19), which starts at the
 // '=' sign, so EVERY override, "on" included, was counted as weak.
 func TestCountWeakOverrides(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		in   string
 		want int
@@ -211,7 +191,6 @@ func TestCountWeakOverrides(t *testing.T) {
 }
 
 func TestParseSetting(t *testing.T) {
-	defer failOnPanic(t)
 	k, v, ok := parseSetting("a=b=c")
 	if !ok || k != "a" || v != "b=c" {
 		t.Fatalf("got %q %q %v", k, v, ok)
@@ -238,7 +217,6 @@ func FuzzCountWeakOverrides(f *testing.F) {
 }
 
 func TestAuditSyncCommitOverrides_ErrorResetsGauge(t *testing.T) {
-	defer failOnPanic(t)
 	metrics.SyncCommitOverrides.Set(5)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_db_role_setting", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
@@ -252,7 +230,6 @@ func TestAuditSyncCommitOverrides_ErrorResetsGauge(t *testing.T) {
 
 // D3: the server value is the file value, never the session's current_setting.
 func TestSyncCommit_ReadsFileValueNotSessionValue(t *testing.T) {
-	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, commitAnswers("off"))
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -267,7 +244,6 @@ func TestSyncCommit_ReadsFileValueNotSessionValue(t *testing.T) {
 }
 
 func TestAuditSyncCommitOverrides_ReadError(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_db_role_setting", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.AuditSyncCommitOverrides(newCtx(t)); err == nil || !strings.Contains(err.Error(), "pg_db_role_setting") {

@@ -30,7 +30,6 @@ func refuses(t *testing.T, name string, f func() error) {
 // Every entry point that opens the pool returns the connection error and does
 // nothing else (no query on a nil pool, no refusal for another reason).
 func TestEveryEntryPointReturnsTheConnectionError(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController("postgres://%zz", slogDiscard())
 	defer c.Close()
 	ctx := newCtx(t)
@@ -60,7 +59,6 @@ func TestEveryEntryPointReturnsTheConnectionError(t *testing.T) {
 // A server that answers ” (no timeline known) gives 0 and no error: the
 // election is blocked, nothing is announced, and nothing reads past the answer.
 func TestTimeline_EmptyAnswerIsZeroNotAnError(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{
 		promotePrivAnswer("t", ""),
 		{match: "pg_is_in_recovery", colName: "coalesce", colOID: 25, value: ""},

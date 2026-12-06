@@ -178,7 +178,6 @@ func newCtx(t *testing.T) context.Context {
 }
 
 func TestLocalController_RoleOverWire(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name     string
 		inRecov  string
@@ -188,7 +187,6 @@ func TestLocalController_RoleOverWire(t *testing.T) {
 		{"replica", "t", RoleReplica},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			defer failOnPanic(t)
 			dsn := startMockPostgres(t, []mockQuery{{match: "pg_is_in_recovery", colName: "pg_is_in_recovery", colOID: 16, value: tc.inRecov}})
 			c := NewLocalController(dsn, slogDiscard())
 			t.Cleanup(c.Close)
@@ -201,7 +199,6 @@ func TestLocalController_RoleOverWire(t *testing.T) {
 }
 
 func TestLocalController_RoleError(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{{match: "pg_is_in_recovery", queryErr: "boom"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -211,7 +208,6 @@ func TestLocalController_RoleError(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNOverWire(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "123456"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -222,7 +218,6 @@ func TestLocalController_FlushLSNOverWire(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNNegative(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "-1"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -232,9 +227,7 @@ func TestLocalController_FlushLSNNegative(t *testing.T) {
 }
 
 func TestLocalController_PromoteOverWire(t *testing.T) {
-	defer failOnPanic(t)
 	t.Run("success", func(t *testing.T) {
-		defer failOnPanic(t)
 		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "t"}})
 		c := NewLocalController(dsn, slogDiscard())
 		t.Cleanup(c.Close)
@@ -243,7 +236,6 @@ func TestLocalController_PromoteOverWire(t *testing.T) {
 		}
 	})
 	t.Run("returns false", func(t *testing.T) {
-		defer failOnPanic(t)
 		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "f"}})
 		c := NewLocalController(dsn, slogDiscard())
 		t.Cleanup(c.Close)
@@ -254,7 +246,6 @@ func TestLocalController_PromoteOverWire(t *testing.T) {
 }
 
 func TestLocalController_DemoteOverWire(t *testing.T) {
-	defer failOnPanic(t)
 	ok := []mockQuery{
 		{match: "primary_conninfo", colName: "x", colOID: 25, value: "ok"},
 		{match: "pg_reload_conf", colName: "pg_reload_conf", colOID: 16, value: "t"},
@@ -284,7 +275,6 @@ func TestLocalController_DemoteOverWire(t *testing.T) {
 }
 
 func TestLocalController_ConfigureSyncStandbysOverWire(t *testing.T) {
-	defer failOnPanic(t)
 	answers := []mockQuery{
 		{match: "synchronous_standby_names", colName: "x", colOID: 25, value: "ok"},
 		{match: "pg_reload_conf", colName: "pg_reload_conf", colOID: 16, value: "t"},
@@ -314,33 +304,7 @@ func TestLocalController_ConfigureSyncStandbysOverWire(t *testing.T) {
 	}
 }
 
-func TestLocalController_ConnectErrors(t *testing.T) {
-	defer
-	// A DSN pgx cannot parse makes connect() fail; every method surfaces it.
-	failOnPanic(t)
-
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	ctx := newCtx(t)
-	if _, err := bad.Role(ctx); err == nil {
-		t.Fatal("Role should error on bad DSN")
-	}
-	if _, err := bad.FlushLSN(ctx); err == nil {
-		t.Fatal("FlushLSN should error on bad DSN")
-	}
-	if err := bad.Promote(ctx); err == nil {
-		t.Fatal("Promote should error on bad DSN")
-	}
-	if err := bad.Demote(ctx, "x"); err == nil {
-		t.Fatal("Demote should error on bad DSN")
-	}
-	if err := bad.ConfigureSyncStandbys(ctx, nil); err == nil {
-		t.Fatal("ConfigureSyncStandbys should error on bad DSN")
-	}
-}
-
 func TestLocalController_ConnectCachedAndClose(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{
 		{match: "pg_is_in_recovery", colName: "pg_is_in_recovery", colOID: 16, value: "f"},
 	}), slogDiscard())
@@ -356,7 +320,6 @@ func TestLocalController_ConnectCachedAndClose(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNQueryError(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.FlushLSN(newCtx(t)); err == nil {
@@ -365,7 +328,6 @@ func TestLocalController_FlushLSNQueryError(t *testing.T) {
 }
 
 func TestLocalController_PromoteQueryError(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if err := c.Promote(newCtx(t)); err == nil {

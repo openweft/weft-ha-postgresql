@@ -11,7 +11,6 @@ import (
 // it from the WAL file name of its write position (the first 8 hex digits are
 // the timeline ID, PostgreSQL 17 docs 25.3.6) and a standby from its receiver.
 func TestTimeline_Sources(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name, value string
 		want        uint32
@@ -37,7 +36,6 @@ func TestTimeline_Sources(t *testing.T) {
 // A standby whose receiver stopped (the old primary died) keeps the timeline
 // it last received on; the stale checkpoint value must not replace it.
 func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
-	defer failOnPanic(t)
 	answers := []mockQuery{{match: "received_tli", colName: "tli", colOID: 25, value: "r5"}}
 	dsn, _ := startRecordingMock(t, answers)
 	c := NewLocalController(dsn, slogDiscard())
@@ -59,7 +57,6 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 // Cold start: the standby is still replaying local WAL, so even a cached
 // timeline is not vouched for; it announces 0 until its WAL has ended.
 func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{walGate("f"), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -70,7 +67,6 @@ func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
 }
 
 func TestTimeline_GateErrorPropagates(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{
 		{match: "backend_type", queryErr: "boom"},
 		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
@@ -82,7 +78,6 @@ func TestTimeline_GateErrorPropagates(t *testing.T) {
 }
 
 func TestTimeline_RejectsGarbage(t *testing.T) {
-	defer failOnPanic(t)
 	for _, v := range []string{"r-1", "r4294967296", "wZZZZZZZZ", "x3", "r"} {
 		c := NewLocalController(startMockPostgres(t, []mockQuery{
 			{match: "received_tli", colName: "tli", colOID: 25, value: v}}), slogDiscard())
@@ -94,7 +89,6 @@ func TestTimeline_RejectsGarbage(t *testing.T) {
 }
 
 func TestTimeline_QueryUsesTheCurrentWAL(t *testing.T) {
-	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, []mockQuery{{match: "received_tli", colName: "tli", colOID: 25, value: "r2"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)

@@ -12,7 +12,6 @@ import (
 // The production runControlVersion, against a pg_controldata that is a script on
 // a PATH of its own: absent, failing, and answering.
 func TestRunControlVersion_RealRunner(t *testing.T) {
-	defer failOnPanic(t)
 	ctx := newCtx(t)
 	empty := t.TempDir()
 	t.Setenv("PATH", empty)

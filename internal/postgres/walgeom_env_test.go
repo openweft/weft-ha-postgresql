@@ -10,7 +10,6 @@ import (
 // the parent runs in: a translated label or CRC warning would be read as a
 // missing line or a clean file.
 func TestControlCommand_EnvironmentIsExactlyLCAllCAndPath(t *testing.T) {
-	defer failOnPanic(t)
 	t.Setenv("LC_ALL", "fr_FR.UTF-8")
 	t.Setenv("LC_MESSAGES", "fr_FR.UTF-8")
 	t.Setenv("LANG", "fr_FR.UTF-8")

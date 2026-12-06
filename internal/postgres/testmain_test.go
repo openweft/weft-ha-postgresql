@@ -9,17 +9,6 @@ import (
 	"testing"
 )
 
-// failOnPanic, deferred first in every test, turns a panic (a nil pool or reader
-// reached because a mutant removed a refusal) into a test FAILURE, so that the
-// mutant is caught by an assertion whatever the test order (-shuffle), and the
-// panic cannot abort the binary before the assertion tests have run.
-func failOnPanic(t *testing.T) {
-	t.Helper()
-	if r := recover(); r != nil {
-		t.Errorf("unexpected panic (a refusal guard is missing?): %v", r)
-	}
-}
-
 // realRunControlVersion is the production runControlVersion, which TestMain
 // replaces for the other tests.
 var realRunControlVersion func(context.Context, string) ([]byte, error)

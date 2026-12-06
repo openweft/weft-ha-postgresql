@@ -134,7 +134,6 @@ func scanT(dir string, desc []uint32, sOff uint64) (bool, error) {
 }
 
 func TestRule2_WalkOfTheSwitchSegment(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name  string
 		build func(s *segImg)
@@ -182,7 +181,6 @@ func TestRule2_WalkOfTheSwitchSegment(t *testing.T) {
 }
 
 func TestRule2_NoFileAtTheSwitchSegmentAdmits(t *testing.T) {
-	defer failOnPanic(t)
 	dir := t.TempDir()
 	put(t, dir, tlT, twoRecs(tlT, segS-1), "")
 	if got, err := scanT(dir, nil, endOff); got || err != nil {
@@ -194,10 +192,8 @@ func TestRule2_NoFileAtTheSwitchSegmentAdmits(t *testing.T) {
 }
 
 func TestRule2_AFirstPageThatContinuesTheParent(t *testing.T) {
-	defer
 	// The file's first page continues a record of the previous segment (100 bytes
 	// after the header), the chain starts after it.
-	failOnPanic(t)
 
 	s := newSeg(testGeom, tlT, segS)
 	s.pageHdr(0, xlpFirstContrec, 100)
@@ -221,7 +217,6 @@ func TestRule2_AFirstPageThatContinuesTheParent(t *testing.T) {
 }
 
 func TestRule1_TimelineFilesPastTheSwitchSegment(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name   string
 		img    func() *segImg
@@ -276,7 +271,6 @@ func TestRule1_TimelineFilesPastTheSwitchSegment(t *testing.T) {
 }
 
 func TestRule0a_DescendantFilesPastTheSwitchSegment(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name  string
 		desc  []uint32
@@ -319,10 +313,8 @@ func TestRule0a_DescendantFilesPastTheSwitchSegment(t *testing.T) {
 }
 
 func TestRule0b_DescendantFileAtTheSwitchSegment(t *testing.T) {
-	defer
 	// T's own file ends at S; the file of T+1 for the same segment is a copy of the
 	// parent's bytes (pages say T) that goes on after S.
-	failOnPanic(t)
 
 	for _, tc := range []struct {
 		name string
@@ -348,9 +340,7 @@ func TestRule0b_DescendantFileAtTheSwitchSegment(t *testing.T) {
 }
 
 func TestScan_NoDescendantNoFalseAlarm(t *testing.T) {
-	defer
 	// WAL of a timeline that is not T or a descendant is not the parent's.
-	failOnPanic(t)
 
 	dir := t.TempDir()
 	put(t, dir, 7, twoRecs(7, segS+1), "")
@@ -361,7 +351,6 @@ func TestScan_NoDescendantNoFalseAlarm(t *testing.T) {
 }
 
 func TestScan_CannotRead(t *testing.T) {
-	defer failOnPanic(t)
 	good := func(t *testing.T) string {
 		dir := t.TempDir()
 		put(t, dir, tlT, twoRecs(tlT, segS), "")
@@ -369,10 +358,12 @@ func TestScan_CannotRead(t *testing.T) {
 	}
 	run := func(name string, dir string, desc []uint32, sOff uint64) {
 		t.Helper()
-		got, err := scanT(dir, desc, sOff)
-		if err == nil || got {
-			t.Errorf("%s: holds = %v, err = %v", name, got, err)
-		}
+		noPanic(t, name, func() {
+			got, err := scanT(dir, desc, sOff)
+			if err == nil || got {
+				t.Errorf("%s: holds = %v, err = %v", name, got, err)
+			}
+		})
 	}
 	// A file at S shorter than a page header.
 	dir := t.TempDir()
@@ -452,11 +443,9 @@ func TestScan_CannotRead(t *testing.T) {
 }
 
 func TestScan_StableAcrossDirectoryOrder(t *testing.T) {
-	defer
 	// Whatever the order of the entries, the verdict is the same: both a refusing
 	// file and an unreadable one are present, and the refusal must always win or
 	// the error always must, never one or the other by luck.
-	failOnPanic(t)
 
 	dir := t.TempDir()
 	put(t, dir, tlT, newSeg(testGeom, tlT, segS+1), "")
@@ -471,9 +460,7 @@ func TestScan_StableAcrossDirectoryOrder(t *testing.T) {
 }
 
 func TestWalEndPosition(t *testing.T) {
-	defer
 	// No file: 0.
-	failOnPanic(t)
 
 	if got, err := walEndPosition(t.TempDir(), testGeom); got != 0 || err != nil {
 		t.Errorf("empty: %d %v", got, err)
@@ -537,7 +524,10 @@ func TestWalEndPosition(t *testing.T) {
 }
 
 func TestWalNames(t *testing.T) {
-	defer failOnPanic(t)
+	noPanic(t, "walNames", func() { walNamesBody(t) })
+}
+
+func walNamesBody(t *testing.T) {
 	for _, seg := range []uint64{1 << 20, 16 << 20, 1 << 30} {
 		for _, segno := range []uint64{0, 1, 255, 4096, 4294967295 / seg * 3} {
 			name := walFileName(7, segno, seg)
@@ -572,7 +562,6 @@ func TestWalNames(t *testing.T) {
 }
 
 func TestParsePageHeader(t *testing.T) {
-	defer failOnPanic(t)
 	g := testGeom
 	good := newSeg(g, 2, 3).bytes()[:g.Blk]
 	mut := func(f func(b []byte)) []byte { b := append([]byte(nil), good...); f(b); return b }
@@ -617,7 +606,6 @@ func TestParsePageHeader(t *testing.T) {
 }
 
 func TestTliRange(t *testing.T) {
-	defer failOnPanic(t)
 	r := tliRange{3, 5}
 	for tli, want := range map[uint32]bool{2: false, 3: true, 4: true, 5: true, 6: false} {
 		if r.has(tli) != want {
@@ -630,7 +618,6 @@ func TestTliRange(t *testing.T) {
 }
 
 func TestWalGeomValid(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		g  walGeom
 		ok bool

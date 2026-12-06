@@ -6,7 +6,6 @@ import (
 )
 
 func TestTimeline_QueryError(t *testing.T) {
-	defer failOnPanic(t)
 	e := NewLocalController(startMockPostgres(t, []mockQuery{{match: "received_tli", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(e.Close)
 	if _, err := e.Timeline(newCtx(t)); err == nil {
@@ -16,7 +15,6 @@ func TestTimeline_QueryError(t *testing.T) {
 
 // Only walsenders in state 'streaming' count, and names match with ASCII folding.
 func TestStreamingAmong(t *testing.T) {
-	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, []mockQuery{
 		{match: "FROM pg_stat_replication", colName: "n", colOID: 25, value: "x\x01y"}})
 	c := NewLocalController(dsn, slogDiscard())
@@ -40,7 +38,6 @@ func TestStreamingAmong(t *testing.T) {
 }
 
 func TestStreamingAmong_NoneAndErrors(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{
 		{match: "FROM pg_stat_replication", colName: "n", colOID: 25, value: ""}}), slogDiscard())
 	t.Cleanup(c.Close)
@@ -51,18 +48,5 @@ func TestStreamingAmong_NoneAndErrors(t *testing.T) {
 	t.Cleanup(e.Close)
 	if _, err := e.StreamingAmong(newCtx(t), []string{"x"}); err == nil || !strings.Contains(err.Error(), "read pg_stat_replication") {
 		t.Fatalf("query failure: %v", err)
-	}
-}
-
-// An unreachable server is an error, never an empty answer.
-func TestTimelineAndStreamingAmong_ConnectFailure(t *testing.T) {
-	defer failOnPanic(t)
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	if got, err := bad.Timeline(newCtx(t)); err == nil || got != 0 {
-		t.Fatalf("Timeline on a bad DSN: %d, %v; want 0 and an error", got, err)
-	}
-	if got, err := bad.StreamingAmong(newCtx(t), []string{"x"}); err == nil || got != nil {
-		t.Fatalf("StreamingAmong on a bad DSN: %v, %v; want nil and an error", got, err)
 	}
 }

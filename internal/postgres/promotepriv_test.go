@@ -22,7 +22,6 @@ func promotePrivAnswer(value, queryErr string) mockQuery {
 // EXECUTE; a false or a failed check is an Error alert and a refusal, with no
 // pg_promote call sent.
 func TestPromote_PrivilegeGate(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name, value, queryErr string
 		refuse                bool
@@ -58,7 +57,6 @@ func TestPromote_PrivilegeGate(t *testing.T) {
 // C': the check made before phase 1 refuses without pg_promote and alerts at
 // EVERY call; the query names the function in pg_catalog.
 func TestPromotePrivilege_AlertsEveryCall(t *testing.T) {
-	defer failOnPanic(t)
 	var buf bytes.Buffer
 	dsn, sqls := startRecordingMock(t, []mockQuery{promotePrivAnswer("f", "")})
 	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
@@ -92,17 +90,17 @@ func TestPromotePrivilege_AlertsEveryCall(t *testing.T) {
 
 // A URI that cannot be parsed is an error, not a refusal to wait on.
 func TestPromotePrivilege_UnparseableURI(t *testing.T) {
-	defer failOnPanic(t)
-	c := NewLocalController("postgres://%zz", slogDiscard())
-	defer c.Close()
-	if err := c.PromotePrivilege(newCtx(t)); err == nil || errors.Is(err, ErrPrivileges) {
-		t.Errorf("err = %v; want the connection error", err)
-	}
+	guarded(t, "unparsable URI", func() {
+		c := NewLocalController("postgres://%zz", slogDiscard())
+		defer c.Close()
+		if err := c.PromotePrivilege(newCtx(t)); err == nil || errors.Is(err, ErrPrivileges) {
+			t.Errorf("err = %v; want the connection error", err)
+		}
+	})
 }
 
 // Every new connection re-checks the privilege and alerts, without failing it.
 func TestConnect_AlertsWhenPromotePrivilegeIsMissing(t *testing.T) {
-	defer failOnPanic(t)
 	var buf bytes.Buffer
 	dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("f", ""),
 		{match: "pg_is_in_recovery", colName: "pg_is_in_recovery", colOID: 16, value: "t"}})
@@ -122,7 +120,6 @@ func TestConnect_AlertsWhenPromotePrivilegeIsMissing(t *testing.T) {
 // announce nothing, and never take the no-receiver path. Zero rows is still "no
 // receiver"; a full row is normal.
 func TestTimeline_UnreadableReceiverFailsClosed(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name, ans string
 		want      uint32
@@ -168,7 +165,6 @@ func TestTimeline_UnreadableReceiverFailsClosed(t *testing.T) {
 // alone: PG_VERSION, pg_control (through pg_controldata) and the WAL scan send no
 // SQL. A nil pool cannot answer one, and the run must not need it.
 func TestColdStart_FreshnessNeedsNoSQL(t *testing.T) {
-	defer failOnPanic(t)
 	dd := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
 		t.Fatal(err)

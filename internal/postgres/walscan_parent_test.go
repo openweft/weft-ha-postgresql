@@ -8,7 +8,6 @@ import (
 // lists after T (ids skip, 2->4), and each one is scanned from its OWN parent's
 // switch point, the entry before it in that file, not from U-1's.
 func TestLineageDescendants_ParentsFollowTheHistoryChain(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name string
 		l    lineage
@@ -40,7 +39,6 @@ func TestLineageDescendants_ParentsFollowTheHistoryChain(t *testing.T) {
 // A file of U below the segment of S_p (p = U's parent) is a copy or stale:
 // the scan of U starts at max(S_T, S_p).
 func TestScanLineage_DescendantStartsAtItsParentsSwitchPoint(t *testing.T) {
-	defer failOnPanic(t)
 	seg := testGeom.Seg
 	// History 2 -> 3 -> 5: S_2 inside segment 3, S_3 at the start of segment 6.
 	l := lineage{Switch: map[uint32]uint64{2: segS*seg + endOff, 3: 6 * seg}, Max: 5}

@@ -11,7 +11,6 @@ func settledAnswer(violations string) []mockQuery {
 
 // The verdict is "no connected walsender contradicts the list".
 func TestSyncStandbysSettled_Verdict(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		violations string
 		want       bool
@@ -30,7 +29,6 @@ func TestSyncStandbysSettled_Verdict(t *testing.T) {
 // and must match names with ASCII-only folding on both sides (syncrep.c uses
 // pg_strcasecmp; a non-C database would lower() non-ASCII letters too).
 func TestSyncStandbysSettled_QueryShape(t *testing.T) {
-	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, settledAnswer("0"))
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -57,17 +55,10 @@ func TestSyncStandbysSettled_QueryShape(t *testing.T) {
 }
 
 func TestSyncStandbysSettled_Errors(t *testing.T) {
-	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_stat_replication", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	got, err := c.SyncStandbysSettled(newCtx(t), []string{"s2"})
 	if err == nil || got || !strings.Contains(err.Error(), "read pg_stat_replication") {
 		t.Fatalf("query failure: %v, %v; want false and a read error", got, err)
-	}
-
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	if got, err := bad.SyncStandbysSettled(newCtx(t), nil); err == nil || got {
-		t.Fatalf("bad DSN: %v, %v; want false and an error", got, err)
 	}
 }

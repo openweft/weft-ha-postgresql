@@ -15,7 +15,6 @@ import (
 // mismatch, not through a garbage parse. The outputs are built to pg_controldata's
 // printed format; the real files are read by the pgintegration lane.
 func TestReadWalGeometry_ControlVersionAgainstMajor(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name   string
 		major  string
@@ -60,7 +59,6 @@ func TestReadWalGeometry_ControlVersionAgainstMajor(t *testing.T) {
 // or CRC one, on the first read, with no retry. A wrong version with a CRC
 // warning is a version refusal, also without retry; the CRC is judged last.
 func TestReadWalGeometry_CheckOrder(t *testing.T) {
-	defer failOnPanic(t)
 	crc := []byte("WARNING: Calculated CRC checksum does not match value stored in file.\n")
 	for _, tc := range []struct {
 		name    string
@@ -108,7 +106,6 @@ func TestReadWalGeometry_CheckOrder(t *testing.T) {
 // PG_VERSION that cannot be read, or a major with no verified magic, is refused
 // with its own cause and before pg_controldata is run.
 func TestReadWalGeometry_PGVersionRefusals(t *testing.T) {
-	defer failOnPanic(t)
 	calls := 0
 	stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
 		calls++
@@ -174,7 +171,6 @@ func TestReadWalGeometry_PGVersionRefusals(t *testing.T) {
 // The installation's major is judged before pg_control is read: a pg_controldata
 // of another major is refused under its own error, with no pg_control read.
 func TestReadWalGeometry_BinaryMajorIsJudgedFirst(t *testing.T) {
-	defer failOnPanic(t)
 	boom := errors.New("boom")
 	for _, tc := range []struct {
 		name, out string
@@ -224,7 +220,6 @@ func TestReadWalGeometry_BinaryMajorIsJudgedFirst(t *testing.T) {
 }
 
 func TestReadWalGeometry_ControlVersionLineRefusals(t *testing.T) {
-	defer failOnPanic(t)
 	dd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("17\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -244,7 +239,6 @@ func TestReadWalGeometry_ControlVersionLineRefusals(t *testing.T) {
 // A torn read (CRC warning) that succeeds on retry is accepted; one that never
 // does is refused after the bound.
 func TestReadWalGeometry_TornReadRetries(t *testing.T) {
-	defer failOnPanic(t)
 	dd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("16\n"), 0o600); err != nil {
 		t.Fatal(err)

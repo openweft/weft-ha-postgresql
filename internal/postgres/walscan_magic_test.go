@@ -4,7 +4,6 @@ import "testing"
 
 // The table holds the verified majors only, 16 and 17, each with its magic.
 func TestMagicOfVersionNum_VerifiedMajorsOnly(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct {
 		num  uint64
 		want uint16
@@ -32,7 +31,6 @@ func TestMagicOfVersionNum_VerifiedMajorsOnly(t *testing.T) {
 // major's magic is invalid, so a 16 page on a 17 server (and the reverse) is not
 // a page.
 func TestParsePageHeader_OtherMajorsMagicIsInvalid(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tc := range []struct{ server, page uint16 }{
 		{xlogPageMagic, xlogPageMagic16},
 		{xlogPageMagic16, xlogPageMagic},
@@ -56,7 +54,6 @@ func TestParsePageHeader_OtherMajorsMagicIsInvalid(t *testing.T) {
 // 16 page) finds no valid WAL past S through the scan, and the geometry is what
 // fixes the magic; with a 16 server the same file is WAL and refuses.
 func TestScan_CraftedOtherMajorPageIsInvalid(t *testing.T) {
-	defer failOnPanic(t)
 	g17, g16 := testGeom, testGeom
 	g17.Magic, g16.Magic = xlogPageMagic, xlogPageMagic16
 	for _, tc := range []struct {
@@ -81,7 +78,6 @@ func TestScan_CraftedOtherMajorPageIsInvalid(t *testing.T) {
 // Each per-rule case runs on both majors: the scan reads the pages of 16 and of
 // 17 alike, each against its own magic.
 func TestRules_BothMajors(t *testing.T) {
-	defer failOnPanic(t)
 	saved := testGeom
 	defer func() { testGeom = saved }()
 	for _, m := range []struct {
@@ -113,7 +109,6 @@ func TestRules_BothMajors(t *testing.T) {
 // A zero lineage (what the controller keeps when the geometry or the major cannot
 // be read: TestReadLineage_UnknownMajorAlertsAndNeverScans) admits nothing.
 func TestAdmits_ZeroLineageAdmitsNothing(t *testing.T) {
-	defer failOnPanic(t)
 	for _, tli := range []uint32{0, 1, 2, 3} {
 		if (lineage{}).admits(tli) {
 			t.Errorf("a zero lineage admitted timeline %d", tli)

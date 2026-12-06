@@ -87,7 +87,6 @@ func recycledFiles(t *testing.T, dir string, g walGeom) int {
 // timeline 1 with a valid first page one segment past S is reported.
 // Not verified here: an unclean-shutdown crash that leaves flushed WAL past S.
 func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
-	defer failOnPanic(t)
 	a, b, c := buildCluster(t)
 	_ = a
 	s, g := switchPointOf(t, b)
@@ -205,7 +204,6 @@ func TestPG_ParentTimelineScanOnRealWAL(t *testing.T) {
 // The skip is the record that this case runs on crafted files only
 // (TestRule0a_DescendantFilesPastTheSwitchSegment), never a silent pass.
 func TestPG_TwoDescendantsFirstPageTimelineOnRealWAL(t *testing.T) {
-	defer failOnPanic(t)
 	t.Skip("not drivable: the pgintegration harness builds two timelines; the T+2 first-page case is covered on crafted files only")
 }
 
@@ -213,7 +211,6 @@ func TestPG_TwoDescendantsFirstPageTimelineOnRealWAL(t *testing.T) {
 // run a 17 server (and PG16 a 16), and the magic read from it is the one of that
 // major. WEFT_PG_MAJOR is set by CI; a local run without it is skipped explicitly.
 func TestPG_ServerMajorIsTheLanes(t *testing.T) {
-	defer failOnPanic(t)
 	want := os.Getenv("WEFT_PG_MAJOR")
 	if want == "" {
 		t.Skip("WEFT_PG_MAJOR is not set (CI sets it per lane)")
@@ -249,7 +246,6 @@ func TestPG_ServerMajorIsTheLanes(t *testing.T) {
 // (one segment of the old sibling, valid first page, h > T) is asserted on crafted
 // files in TestAdmits_RewoundNodeSiblingSegmentWindow.
 func TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL(t *testing.T) {
-	defer failOnPanic(t)
 	t.Skip("not drivable: without an archive two promotions of one parent both take timeline T+1, so a sibling timeline with its own id cannot be built under archive_mode off; covered on crafted files in TestAdmits_RewoundNodeSiblingSegmentWindow")
 }
 
@@ -258,7 +254,6 @@ func TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL(t *testing.T) {
 // of a clean copy and a corrupted copy is still refused (the command's own
 // environment is LC_ALL=C).
 func TestPG_RealControlFileUnderAFrenchParentLocale(t *testing.T) {
-	defer failOnPanic(t)
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	run(t, "initdb", "-D", src, "-U", "postgres", "--auth=trust") // before the French environment
@@ -321,7 +316,6 @@ func TestPG_RealControlFileUnderAFrenchParentLocale(t *testing.T) {
 // the CRC-covered area is refused as a stable corruption after two reads, and a
 // pg_controldata of the wrong major is refused before pg_control is read.
 func TestPG_RealControlFileGeometryAndCorruption(t *testing.T) {
-	defer failOnPanic(t)
 	root := t.TempDir()
 	src := filepath.Join(root, "src")
 	run(t, "initdb", "-D", src, "-U", "postgres", "--auth=trust")

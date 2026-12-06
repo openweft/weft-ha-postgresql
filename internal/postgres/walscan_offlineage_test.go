@@ -18,7 +18,6 @@ func offLineage(dir string, log *slog.Logger) lineage {
 }
 
 func TestRule0Prime_TimelinesOutsideTheLineage(t *testing.T) {
-	defer failOnPanic(t)
 	ids := map[uint32]bool{1: true, 2: true, 4: true}
 	for _, tc := range []struct {
 		name    string
@@ -77,7 +76,6 @@ func TestRule0Prime_TimelinesOutsideTheLineage(t *testing.T) {
 // Through admits: a member on 2 whose pg_wal holds a segment of sibling 3 while the
 // leader is on 1 -> 2 -> 4 is refused with an alert; a stray 3.history alone is not.
 func TestAdmits_OffLineageSiblingRefusedWithAlert(t *testing.T) {
-	defer failOnPanic(t)
 	var buf strings.Builder
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 
@@ -107,7 +105,6 @@ func TestAdmits_OffLineageSiblingRefusedWithAlert(t *testing.T) {
 // refuses this healthy member (not fresh, alert). Once the file is gone the member
 // is admitted again. The real-WAL variant is skipped (pgintegration_scan_test.go).
 func TestAdmits_RewoundNodeSiblingSegmentWindow(t *testing.T) {
-	defer failOnPanic(t)
 	var buf strings.Builder
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	dir := t.TempDir()
@@ -130,7 +127,6 @@ func TestAdmits_RewoundNodeSiblingSegmentWindow(t *testing.T) {
 
 // An unreadable foreign first page is not fresh either, with the alert.
 func TestAdmits_OffLineageUnreadableIsNotFresh(t *testing.T) {
-	defer failOnPanic(t)
 	var buf strings.Builder
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	dir := t.TempDir()

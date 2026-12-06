@@ -20,7 +20,6 @@ func walGate(v string) mockQuery {
 // already accepts connections: its replay position is below the end of its own
 // WAL, so it must announce 0 (a refusal), not that position.
 func TestFlushLSN_ColdStartStillReplayingAnnouncesZero(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{
 		walGate("f"),
 		{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "4242"}})
@@ -32,7 +31,6 @@ func TestFlushLSN_ColdStartStillReplayingAnnouncesZero(t *testing.T) {
 }
 
 func TestFlushLSN_WALEndedAnnouncesPosition(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{
 		walGate("t"),
 		{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "4242"}})
@@ -47,7 +45,6 @@ func TestFlushLSN_WALEndedAnnouncesPosition(t *testing.T) {
 // position of a standby above its SQL positions (ranking only), and never
 // lowers it; a primary ignores it.
 func TestFlushLSN_FilePositionRanksAStandby(t *testing.T) {
-	defer failOnPanic(t)
 	g := testGeom
 	dir := t.TempDir()
 	put(t, dir, tlT, twoRecs(tlT, segS), "")
@@ -87,7 +84,6 @@ func TestFlushLSN_FilePositionRanksAStandby(t *testing.T) {
 }
 
 func TestFlushLSN_GateErrorPropagates(t *testing.T) {
-	defer failOnPanic(t)
 	dsn := startMockPostgres(t, []mockQuery{
 		{match: "backend_type", queryErr: "boom"},
 		{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "4242"}})
@@ -100,7 +96,6 @@ func TestFlushLSN_GateErrorPropagates(t *testing.T) {
 
 // The gate statement names the three conditions of the rule.
 func TestWALEndedQuery_Terms(t *testing.T) {
-	defer failOnPanic(t)
 	for _, want := range []string{
 		"pg_is_in_recovery()", "pg_last_wal_receive_lsn() IS NOT NULL",
 		"backend_type = 'startup'", "wait_event = 'RecoveryRetrieveRetryInterval'",

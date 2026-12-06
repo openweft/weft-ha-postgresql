@@ -65,7 +65,6 @@ func (p livePool) QueryRow(context.Context, string, ...any) pgx.Row {
 }
 
 func TestReadWalGeometry_OfflineMajorAndGeometry(t *testing.T) {
-	defer failOnPanic(t)
 	ctx := context.Background()
 	down := livePool{err: errors.New("connection refused")}
 	for _, tc := range []struct {
@@ -123,7 +122,6 @@ func TestReadWalGeometry_OfflineMajorAndGeometry(t *testing.T) {
 // An unreadable PG_VERSION (permissions) is not fresh. Skipped for root, which
 // reads any file.
 func TestReadWalGeometry_UnreadablePGVersion(t *testing.T) {
-	defer failOnPanic(t)
 	dd := t.TempDir()
 	useGeometry(t, dd, "17", 16<<20, 8192)
 	p := filepath.Join(dd, "PG_VERSION")
@@ -140,7 +138,6 @@ func TestReadWalGeometry_UnreadablePGVersion(t *testing.T) {
 }
 
 func TestReadWalGeometry_PGControlRefusals(t *testing.T) {
-	defer failOnPanic(t)
 	ctx := context.Background()
 	dd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("17\n"), 0o600); err != nil {
@@ -180,7 +177,6 @@ func TestReadWalGeometry_PGControlRefusals(t *testing.T) {
 }
 
 func TestParseControlData(t *testing.T) {
-	defer failOnPanic(t)
 	seg, blk, err := parseControlData([]byte("junk without colon\nBytes per WAL segment:   1048576  \nOther: 1\nWAL block size:\t4096\n"))
 	if err != nil || seg != 1<<20 || blk != 4096 {
 		t.Errorf("%d %d %v", seg, blk, err)
@@ -188,7 +184,6 @@ func TestParseControlData(t *testing.T) {
 }
 
 func TestCappedBuffer_KeepsOneByteBeyondTheBound(t *testing.T) {
-	defer failOnPanic(t)
 	var c cappedBuffer
 	n, err := c.Write(make([]byte, controlDataMaxBytes))
 	if n != controlDataMaxBytes || err != nil || len(c.b) != controlDataMaxBytes {
@@ -205,7 +200,6 @@ func TestCappedBuffer_KeepsOneByteBeyondTheBound(t *testing.T) {
 
 // The live cross-check asks for server_version_num and nothing else.
 func TestServerMajorQuery(t *testing.T) {
-	defer failOnPanic(t)
 	if !strings.Contains(serverMajorQuery, "server_version_num") {
 		t.Error("serverMajorQuery lacks server_version_num")
 	}
@@ -213,7 +207,6 @@ func TestServerMajorQuery(t *testing.T) {
 
 // A page whose magic is 0 is never valid, on either major.
 func TestParsePageHeader_ZeroMagicIsNeverValid(t *testing.T) {
-	defer failOnPanic(t)
 	for _, m := range []uint16{xlogPageMagic16, xlogPageMagic} {
 		g := testGeom
 		g.Magic = m
