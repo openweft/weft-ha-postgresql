@@ -115,3 +115,49 @@ func TestAdmits_ZeroLineageAdmitsNothing(t *testing.T) {
 		}
 	}
 }
+
+// 19 is a verified major with its own magic; 18 stays unverified.
+func TestMagicOfVersionNum_Major19(t *testing.T) {
+	if got, ok := magicOfVersionNum(190000); !ok || got != 0xD122 {
+		t.Errorf("magicOfVersionNum(190000) = %#x, %v; want 0xD122, true", got, ok)
+	}
+	if _, ok := magicOfVersionNum(180004); ok {
+		t.Error("major 18 accepted")
+	}
+	g := testGeom
+	g.Magic = xlogPageMagic19
+	if !g.valid() {
+		t.Error("a geometry with the 19 magic is not valid")
+	}
+	g.Magic = 0xD123
+	if g.valid() {
+		t.Error("a geometry with an unknown magic is valid")
+	}
+}
+
+// xlp_info: 0x0008 (XLP_BKP_REMOVABLE) is refused on 19 and accepted on 17;
+// 0x0004 is accepted on both; a bit above 0x000F is refused on both.
+func TestParsePageHeader_FlagMaskPerMajor(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		magic uint16
+		info  uint16
+		ok    bool
+	}{
+		{"17 flag 0x0008", xlogPageMagic, 0x0008, true},
+		{"19 flag 0x0008", xlogPageMagic19, 0x0008, false},
+		{"17 flag 0x0004", xlogPageMagic, 0x0004, true},
+		{"19 flag 0x0004", xlogPageMagic19, 0x0004, true},
+		{"17 flag 0x0010", xlogPageMagic, 0x0010, false},
+		{"19 flag 0x0010", xlogPageMagic19, 0x0010, false},
+	} {
+		g := testGeom
+		g.Magic = tc.magic
+		b := newSeg(g, 2, 3).bytes()[:g.Blk]
+		info := uint16(b[2]) | uint16(b[3])<<8 | tc.info // keep the long-header bit
+		b[2], b[3] = byte(info), byte(info>>8)
+		if _, ok := parsePageHeader(b, exactTLI(2), 3*g.Seg, g, true); ok != tc.ok {
+			t.Errorf("%s: accepted = %v, want %v", tc.name, ok, tc.ok)
+		}
+	}
+}
