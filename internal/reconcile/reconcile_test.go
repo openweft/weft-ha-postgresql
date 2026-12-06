@@ -46,6 +46,8 @@ type fakePG struct {
 	timelineErr     error    // Timeline fails with it
 	notStreaming    []string // standbys with no pg_stat_replication row in 'streaming'
 	streamErr       error    // StreamingAmong fails with it
+	privErr         error    // PromotePrivilege refuses with it
+	privCalls       int      // PromotePrivilege calls
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
@@ -109,6 +111,10 @@ func (f *fakePG) Role(ctx context.Context) (postgres.Role, error) {
 }
 func (f *fakePG) FlushLSN(ctx context.Context) (uint64, error) {
 	return f.lsn, f.flushErr
+}
+func (f *fakePG) PromotePrivilege(ctx context.Context) error {
+	f.privCalls++
+	return f.privErr
 }
 func (f *fakePG) Promote(ctx context.Context) error {
 	record(f.events, "pg:promote")
@@ -463,7 +469,8 @@ func TestStepNoLeader_DefersOnEqualLSNLexTieBreak(t *testing.T) {
 }
 
 func TestStepNoLeader_SingleNodeClusterPromotesItself(t *testing.T) {
-	pg := &fakePG{role: postgres.RoleReplica}
+	// A node that cannot vouch for a position (LSN 0) never promotes, even alone.
+	pg := &fakePG{role: postgres.RoleReplica, lsn: 100}
 	store := &fakeDCS{
 		members: []dcs.Member{{Name: "only"}},
 	}

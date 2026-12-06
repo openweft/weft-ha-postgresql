@@ -2,6 +2,10 @@
 /weft-ha-postgresql
 /dist/
 
+# A persisted-timeline file written by a test run from the source tree
+.weft-timeline.json
+.weft-timeline.json.tmp*
+
 # Editor / OS dross
 .DS_Store
 *.swp

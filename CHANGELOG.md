@@ -7,6 +7,88 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed
+
+- `restore_command` gate. A standby with a non-empty effective `restore_command`
+  (read from the running server before each announcement and before
+  `pg_promote`) announces timeline 0, and `Promote` is refused with
+  `ErrRestoreCommand`; an unreadable setting counts the same. Alerts are ERROR
+  lines on the agent's logger. The cached in-memory timeline is dropped when the
+  system identifier changes or the checkpoint goes back under a running agent.
+  A test artifact `internal/postgres/.weft-timeline.json` is removed and ignored.
+- RPO 0 hole at cold start. A standby replays its local `pg_wal` before its
+  walreceiver starts (PostgreSQL `xlogrecovery.c`, `WaitForWALToBecomeAvailable`),
+  yet it accepts connections once consistent, so it announced its replay position,
+  below the end of its own WAL, and could be promoted over a node holding more.
+  A server in recovery now announces LSN 0 (a refusal) unless
+  `pg_last_wal_receive_lsn()` is not NULL or the startup process waits in
+  `RecoveryRetrieveRetryInterval` (`pg_stat_activity`, `backend_type = 'startup'`).
+  The agent's role needs superuser or `pg_read_all_stats` to see that wait event;
+  without it the agent now refuses to start (see Changed).
+- The timeline is exact or the member is not fresh. A standby with no running
+  receiver announces the timeline persisted in
+  `<data_directory>.weft-timeline.json` (written on every receiver or primary
+  announcement, atomic and fsynced, bound to `system_identifier` and the
+  checkpoint location, deleted by `Demote`), else
+  `pg_stat_recovery.last_replayed_tli` where it exists (absent in PostgreSQL 17;
+  mock-tested only), else a logged `timeline-override`. A streaming receiver's
+  `received_tli` is recorded (fsynced) before it is announced. When no exact
+  source answers, or the file is refused (system identifier differs, checkpoint
+  went back, value below `pg_control` or `pg_wal`, a `pg_wal` segment on T+1
+  with no `T+1.history`), the member announces timeline 0: it blocks the
+  decision, is never excluded and never announces a lower timeline. The old
+  fallback to the `pg_control` floor is removed. A legacy key with timeline 0
+  uses the member's own exact timeline as the guard in `isMostAdvanced` and
+  `keyedGate`.
+- Failover effect (deliberate): a member that is not streaming and has no valid
+  record blocks the decision until a human acts; a full-cluster cold start with
+  a refused or absent timeline on the most advanced member blocks until the
+  override is used. Blocking is safe, under-ranking is not: a liveness cost.
+- Ancestor admission, local to one member: a member recorded on timeline T is
+  admitted if `<data_directory>/pg_wal/<T+1>.history` names T as a parent and
+  its end of WAL (`max(received, replayed)`) is at or before the switch point
+  and a scan of the member's own `pg_wal` finds no WAL of T or of a descendant
+  at or after it (go-supervise#10 at 9f853b4: valid first pages of later
+  segments of T and of descendants, whose `xlp_tli` must be in the history
+  lineage; a CRC-checked walk of T's file and `.partial`, and of each
+  descendant's file, for the switch segment, so recycled files with stale bytes
+  are ignored). The announced position of a standby is raised to the end of the
+  WAL held in `pg_wal` (ranking only; admission is unchanged by it). An unreadable
+  history, or a scan that cannot decide (no record ends at the switch point, a
+  record continues over it, an invalid page, a short file), leaves it refused.
+- The WAL page magic is derived from the major in `PG_VERSION` and the WAL
+  geometry from `pg_controldata`, both read offline (a live server's major must
+  agree; 16 and 17 verified), not accepted from either: an unknown major refuses with an
+  alert before any file is scanned, and the other major's magic is invalid. Rule
+  0' refuses a member whose `pg_wal` holds a valid segment of a timeline outside
+  the lineage. CI runs the real-WAL tests on PostgreSQL 16 and 17.
+- pg_control checks run in order: layout from `PG_VERSION`, version number, byte
+  order (a byte-swapped file is a byte-order alert), exact version (1300 on 16,
+  1700 on 17), then the CRC; only the CRC is retried (10 times, 10 ms apart,
+  stopping on a repeated identical bad read). Every offline reading uses no SQL.
+- `EXECUTE` on `pg_catalog.pg_promote(boolean,integer)` is checked at every
+  connect and reconnect and before phase 1 of each election tick; when missing
+  there is an ERROR on every tick, no fence, no write, no `pg_promote`, and the
+  promotion is refused without waiting.
+- A `pg_stat_wal_receiver` row with a pid and a NULL status (no
+  `pg_read_all_stats`) is unreadable and fails closed with the privilege alert;
+  a readable row with a NULL `receive_start_lsn` or `flushed_lsn` is not fresh
+  with no privilege alert; zero rows keep the no-receiver path.
+- A standby whose own LSN or timeline cannot be read after fencing no longer
+  promotes on its pre-fence values, and `isMostAdvanced` refuses own LSN 0.
+
+### Changed
+
+- The agent's PostgreSQL role must be able to read `pg_read_all_stats` (or be a
+  superuser), `pg_control_*`, `pg_ls_waldir()` and `data_directory`; grant
+  `pg_monitor`. The agent exits at startup with an explanation otherwise, instead
+  of running with an election that cannot work.
+- New metrics: `wal_gate_closed`, `timeline_refusals_total{reason}`.
+- Not changed: a member whose timeline differs from the sync key's still refuses
+  the promotion; admitting a member of another timeline than the key's (the
+  cross-member case) needs lineage data that the DCS records do not carry and
+  is not part of this release.
+
 ## [v0.6.1] — 2026-12-05
 
 ### Fixed

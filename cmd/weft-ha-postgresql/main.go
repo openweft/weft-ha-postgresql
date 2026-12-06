@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -44,8 +45,47 @@ func rootCmd() *cobra.Command {
 		Long:         "weft-ha-postgresql elects a leader through etcd, drives synchronous\nreplication, and performs fenced failover so a whole datacenter can be\nlost without data loss.",
 		SilenceUsage: true,
 	}
-	root.AddCommand(versionCmd(), agentCmd())
+	root.AddCommand(versionCmd(), agentCmd(), timelineOverrideCmd())
 	return root
+}
+
+// timelineOverrideCmd is the documented operator override for a member that
+// announces timeline 0 (not fresh) because its recorded timeline is lost or
+// refused and it has no walreceiver: a full-cluster cold start then blocks
+// until a human states the member's exact replay timeline.
+func timelineOverrideCmd() *cobra.Command {
+	var (
+		uri    string
+		member string
+		tli    uint32
+	)
+	cmd := &cobra.Command{
+		Use:   "timeline-override",
+		Short: "Record, by hand, the exact replay timeline of a member that announces 0",
+		Long: "timeline-override writes the persisted timeline file of the local data directory,\n" +
+			"bound to the cluster and its current checkpoint, so a member whose file was lost\n" +
+			"or refused can announce its timeline at a full-cluster cold start. You assert\n" +
+			"that --timeline is the exact timeline this member replayed; a value that is too\n" +
+			"high or too low can lose acknowledged commits. The change is logged at WARN\n" +
+			"naming --member. Values below pg_control's lower bounds are refused.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if uri == "" || tli == 0 {
+				return errors.New("--postgres-uri and a non-zero --timeline are required")
+			}
+			log := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
+			if err := postgres.OverrideTimeline(cmd.Context(), uri, member, tli, log); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "member %s: timeline %d recorded\n", member, tli)
+			return err
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&uri, "postgres-uri", "", "local libpq connection string")
+	f.StringVar(&member, "member", "", "name of the member being overridden (logged)")
+	f.Uint32Var(&tli, "timeline", 0, "the exact replay timeline of this member")
+	return cmd
 }
 
 func versionCmd() *cobra.Command {
@@ -164,30 +204,64 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 	}
 	defer shutdown(metricsSrv)
 
-	log.Info("weft-ha-postgresql agent started",
-		"node", cfg.NodeName, "cluster", cfg.ClusterName, "dc", cfg.DC,
-		"api", cfg.APIAddr, "metrics", cfg.MetricsAddr)
+	// Refuse to run with a role the election cannot work with: a standby would
+	// otherwise announce position 0 forever and the cluster would never promote.
+	return startElection(ctx, pg.CheckPrivileges, 2*time.Second, log, func() error {
+		log.Info("weft-ha-postgresql agent started",
+			"node", cfg.NodeName, "cluster", cfg.ClusterName, "dc", cfg.DC,
+			"api", cfg.APIAddr, "metrics", cfg.MetricsAddr)
 
-	r := reconcile.New(pg, store, fencer, period, log)
-	// selfFn rebuilds the Member identity every tick so a hot-edit of
-	// the conn URI (e.g. password rotation) takes effect on the next
-	// reconcile without restarting the daemon.
-	r.SetSelfFn(func() dcs.Member {
-		return dcs.Member{
-			Name:    cfg.NodeName,
-			DC:      cfg.DC,
-			APIAddr: cfg.APIAddr,
-			ConnURI: cfg.PostgresConnURI,
-		}
+		r := reconcile.New(pg, store, fencer, period, log)
+		// selfFn rebuilds the Member identity every tick so a hot-edit of
+		// the conn URI (e.g. password rotation) takes effect on the next
+		// reconcile without restarting the daemon.
+		r.SetSelfFn(func() dcs.Member {
+			return dcs.Member{
+				Name:    cfg.NodeName,
+				DC:      cfg.DC,
+				APIAddr: cfg.APIAddr,
+				ConnURI: cfg.PostgresConnURI,
+			}
+		})
+		return runResult(ctx, r.Run(ctx))
 	})
-	if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+}
+
+// runResult reports the reconciler's error unless the agent is shutting down:
+// an error returned while the context is cancelled is the shutdown itself.
+func runResult(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() == nil {
 		return err
 	}
 	return nil
 }
 
+// startElection runs the election only once the role check has passed: a
+// refusal returns before run is called.
+func startElection(ctx context.Context, check func(context.Context) error, interval time.Duration, log *slog.Logger, run func() error) error {
+	if err := requirePrivileges(ctx, check, interval, log); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return run()
+}
+
 type shutdowner interface {
 	Shutdown(context.Context) error
+}
+
+// requirePrivileges waits for the role check to answer. A refusal ends the
+// start with an error; a cancelled context is a normal shutdown, not an error.
+func requirePrivileges(ctx context.Context, check func(context.Context) error, interval time.Duration, log *slog.Logger) error {
+	if err := postgres.WaitPrivileges(ctx, check, interval, log); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("postgres role cannot take part in the election: %w", err)
+	}
+	return nil
 }
 
 func shutdown(s shutdowner) {

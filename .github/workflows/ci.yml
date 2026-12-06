@@ -23,6 +23,42 @@ jobs:
       - run: go vet ./...
       - run: go test ./... -race
 
+  # Real-PostgreSQL full-cluster cold start (build tag pgintegration). The
+  # runner is a non-root user, which initdb requires.
+  # One lane per verified major (16 and 17): the real-WAL tests run on both and
+  # the WAL page magic is read from the server major.
+  pgintegration:
+    name: pgintegration (PG${{ matrix.pg }})
+    # ubuntu-latest is 26.04 (resolute), whose archive has no postgresql-16.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['16', '17']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: true
+      # 24.04 ships postgresql-16; 17 comes from the PGDG repository, which the
+      # postgresql-common package of the Ubuntu archive configures.
+      - name: add the PGDG repository
+        if: matrix.pg != '16'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+      - name: install PostgreSQL ${{ matrix.pg }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-${{ matrix.pg }}
+          echo /usr/lib/postgresql/${{ matrix.pg }}/bin >> "$GITHUB_PATH"
+      - run: go vet -tags pgintegration ./internal/postgres
+      - run: go test -tags pgintegration -run 'TestPG_' -count=1 -v -timeout 15m ./internal/postgres
+        env:
+          WEFT_PG_MAJOR: ${{ matrix.pg }}
+
   build:
     runs-on: ubuntu-latest
     needs: test

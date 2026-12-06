@@ -26,6 +26,8 @@ type mockQuery struct {
 	colOID   uint32 // pg type OID (16=bool, 20=int8); pgx picks the decoder from it
 	value    string
 	queryErr string
+	// queryCode is the SQLSTATE of the error (default XX000).
+	queryCode string
 }
 
 // startMockPostgres runs an in-process, pure-Go Postgres-wire server (no initdb,
@@ -138,6 +140,10 @@ func answerQuery(be *pgproto3.Backend, sql string, answers []mockQuery) {
 			break
 		}
 	}
+	if a == nil && strings.Contains(sql, "current_setting('restore_command'") {
+		// The common case: no archive configured. A test that cares lists its own answer.
+		a = &mockQuery{colName: "coalesce", colOID: 25, value: ""}
+	}
 	if a == nil {
 		send(be, &pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601", Message: "weft-mock: no canned answer for query"})
 		send(be, &pgproto3.ReadyForQuery{TxStatus: 'I'})
@@ -145,7 +151,11 @@ func answerQuery(be *pgproto3.Backend, sql string, answers []mockQuery) {
 		return
 	}
 	if a.queryErr != "" {
-		send(be, &pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: a.queryErr})
+		code := a.queryCode
+		if code == "" {
+			code = "XX000"
+		}
+		send(be, &pgproto3.ErrorResponse{Severity: "ERROR", Code: code, Message: a.queryErr})
 		send(be, &pgproto3.ReadyForQuery{TxStatus: 'I'})
 		_ = be.Flush()
 		return
@@ -198,7 +208,7 @@ func TestLocalController_RoleError(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNOverWire(t *testing.T) {
-	dsn := startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "123456"}})
+	dsn := startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "123456"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
 	lsn, err := c.FlushLSN(newCtx(t))
@@ -208,7 +218,7 @@ func TestLocalController_FlushLSNOverWire(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNNegative(t *testing.T) {
-	dsn := startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "-1"}})
+	dsn := startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "-1"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.FlushLSN(newCtx(t)); err == nil {
@@ -218,7 +228,7 @@ func TestLocalController_FlushLSNNegative(t *testing.T) {
 
 func TestLocalController_PromoteOverWire(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		dsn := startMockPostgres(t, []mockQuery{{match: "pg_promote", colName: "pg_promote", colOID: 16, value: "t"}})
+		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "t"}})
 		c := NewLocalController(dsn, slogDiscard())
 		t.Cleanup(c.Close)
 		if err := c.Promote(newCtx(t)); err != nil {
@@ -226,7 +236,7 @@ func TestLocalController_PromoteOverWire(t *testing.T) {
 		}
 	})
 	t.Run("returns false", func(t *testing.T) {
-		dsn := startMockPostgres(t, []mockQuery{{match: "pg_promote", colName: "pg_promote", colOID: 16, value: "f"}})
+		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "f"}})
 		c := NewLocalController(dsn, slogDiscard())
 		t.Cleanup(c.Close)
 		if err := c.Promote(newCtx(t)); err == nil {
@@ -332,7 +342,7 @@ func TestLocalController_ConnectCachedAndClose(t *testing.T) {
 }
 
 func TestLocalController_FlushLSNQueryError(t *testing.T) {
-	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_wal_lsn_diff", queryErr: "boom"}}), slogDiscard())
+	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if _, err := c.FlushLSN(newCtx(t)); err == nil {
 		t.Fatal("expected error from failing replay-lsn query")
@@ -340,7 +350,7 @@ func TestLocalController_FlushLSNQueryError(t *testing.T) {
 }
 
 func TestLocalController_PromoteQueryError(t *testing.T) {
-	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_promote", queryErr: "boom"}}), slogDiscard())
+	c := NewLocalController(startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if err := c.Promote(newCtx(t)); err == nil {
 		t.Fatal("expected error from failing pg_promote query")
