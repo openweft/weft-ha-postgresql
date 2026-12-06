@@ -32,7 +32,7 @@ import (
 //     is a byte-order refusal, never a version one); its exact value, the major's
 //     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is
 //     tried until one fits) - all judged on the FIRST read and never retried; then
-//     the CRC. A CRC failure is only a WARNING on stderr with exit 0: only that
+//     the CRC. A CRC failure is only a WARNING on stderr (PG17) or stdout (PG16), exit 0: only that
 //     step is retried (a torn read; see controlReadRetries), then refused. A
 //     non-zero exit, a missing binary or a missing or repeated line is "cannot
 //     read": not fresh plus an alert.
@@ -203,7 +203,7 @@ func byteSwapped(v uint64) bool {
 }
 
 // Torn reads: a pg_control written while pg_controldata reads it fails its CRC,
-// which pg_controldata reports as a WARNING on stderr with exit 0. As
+// which pg_controldata reports as a WARNING on stderr (PG17) or stdout (PG16), exit 0. As
 // get_controlfile does, the read is retried a bounded number of times, and only
 // then refused; a transient torn read must not raise a false alert.
 //
