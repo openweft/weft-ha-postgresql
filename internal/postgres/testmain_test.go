@@ -9,6 +9,10 @@ import (
 	"testing"
 )
 
+// realRunControlVersion is the production runControlVersion, which TestMain
+// replaces for the other tests.
+var realRunControlVersion func(context.Context, string) ([]byte, error)
+
 // TestMain runs the package's tests from an empty temporary directory. The
 // timeline file's path comes from the server's data_directory, so a test whose
 // mock answers a relative or empty one would otherwise write
@@ -25,6 +29,7 @@ func TestMain(m *testing.M) {
 	}
 	// The installed pg_controldata is of the data directory's own major unless a
 	// test says otherwise.
+	realRunControlVersion = runControlVersion
 	runControlVersion = func(_ context.Context, dd string) ([]byte, error) {
 		b, err := os.ReadFile(filepath.Join(dd, "PG_VERSION"))
 		if err != nil {

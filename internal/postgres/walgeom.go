@@ -82,14 +82,10 @@ var errControlBinaryMajor = errors.New("the installed pg_controldata is of anoth
 // runControlVersion runs `pg_controldata --version` (its stdout). A variable so
 // that a test can replace the binary; dd is only for the stub.
 var runControlVersion = func(ctx context.Context, _ string) ([]byte, error) {
-	bin, err := exec.LookPath("pg_controldata")
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
 	defer cancel()
 	var out cappedBuffer
-	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd := exec.CommandContext(ctx, "pg_controldata", "--version") // a missing binary fails in Run
 	cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
