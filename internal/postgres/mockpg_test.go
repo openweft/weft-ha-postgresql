@@ -293,6 +293,31 @@ func TestLocalController_DemoteOverWire(t *testing.T) {
 	}
 }
 
+func TestLocalController_StopStreamingOverWire(t *testing.T) {
+	ok := []mockQuery{
+		{match: "primary_conninfo", colName: "x", colOID: 25, value: "ok"},
+		{match: "pg_reload_conf", colName: "pg_reload_conf", colOID: 16, value: "t"},
+	}
+	c := NewLocalController(startMockPostgres(t, ok), slogDiscard())
+	t.Cleanup(c.Close)
+	if err := c.StopStreaming(newCtx(t)); err != nil {
+		t.Fatalf("StopStreaming: %v", err)
+	}
+	c2 := NewLocalController(startMockPostgres(t, []mockQuery{{match: "primary_conninfo", queryErr: "denied"}}), slogDiscard())
+	t.Cleanup(c2.Close)
+	if err := c2.StopStreaming(newCtx(t)); err == nil || !strings.Contains(err.Error(), "reset primary_conninfo") {
+		t.Fatalf("ALTER SYSTEM failure = %v, want it named", err)
+	}
+	c3 := NewLocalController(startMockPostgres(t, []mockQuery{
+		{match: "primary_conninfo", colName: "x", colOID: 25, value: "ok"},
+		{match: "pg_reload_conf", queryErr: "reload denied"},
+	}), slogDiscard())
+	t.Cleanup(c3.Close)
+	if err := c3.StopStreaming(newCtx(t)); err == nil || !strings.Contains(err.Error(), "pg_reload_conf") {
+		t.Fatalf("reload failure = %v, want it named", err)
+	}
+}
+
 func TestLocalController_ConfigureSyncStandbysOverWire(t *testing.T) {
 	answers := []mockQuery{
 		{match: "synchronous_standby_names", colName: "x", colOID: 25, value: "ok"},

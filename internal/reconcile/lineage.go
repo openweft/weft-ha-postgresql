@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/openweft/weft-ha-postgresql/internal/dcs"
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
@@ -19,6 +20,53 @@ import (
 // SetRecordAlert sets the number of store records above which an alert is
 // logged (dcs.DefaultRecordAlert when unset; 0 keeps the default).
 func (r *Reconciler) SetRecordAlert(n int) { r.recordAlert = n }
+
+// DefaultPromoteWait bounds how long a pending promotion may wait for Postgres
+// to leave recovery before the node is fenced.
+const DefaultPromoteWait = 2 * time.Minute
+
+// SetPromoteWait sets the bound (DefaultPromoteWait when n <= 0).
+func (r *Reconciler) SetPromoteWait(d time.Duration) { r.promoteWait = d }
+
+func (r *Reconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// boundPromoteWait fences this node once a pending promotion has waited longer
+// than the bound with Postgres up and still in recovery (SUPERVISOR.md:2819-2843
+// @ 0690cd189709dc39830b268e71a2a889bf9bbcc3: the wait is bounded, then the node is
+// fenced and the next tick decides from the data directory with Postgres down).
+func (r *Reconciler) boundPromoteWait(ctx context.Context, waiting bool) error {
+	if !waiting {
+		r.pendingSince = time.Time{}
+		return nil
+	}
+	now := r.clock()
+	if r.pendingSince.IsZero() {
+		r.pendingSince = now
+		return nil
+	}
+	limit := r.promoteWait
+	if limit <= 0 {
+		limit = DefaultPromoteWait
+	}
+	if now.Sub(r.pendingSince) <= limit {
+		return nil
+	}
+	name := ""
+	if r.selfFn != nil {
+		name = r.selfFn().Name
+	}
+	r.log.Error("lineage: the promotion stayed pending past the bound with Postgres in recovery; fencing this node", "since", r.pendingSince, "bound", limit)
+	if err := r.fencer.Fence(ctx, name); err != nil {
+		return fmt.Errorf("fence after the promote-wait bound: %w", err)
+	}
+	r.pendingSince = time.Time{}
+	return nil
+}
 
 func (r *Reconciler) refuseLineage(reason, msg string, err error) error {
 	metrics.LineageRefusals.WithLabelValues(reason).Inc()
@@ -177,6 +225,10 @@ func (r *Reconciler) followLineage(ctx context.Context, snap Snapshot) error {
 		return r.refuseLineage("damaged", "the local list is unreadable: not streaming", err)
 	}
 	if err := lineage.Compare(own, lead); err != nil {
+		// The refusal is enforced, not only reported: the walreceiver is stopped.
+		if serr := r.pg.StopStreaming(ctx); serr != nil {
+			err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
+		}
 		return r.refuseLineage("fork", "the leader holds another token for a timeline id: not streaming", err)
 	}
 	holes, err := r.pg.Holes(ctx)

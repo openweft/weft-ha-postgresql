@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -385,6 +386,42 @@ func TestLineage_FollowerForkRefusesTheStreamWithoutDemoting(t *testing.T) {
 	}
 	if pg.demotedTo != "" {
 		t.Errorf("pointed the standby at %q although the lineage forks", pg.demotedTo)
+	}
+	if pg.stopCalls != 1 {
+		t.Errorf("StopStreaming calls = %d, want 1 (a fork must stop the walreceiver)", pg.stopCalls)
+	}
+}
+
+func TestLineage_ForkStopStreamingFailureIsReported(t *testing.T) {
+	mine := lineage.List{{TLI: 2, Token: tokFor(t, "a", 1)}}
+	theirs := lineage.List{{TLI: 2, Token: tokFor(t, "b", 1)}}
+	pg := &fakePG{role: postgres.RoleReplica, timeline: 2, stopErr: errors.New("reload denied"),
+		ln: lineageFake{strict: true, list: mine}}
+	store := &fakeDCS{
+		leader:    dcs.Member{Name: "node1", ConnURI: "postgres://node1/db", Lineage: marshalList(t, theirs)},
+		hasLeader: true,
+		members:   []dcs.Member{{Name: "node1"}, {Name: "node2"}},
+	}
+	err := newLineageR(pg, store, "node2").step(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "reload denied") || !strings.Contains(err.Error(), "lineage fork") {
+		t.Fatalf("step = %v, want the fork refusal carrying the StopStreaming failure", err)
+	}
+}
+
+func TestLineage_AgreeingListsDoNotStopStreaming(t *testing.T) {
+	tok := tokFor(t, "a", 1)
+	l := lineage.List{{TLI: 2, Token: tok}}
+	pg := &fakePG{role: postgres.RoleReplica, timeline: 2, ln: lineageFake{strict: true, list: l}}
+	store := &fakeDCS{
+		leader:    dcs.Member{Name: "node1", ConnURI: "postgres://node1/db", Lineage: marshalList(t, l)},
+		hasLeader: true,
+		members:   []dcs.Member{{Name: "node1"}, {Name: "node2"}},
+	}
+	if err := newLineageR(pg, store, "node2").step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if pg.stopCalls != 0 {
+		t.Errorf("StopStreaming calls = %d, want 0 when the lists agree", pg.stopCalls)
 	}
 }
 

@@ -48,6 +48,8 @@ type fakePG struct {
 	streamErr       error    // StreamingAmong fails with it
 	privErr         error    // PromotePrivilege refuses with it
 	privCalls       int      // PromotePrivilege calls
+	stopCalls       int      // StopStreaming calls
+	stopErr         error    // StopStreaming fails with it
 
 	ln lineageFake // lineage tokens (lineage_test.go)
 }
@@ -127,6 +129,10 @@ func (f *fakePG) Promote(ctx context.Context) error {
 func (f *fakePG) Demote(ctx context.Context, upstream string) error {
 	f.demotedTo = upstream
 	return nil
+}
+func (f *fakePG) StopStreaming(ctx context.Context) error {
+	f.stopCalls++
+	return f.stopErr
 }
 func (f *fakePG) ConfigureSyncStandbys(ctx context.Context, standbys []string) error {
 	f.configured++

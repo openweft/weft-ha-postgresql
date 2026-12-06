@@ -70,6 +70,9 @@ type Controller interface {
 	Promote(ctx context.Context) error
 	// Demote reconfigures the instance to follow leaderConnURI as a standby.
 	Demote(ctx context.Context, leaderConnURI string) error
+	// StopStreaming clears primary_conninfo: the node stops streaming from an
+	// upstream whose lineage token differs from its own.
+	StopStreaming(ctx context.Context) error
 	// ConfigureSyncStandbys sets synchronous_standby_names so commits wait for
 	// at least one standby in another DC (RPO 0 on failover). An empty list
 	// makes commits block (strict placeholder) unless async fallback is on.
@@ -677,6 +680,24 @@ func (c *LocalController) Demote(ctx context.Context, leaderConnURI string) erro
 		return fmt.Errorf("pg_reload_conf: %w", err)
 	}
 	c.log.Info("postgres demoted to replica", "upstream", leaderConnURI)
+	return nil
+}
+
+// StopStreaming clears primary_conninfo and reloads, so the walreceiver stops
+// pulling WAL from an upstream whose lineage forks from the own (SUPERVISOR.md:2819-2843
+// @ 0690cd189709dc39830b268e71a2a889bf9bbcc3: refuse to stream from a different token).
+func (c *LocalController) StopStreaming(ctx context.Context) error {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, "ALTER SYSTEM RESET primary_conninfo"); err != nil {
+		return fmt.Errorf("alter system reset primary_conninfo: %w", err)
+	}
+	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
+		return fmt.Errorf("pg_reload_conf: %w", err)
+	}
+	c.log.Warn("postgres stopped streaming: the upstream lineage forks from the own")
 	return nil
 }
 

@@ -31,6 +31,10 @@ type Reconciler struct {
 
 	keptWarned  bool // strict-mode "keeping previous set" WARN already logged
 	recordAlert int  // lineage record count above which an alert is logged
+
+	promoteWait  time.Duration    // bound on a pending promotion with Postgres still in recovery
+	pendingSince time.Time        // first tick of the current wait; zero when not waiting
+	now          func() time.Time // test seam
 }
 
 // Snapshot is the observed state at the top of one reconcile tick. Exposed
@@ -125,7 +129,11 @@ func (r *Reconciler) step(ctx context.Context) error {
 	// A pending promotion is resolved from the data directory before anything
 	// else: while it is unresolved this node neither announces nor campaigns
 	// (a waiting node, still in recovery, simply continues as a standby).
-	if _, err := r.bindPending(ctx); err != nil {
+	waiting, err := r.bindPending(ctx)
+	if err != nil {
+		return err
+	}
+	if err := r.boundPromoteWait(ctx, waiting); err != nil {
 		return err
 	}
 	snap, err := r.observe(ctx)
