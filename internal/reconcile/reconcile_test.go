@@ -51,6 +51,7 @@ type fakePG struct {
 	privCalls       int      // PromotePrivilege calls
 	stopCalls       int      // StopStreaming calls
 	stopErr         error    // StopStreaming fails with it
+	promoteErr      error    // Promote fails with it
 
 	ln lineageFake // lineage tokens (lineage_test.go)
 }
@@ -126,6 +127,9 @@ func (f *fakePG) PromotePrivilege(ctx context.Context) error {
 }
 func (f *fakePG) Promote(ctx context.Context) error {
 	record(f.events, "pg:promote")
+	if f.promoteErr != nil {
+		return f.promoteErr
+	}
 	f.promoted = true
 	f.role = postgres.RolePrimary
 	return nil
@@ -187,6 +191,7 @@ type fakeDCS struct {
 	frozen     map[string]bool // members whose announcement never advances
 	membersErr map[int]error   // Members call number (1-based) -> error
 	membersN   int
+	leaderErr  error // Leader fails with it (not ErrNoLeader)
 
 	rawTimelines bool                                          // Members keeps Timeline 0 instead of stamping 1 on it
 	script       func(call int, out []dcs.Member) []dcs.Member // rewrites Members' answer (call is 1-based)
@@ -261,6 +266,9 @@ func (f *fakeDCS) Resign(ctx context.Context) error {
 	return nil
 }
 func (f *fakeDCS) Leader(ctx context.Context) (dcs.Member, bool, error) {
+	if f.leaderErr != nil {
+		return dcs.Member{}, false, f.leaderErr
+	}
 	if !f.hasLeader {
 		return dcs.Member{}, false, dcs.ErrNoLeader
 	}
