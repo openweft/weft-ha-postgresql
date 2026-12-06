@@ -45,7 +45,7 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 	}
 	c.Close()
 	dsn2 := startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
-		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent})
 	c2 := NewLocalController(dsn2, slogDiscard(), WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 	t.Cleanup(c2.Close)
 	c2.lastTLI = 5

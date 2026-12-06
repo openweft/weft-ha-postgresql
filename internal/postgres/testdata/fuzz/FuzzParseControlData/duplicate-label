@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("Bytes per WAL segment: 1\nBytes per WAL segment: 2\nWAL block size: 8192\n")

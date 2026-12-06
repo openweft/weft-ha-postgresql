@@ -213,8 +213,10 @@ var errControlByteOrder = errors.New("pg_control has the other byte order")
 // right cause. Opened: pg_controldata.c of REL_19_STABLE 46bdf07 (the version
 // warning and the CRC warning are an if / else if: on a version mismatch the CRC
 // is never reported, :170-182, so the version is judged FIRST here and a missing
-// CRC warning is never read as a good CRC). 16 and 17 are cited from memory; the
-// CI lanes read real files.
+// CRC warning is never read as a good CRC). The 16 and 17 sources were not opened;
+// what is known of them was measured on the CI lanes with the real binaries
+// (TestPG_RealControlFilesOfThreeMajors, testdata/pgcontrol): pg_controldata 16
+// prints the CRC warning on stdout (see readControlGeometry), 17 on stderr.
 func byteSwapped(v uint64) bool {
 	return v%65536 == 0 && v/65536 != 0
 }
