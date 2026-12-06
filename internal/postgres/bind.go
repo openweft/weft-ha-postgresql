@@ -362,10 +362,10 @@ func quarantine(dd string, names []string, warn func(string, ...any)) error {
 			return fmt.Errorf("quarantine %s: %w", n, err)
 		}
 	}
-	if err := syncDir(q); err != nil {
+	if err := syncDirFn(q); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Join(dd, "pg_wal")); err != nil {
+	if err := syncDirFn(filepath.Join(dd, "pg_wal")); err != nil {
 		return err
 	}
 	warn("WAL of a promotion that never completed was moved out of PGDATA", "to", q, "files", len(names))
@@ -380,15 +380,23 @@ func ensureStandbySignal(dd string) error {
 	if err != nil {
 		return fmt.Errorf("standby.signal: %w", err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := syncFileFn(f); err != nil {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := closeFileFn(f); err != nil {
 		return err
 	}
-	return syncDir(dd)
+	return syncDirFn(dd)
 }
+
+// Seams of the durability calls of quarantine and ensureStandbySignal, which a
+// test cannot make fail on a regular file or an existing directory.
+var (
+	syncDirFn   = syncDir
+	syncFileFn  = func(f *os.File) error { return f.Sync() }
+	closeFileFn = func(f *os.File) error { return f.Close() }
+)
 
 // Holes lists the timelines of the node's own history that its list does not
 // cover (timeline 1 never needs a token), from the history file of the current
