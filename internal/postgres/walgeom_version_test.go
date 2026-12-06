@@ -102,6 +102,53 @@ func TestReadWalGeometry_CheckOrder(t *testing.T) {
 	}
 }
 
+// PG_VERSION that cannot be read, or a major with no verified magic, is refused
+// with its own cause and before pg_controldata is run.
+func TestReadWalGeometry_PGVersionRefusals(t *testing.T) {
+	calls := 0
+	stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
+		calls++
+		return controlOutV(1300, 16<<20, 8192), nil, nil
+	})
+	missing := t.TempDir()
+	unreadable := t.TempDir() // PG_VERSION is a directory: open works, read fails
+	if err := os.Mkdir(filepath.Join(unreadable, "PG_VERSION"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unknown := t.TempDir()
+	if err := os.WriteFile(filepath.Join(unknown, "PG_VERSION"), []byte("15\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		dd   string
+		want error
+	}{
+		"missing":    {missing, errPGVersion},
+		"unreadable": {unreadable, errPGVersion},
+		"unknown":    {unknown, errWalMajor},
+	} {
+		g, err := readWalGeometry(context.Background(), nil, tc.dd)
+		if !errors.Is(err, tc.want) || g != (walGeom{}) {
+			t.Errorf("%s: %+v, %v; want %v", name, g, err, tc.want)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("pg_controldata ran %d times before the major was accepted", calls)
+	}
+	// A failing pg_controldata is reported with its own cause.
+	boom := errors.New("boom")
+	ok := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ok, "PG_VERSION"), []byte("16\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
+		return controlOutV(1300, 16<<20, 8192), nil, boom
+	})
+	if _, err := readWalGeometry(context.Background(), nil, ok); !errors.Is(err, boom) || !errors.Is(err, errControlData) {
+		t.Errorf("failing run: %v; want errControlData wrapping the cause", err)
+	}
+}
+
 func TestReadWalGeometry_ControlVersionLineRefusals(t *testing.T) {
 	dd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("17\n"), 0o600); err != nil {
