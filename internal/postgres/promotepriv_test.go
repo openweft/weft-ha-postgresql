@@ -90,13 +90,11 @@ func TestPromotePrivilege_AlertsEveryCall(t *testing.T) {
 
 // A URI that cannot be parsed is an error, not a refusal to wait on.
 func TestPromotePrivilege_UnparseableURI(t *testing.T) {
-	guarded(t, "unparsable URI", func() {
-		c := NewLocalController("postgres://%zz", slogDiscard())
-		defer c.Close()
-		if err := c.PromotePrivilege(newCtx(t)); err == nil || errors.Is(err, ErrPrivileges) {
-			t.Errorf("err = %v; want the connection error", err)
-		}
-	})
+	c := NewLocalController("postgres://%zz", slogDiscard())
+	defer c.Close()
+	if err := c.PromotePrivilege(newCtx(t)); err == nil || errors.Is(err, ErrPrivileges) {
+		t.Errorf("err = %v; want the connection error", err)
+	}
 }
 
 // Every new connection re-checks the privilege and alerts, without failing it.

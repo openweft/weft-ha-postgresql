@@ -3,29 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 )
-
-// refuses runs f and reports a panic as a failed assertion: a refusal path that
-// is only "caught" because the code after it dereferences a nil pool is luck, not
-// an assertion.
-func refuses(t *testing.T, name string, f func() error) {
-	t.Helper()
-	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("%s: went on past a failed connection (%v); want the connection error returned", name, r)
-		}
-	}()
-	err := f()
-	if err == nil {
-		t.Errorf("%s: nil error on an unparseable URI; want the connection error", name)
-		return
-	}
-	if errors.Is(err, ErrPrivileges) || errors.Is(err, ErrRestoreCommand) {
-		t.Errorf("%s: %v; want the connection error, not a refusal on the privilege or the restore command", name, err)
-	}
-}
 
 // Every entry point that opens the pool returns the connection error and does
 // nothing else (no query on a nil pool, no refusal for another reason).
@@ -52,7 +31,14 @@ func TestEveryEntryPointReturnsTheConnectionError(t *testing.T) {
 		"SyncStandbysSettled": func() error { _, err := c.SyncStandbysSettled(ctx, []string{"a"}); return err },
 	}
 	for name, f := range cases {
-		refuses(t, name, f)
+		err := f()
+		if err == nil {
+			t.Errorf("%s: nil error on an unparseable URI; want the connection error", name)
+			continue
+		}
+		if errors.Is(err, ErrPrivileges) || errors.Is(err, ErrRestoreCommand) {
+			t.Errorf("%s: %v; want the connection error, not a refusal on the privilege or the restore command", name, err)
+		}
 	}
 }
 
@@ -65,16 +51,7 @@ func TestTimeline_EmptyAnswerIsZeroNotAnError(t *testing.T) {
 	})
 	c := NewLocalController(dsn, slogDiscard())
 	defer c.Close()
-	var tli uint32
-	var err error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("panic: %v", r)
-			}
-		}()
-		tli, err = c.Timeline(context.Background())
-	}()
+	tli, err := c.Timeline(context.Background())
 	if err != nil || tli != 0 {
 		t.Fatalf("Timeline on '' = %d, %v; want 0, nil", tli, err)
 	}

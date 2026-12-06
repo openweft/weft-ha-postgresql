@@ -125,7 +125,7 @@ func TestWalSegPage_Bounds(t *testing.T) {
 }
 
 func TestReadRecord_Guards(t *testing.T) {
-	noPanic(t, "readRecord", func() { readRecordGuards(t) })
+	readRecordGuards(t)
 }
 
 func readRecordGuards(t *testing.T) {
@@ -345,7 +345,7 @@ func TestListWalNames_ReadError(t *testing.T) {
 }
 
 func TestParseWalName_Length(t *testing.T) {
-	noPanic(t, "parseWalName", func() { parseWalNameLength(t) })
+	parseWalNameLength(t)
 }
 
 func parseWalNameLength(t *testing.T) {
@@ -366,7 +366,7 @@ func TestParsePageHeader_ShortBuffers(t *testing.T) {
 }
 
 func TestScanParentWAL_UnusableGeometry(t *testing.T) {
-	noPanic(t, "scanParentWAL", func() { unusableGeometryBody(t) })
+	unusableGeometryBody(t)
 }
 
 func unusableGeometryBody(t *testing.T) {
@@ -379,7 +379,7 @@ func unusableGeometryBody(t *testing.T) {
 }
 
 func TestScanParentWAL_UnopenableSwitchSegment(t *testing.T) {
-	noPanic(t, "scanLineage", func() { unopenableSwitchSegmentBody(t) })
+	unopenableSwitchSegmentBody(t)
 }
 
 func unopenableSwitchSegmentBody(t *testing.T) {

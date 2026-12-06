@@ -358,12 +358,10 @@ func TestScan_CannotRead(t *testing.T) {
 	}
 	run := func(name string, dir string, desc []uint32, sOff uint64) {
 		t.Helper()
-		noPanic(t, name, func() {
-			got, err := scanT(dir, desc, sOff)
-			if err == nil || got {
-				t.Errorf("%s: holds = %v, err = %v", name, got, err)
-			}
-		})
+		got, err := scanT(dir, desc, sOff)
+		if err == nil || got {
+			t.Errorf("%s: holds = %v, err = %v", name, got, err)
+		}
 	}
 	// A file at S shorter than a page header.
 	dir := t.TempDir()
@@ -524,7 +522,7 @@ func TestWalEndPosition(t *testing.T) {
 }
 
 func TestWalNames(t *testing.T) {
-	noPanic(t, "walNames", func() { walNamesBody(t) })
+	walNamesBody(t)
 }
 
 func walNamesBody(t *testing.T) {
