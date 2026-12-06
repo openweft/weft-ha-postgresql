@@ -87,6 +87,66 @@ func TestPromoteWait_FenceErrorIsReturned(t *testing.T) {
 	}
 }
 
+// The node that holds the leader key while its promotion waits keeps the key:
+// stepAsLeader would resign it on seeing Postgres in recovery, leaving a primary
+// without a leader once recovery ends (SUPERVISOR.md:2819-2843 @
+// 0690cd189709dc39830b268e71a2a889bf9bbcc3).
+func TestPromoteWait_KeepsTheLeaderKeyWhileWaiting(t *testing.T) {
+	r, pg, fe, clock := waitingR(t, time.Minute)
+	store := r.store.(*fakeDCS)
+	store.leader = dcs.Member{Name: "node1"}
+	store.hasLeader = true
+	for i := 0; i < 3; i++ {
+		if err := r.step(context.Background()); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		*clock = clock.Add(10 * time.Second)
+	}
+	if store.resigned != 0 || !store.hasLeader {
+		t.Fatalf("resigned %d, leader held %v: the waiting node gave its key up", store.resigned, store.hasLeader)
+	}
+	if store.announced != 0 {
+		t.Errorf("announced %d times while the promotion waits", store.announced)
+	}
+	// Past the bound the node is fenced, still holding the key.
+	*clock = clock.Add(time.Hour)
+	_ = r.step(context.Background())
+	if fe.calls != 1 || store.resigned != 0 {
+		t.Errorf("fence calls %d, resigned %d past the bound, want 1 and 0", fe.calls, store.resigned)
+	}
+	_ = pg
+}
+
+// A promotion bound while the store holds no leader fences the node: nobody leads
+// the primary it now is.
+func TestPromoteBound_WithoutLeaderKeyFencesTheNode(t *testing.T) {
+	tok := tokFor(t, "node1", 3)
+	pg := &fakePG{role: postgres.RoleReplica, lsn: 100, ln: lineageFake{
+		strict: true, list: lineage.List{{Pending: true, Parent: 1, P: 90, Token: tok}},
+	}}
+	store := &fakeDCS{members: []dcs.Member{{Name: "node1", LSN: 100}}}
+	fe := &fakeFencer{}
+	r := New(pg, store, fe, time.Second, quietLog())
+	r.SetSelfFn(func() dcs.Member { return dcs.Member{Name: "node1"} })
+	if _, err := r.bindPending(context.Background()); err != nil {
+		t.Fatalf("bindPending: %v", err)
+	}
+	if fe.calls != 1 || fe.names[0] != "node1" {
+		t.Fatalf("fence calls %d names %v, want one fence of node1", fe.calls, fe.names)
+	}
+	// With the key held the bound promotion is left alone.
+	store2 := &fakeDCS{leader: dcs.Member{Name: "node1"}, hasLeader: true}
+	pg2 := &fakePG{role: postgres.RoleReplica, ln: lineageFake{
+		strict: true, list: lineage.List{{Pending: true, Parent: 1, P: 90, Token: tok}},
+	}}
+	fe2 := &fakeFencer{}
+	r2 := New(pg2, store2, fe2, time.Second, quietLog())
+	r2.SetSelfFn(func() dcs.Member { return dcs.Member{Name: "node1"} })
+	if _, err := r2.bindPending(context.Background()); err != nil || fe2.calls != 0 {
+		t.Fatalf("bindPending with the key held: %v, fence calls %d", err, fe2.calls)
+	}
+}
+
 func TestPromoteWait_DefaultBound(t *testing.T) {
 	r, _, fe, clock := waitingR(t, 0)
 	_ = r.step(context.Background())

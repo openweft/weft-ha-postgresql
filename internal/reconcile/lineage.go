@@ -111,7 +111,10 @@ func (r *Reconciler) bindPending(ctx context.Context) (waiting bool, err error) 
 		if err := r.store.BindPromotion(ctx, res.Token, res.TLI, res.Parent, res.Switch); err != nil {
 			return false, fmt.Errorf("bind the promotion in the store: %w", err)
 		}
-		return false, r.pg.CommitLineage(ctx, res)
+		if err := r.pg.CommitLineage(ctx, res); err != nil {
+			return false, err
+		}
+		return false, r.fenceUnledPrimary(ctx)
 	case postgres.BindCancelled:
 		if err := r.store.CancelPromotion(ctx, res.Token); err != nil {
 			return false, fmt.Errorf("cancel the promotion in the store: %w", err)
@@ -124,6 +127,30 @@ func (r *Reconciler) bindPending(ctx context.Context) (waiting bool, err error) 
 		}
 	}
 	return false, nil
+}
+
+// fenceUnledPrimary fences this node when its promotion has just been bound and
+// the store holds no leader: a primary nobody leads is not served by the state
+// machine (stepNoLeader leaves a primary alone), and a peer that could pass the
+// gate would promote a second child of the same timeline. With Postgres down
+// the next tick decides from the data directory and the bound record.
+func (r *Reconciler) fenceUnledPrimary(ctx context.Context) error {
+	_, has, err := r.store.Leader(ctx)
+	if err != nil && !errors.Is(err, dcs.ErrNoLeader) {
+		return fmt.Errorf("read the leader after binding: %w", err)
+	}
+	if has {
+		return nil
+	}
+	name := ""
+	if r.selfFn != nil {
+		name = r.selfFn().Name
+	}
+	r.log.Error("lineage: the promotion is bound but the leader key is gone; fencing this node", "node", name)
+	if err := r.fencer.Fence(ctx, name); err != nil {
+		return fmt.Errorf("fence a primary without a leader key: %w", err)
+	}
+	return nil
 }
 
 func (r *Reconciler) checkRecords(s dcs.Snapshot) {
@@ -171,8 +198,7 @@ func (r *Reconciler) lineageProven(ctx context.Context, snap Snapshot) error {
 		}
 		l, err := parseList(m.Lineage)
 		if err != nil {
-			r.log.Warn("lineage: a member's published list is unreadable, ignored", "member", m.Name, "err", err)
-			continue
+			return r.refuseLineage("unproven", "a member's published list is unreadable: not campaigning on a comparison that cannot be made ("+m.Name+")", err)
 		}
 		if err := lineage.Compare(own, l); err != nil {
 			return r.refuseLineage("fork", "a member holds another token for a timeline id: not campaigning", err)
@@ -194,7 +220,7 @@ func (r *Reconciler) lineageProven(ctx context.Context, snap Snapshot) error {
 	r.checkRecords(sn)
 	me := maxEpoch(lists...)
 	for _, h := range holes {
-		tok, err := sn.Adopt(h.Parent, h.Switch, me)
+		tok, err := sn.AdoptTimeline(h.TLI, h.Parent, h.Switch, me)
 		if err != nil {
 			return r.refuseLineage("unproven", fmt.Sprintf("timeline %d cannot be adopted from the store", h.TLI), err)
 		}
@@ -214,8 +240,10 @@ func (r *Reconciler) lineageProven(ctx context.Context, snap Snapshot) error {
 func (r *Reconciler) followLineage(ctx context.Context, snap Snapshot) error {
 	lead, err := parseList(snap.Leader.Lineage)
 	if err != nil {
-		r.log.Warn("lineage: the leader's published list is unreadable, ignored", "err", err)
-		return nil
+		if serr := r.pg.StopStreaming(ctx); serr != nil {
+			err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
+		}
+		return r.refuseLineage("unproven", "the leader's published list is unreadable: not streaming", err)
 	}
 	if len(lead) == 0 {
 		return nil
@@ -233,8 +261,10 @@ func (r *Reconciler) followLineage(ctx context.Context, snap Snapshot) error {
 	}
 	holes, err := r.pg.Holes(ctx)
 	if err != nil {
-		r.log.Warn("lineage: cannot list the uncovered timelines", "err", err)
-		return nil
+		if serr := r.pg.StopStreaming(ctx); serr != nil {
+			err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
+		}
+		return r.refuseLineage("unproven", "cannot list the uncovered timelines: not streaming", err)
 	}
 	for _, h := range holes {
 		if tok, ok := lead.Get(h.TLI); ok {

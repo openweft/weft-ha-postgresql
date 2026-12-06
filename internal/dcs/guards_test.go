@@ -295,6 +295,18 @@ func TestAdoptBlocksInsteadOfPanicking(t *testing.T) {
 	mustErr(t, "a gap", err, "records end at epoch 2")
 }
 
+func TestAdoptTimelineChecksTheHoleTimelineId(t *testing.T) {
+	a := mustTok(t, "a", 1)
+	s := Snapshot{Counter: 1, Records: []Record{recBound(t, a, 2, 1, 100)}}
+	if got, err := s.AdoptTimeline(2, 1, 100, 1); err != nil || got != a {
+		t.Fatalf("the record of the hole's own timeline: %v, %v", got, err)
+	}
+	for _, tli := range []uint32{3, 0} {
+		_, err := s.AdoptTimeline(tli, 1, 100, 1)
+		mustIs(t, "a hole of another timeline id", err, ErrAdoptionBlocked)
+	}
+}
+
 func TestReadLineageRefusals(t *testing.T) {
 	ep := startEmbeddedEtcd(t)
 	ctx := context.Background()
@@ -503,6 +515,23 @@ func TestLostElectionPaths(t *testing.T) {
 	_, err = second.BeginPromotion(ctx, Member{Name: "n2"}, 1, 10)
 	mustIs(t, "a failing rank read", err, errBoom)
 	mustErr(t, "a failing rank read", err, "check election rank")
+	// The transaction had committed: the pending record of epoch 2 must not stay
+	// behind as an orphan that blocks every later adoption (SUPERVISOR.md:2819-2843
+	// @ 0690cd189709dc39830b268e71a2a889bf9bbcc3).
+	h.getErr = nil
+	rs, rerr := second.ReadLineage(ctx)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var orphans int
+	for _, r := range rs.Records {
+		if r.From == 2 && r.Kind != KindCancelled {
+			orphans++
+		}
+	}
+	if orphans != 0 || len(rs.Records) != 2 {
+		t.Errorf("an error after the leadership transaction left %d uncancelled records of epoch 2: %+v", orphans, rs.Records)
+	}
 
 	elect("le-empty")
 	second = connectedStore(t, ep, "le-empty")

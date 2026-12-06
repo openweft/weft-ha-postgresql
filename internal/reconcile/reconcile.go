@@ -136,6 +136,12 @@ func (r *Reconciler) step(ctx context.Context) error {
 	if err := r.boundPromoteWait(ctx, waiting); err != nil {
 		return err
 	}
+	if waiting {
+		// Nothing is announced or dispatched while the promotion waits: this
+		// node holds the leader key, and stepAsLeader would resign it on seeing
+		// Postgres still in recovery. The bound above ends the wait.
+		return nil
+	}
 	snap, err := r.observe(ctx)
 	if err != nil {
 		return err

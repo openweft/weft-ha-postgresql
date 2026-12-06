@@ -308,8 +308,12 @@ func TestLineage_PendingEntryBlocksCampaign(t *testing.T) {
 		strict: true, wait: true, list: lineage.List{{Pending: true, Parent: 1, P: 90, Token: tok}},
 	}}
 	store := &fakeDCS{members: []dcs.Member{{Name: "node1", LSN: 100}}}
-	if err := newLineageR(pg, store, "node1").step(context.Background()); err == nil {
-		t.Fatal("step returned nil with an unresolved pending entry")
+	// The waiting node does nothing at all: no campaign, no announcement.
+	if err := newLineageR(pg, store, "node1").step(context.Background()); err != nil {
+		t.Fatalf("step = %v, want the quiet wait", err)
+	}
+	if store.announced != 0 {
+		t.Errorf("announced %d times with an unresolved pending entry", store.announced)
 	}
 	if pg.promoted || store.campaigned != 0 {
 		t.Errorf("campaigned (%d) or promoted (%v) with a pending entry", store.campaigned, pg.promoted)

@@ -162,6 +162,20 @@ func (s Snapshot) Gap() error {
 // record names: above the counter, the store was rolled back. Every block is an
 // ErrAdoptionBlocked with its reason.
 func (s Snapshot) Adopt(t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
+	return s.adopt(0, t0, l, maxListEpoch)
+}
+
+// AdoptTimeline is Adopt for the hole of timeline tli: a bound record must also
+// name that timeline id, so a record of another child of the same parent at the
+// same switch point is not adopted for it.
+func (s Snapshot) AdoptTimeline(tli, t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
+	if tli == 0 {
+		return lineage.Token{}, fmt.Errorf("%w: timeline id 0", ErrAdoptionBlocked)
+	}
+	return s.adopt(tli, t0, l, maxListEpoch)
+}
+
+func (s Snapshot) adopt(tli, t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
 	block := func(f string, a ...any) (lineage.Token, error) {
 		return lineage.Token{}, fmt.Errorf("%w: %s", ErrAdoptionBlocked, fmt.Sprintf(f, a...))
 	}
@@ -177,7 +191,7 @@ func (s Snapshot) Adopt(t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token
 	var match []Record
 	for _, r := range s.Records {
 		switch {
-		case r.Kind == KindBound && r.Parent == t0 && r.Switch == l:
+		case r.Kind == KindBound && r.Parent == t0 && r.Switch == l && (tli == 0 || r.TLI == tli):
 			match = append(match, r)
 		case r.Kind == KindPending && r.Parent == t0 && l <= r.P:
 			match = append(match, r)
@@ -227,6 +241,16 @@ func txnKvs(r *clientv3.TxnResponse, i int) []*mvccpb.KeyValue {
 // txnRevision is the store revision a transaction response carries.
 func txnRevision(r *clientv3.TxnResponse) int64 {
 	return (*pb.TxnResponse)(r).GetHeader().GetRevision()
+}
+
+// electionRevision is the creation revision the election key carries: the one it
+// already had when the node held it before the transaction, the transaction's own
+// revision when the key was just created.
+func electionRevision(r *clientv3.TxnResponse, existing int64) int64 {
+	if existing != 0 {
+		return existing
+	}
+	return txnRevision(r)
 }
 
 // leaseOf is the lease of a session (0 for none).
@@ -316,12 +340,22 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		resp, err := d.client.Txn(ctx).Then(
 			clientv3.OpGet(d.counterKey()),
 			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(1)),
+			clientv3.OpGet(key),
 		).Commit()
 		if err != nil {
 			return 0, fmt.Errorf("read lineage counter: %w", err)
 		}
 		var n uint64
-		cmps := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", 0)}
+		// A node that already leads (the upgrade seed continues a leadership it
+		// holds) owns this key under its own session: the transaction then
+		// requires the key to be the one read, instead of absent, and the
+		// election keeps the key's own creation revision.
+		held := txnKvs(resp, 2)
+		keyRev := int64(0)
+		if len(held) == 1 {
+			keyRev = held[0].CreateRevision
+		}
+		cmps := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", keyRev)}
 		if kvs := txnKvs(resp, 0); len(kvs) == 1 {
 			if n, err = parseCounter(kvs[0].Value); err != nil {
 				return 0, err
@@ -363,26 +397,46 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			continue
 		}
 		d.mu.Lock()
-		d.election = concurrency.ResumeElection(sess, d.electionPrefix(), key, txnRevision(tx))
+		d.election = concurrency.ResumeElection(sess, d.electionPrefix(), key, electionRevision(tx, keyRev))
 		d.mu.Unlock()
 		// The election is won only if our key is the oldest under the prefix:
 		// the same rule concurrency.Election.Campaign waits for.
 		first, err := d.client.Get(ctx, d.electionPrefix()+"/", clientv3.WithFirstCreate()...)
 		if err != nil {
-			return 0, fmt.Errorf("check election rank: %w", err)
+			// The transaction committed: the epoch is returned with the error so
+			// a caller that wrote a record in it can cancel it, and the key is
+			// not left behind to be taken for a won election.
+			if _, derr := d.client.Delete(ctx, key); derr != nil {
+				d.log.Error("could not delete the election key after an unreadable rank", "key", key, "err", derr)
+			}
+			d.dropSession(sess)
+			return epoch, fmt.Errorf("check election rank: %w", err)
 		}
 		if fk := kvsOf(first); len(fk) != 1 || string(fk[0].Key) != key {
 			if _, derr := d.client.Delete(ctx, key); derr != nil {
 				d.log.Error("could not delete the election key of a lost election", "key", key, "err", derr)
 			}
-			d.mu.Lock()
-			d.election = nil
-			d.mu.Unlock()
+			d.dropSession(sess)
 			return epoch, ErrNotWon
 		}
 		return epoch, nil
 	}
 	return 0, ErrLineageConflict
+}
+
+// dropSession forgets the election of a leadership that was not won and closes
+// its session, which revokes the lease: connect opens a new session for the next
+// attempt, and the old one would otherwise keep its lease alive for good.
+func (d *EtcdDCS) dropSession(sess *concurrency.Session) {
+	d.mu.Lock()
+	d.election = nil
+	if d.session == sess {
+		d.session = nil
+	}
+	d.mu.Unlock()
+	if err := sess.Close(); err != nil {
+		d.log.Warn("closing the session of a lost election failed", "err", err)
+	}
 }
 
 // BeginPromotion is phase 1, store half: in the SAME transaction that makes the
@@ -400,7 +454,9 @@ func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32
 		b := encodeJSON(Record{Kind: KindPending, From: e, To: e, Token: tok.String(), Parent: parent, P: p})
 		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
 	})
-	if errors.Is(err, ErrNotWon) {
+	if err != nil && epoch != 0 {
+		// The leadership transaction committed, so the pending record exists:
+		// every error after it (a lost election, an unreadable rank) cancels it.
 		if cerr := d.CancelPromotion(ctx, tok); cerr != nil {
 			return lineage.Token{}, errors.Join(err, cerr)
 		}
@@ -409,7 +465,6 @@ func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32
 	if err != nil {
 		return lineage.Token{}, err
 	}
-	_ = epoch
 	return tok, nil
 }
 

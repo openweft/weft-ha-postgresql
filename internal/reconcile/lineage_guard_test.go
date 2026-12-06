@@ -161,6 +161,23 @@ func TestLineageGuard_ProvenRefusals(t *testing.T) {
 	}
 }
 
+// A member's list that cannot be read is not "no difference": the candidate
+// refuses, even with its own timeline covered (SUPERVISOR.md:2819-2843 @
+// 0690cd189709dc39830b268e71a2a889bf9bbcc3).
+func TestLineageGuard_UnreadablePeerListRefuses(t *testing.T) {
+	pg := &fakePG{ln: lineageFake{strict: true, list: boundList(t)}}
+	snap := Snapshot{
+		Self:    dcs.Member{Name: "n1", Timeline: 2},
+		Members: []dcs.Member{{Name: "n1"}, {Name: "n3", Lineage: "{not a list"}},
+	}
+	err := newLineageR(pg, &fakeDCS{}, "n1").lineageProven(context.Background(), snap)
+	if err == nil {
+		t.Fatal("lineageProven = nil: a peer whose list cannot be read was ignored")
+	}
+	mustContain(t, "error", err.Error(), "lineage unproven")
+	mustContain(t, "error", err.Error(), "n3")
+}
+
 func followSnap(t *testing.T, lead lineage.List) Snapshot {
 	t.Helper()
 	return Snapshot{Self: dcs.Member{Name: "n2"}, Leader: dcs.Member{Name: "n1", Lineage: marshalList(t, lead)}}
@@ -173,14 +190,19 @@ func TestLineageGuard_FollowLineage(t *testing.T) {
 	lead := lineage.List{{TLI: 3, Token: tok}}
 	hole := postgres.Hole{TLI: 3, Parent: 2, Switch: 500}
 
-	t.Run("an unreadable leader list is ignored and logged", func(t *testing.T) {
+	t.Run("an unreadable leader list refuses the stream and stops it", func(t *testing.T) {
 		pg := &fakePG{ln: lineageFake{strict: true, listErr: boom}}
 		r, logs := loudR(pg, &fakeDCS{}, "n2")
 		snap := Snapshot{Leader: dcs.Member{Lineage: "{not a list"}}
-		if err := r.followLineage(ctx, snap); err != nil {
-			t.Fatalf("followLineage = %v, want nil", err)
+		err := r.followLineage(ctx, snap)
+		if err == nil {
+			t.Fatal("followLineage = nil: a leader whose list cannot be read must not be streamed from")
 		}
-		mustContain(t, "log", logs.String(), "unreadable, ignored")
+		mustContain(t, "error", err.Error(), "lineage unproven")
+		mustContain(t, "log", logs.String(), "not streaming")
+		if pg.stopCalls != 1 {
+			t.Errorf("StopStreaming calls = %d, want 1", pg.stopCalls)
+		}
 	})
 	t.Run("an empty leader list does not read the own list", func(t *testing.T) {
 		pg := &fakePG{ln: lineageFake{strict: true, listErr: boom}}
@@ -199,16 +221,20 @@ func TestLineageGuard_FollowLineage(t *testing.T) {
 		}
 		mustContain(t, "error", err.Error(), "not streaming")
 	})
-	t.Run("a failed holes read adopts nothing and is logged", func(t *testing.T) {
+	t.Run("a failed holes read refuses the stream and stops it", func(t *testing.T) {
 		pg := &fakePG{ln: lineageFake{strict: true, holes: []postgres.Hole{hole}, holesErr: boom}}
 		r, logs := loudR(pg, &fakeDCS{}, "n2")
-		if err := r.followLineage(ctx, followSnap(t, lead)); err != nil {
-			t.Fatalf("followLineage = %v, want nil", err)
+		err := r.followLineage(ctx, followSnap(t, lead))
+		if !errors.Is(err, boom) {
+			t.Fatalf("followLineage = %v, want the holes failure", err)
 		}
 		if _, ok := pg.ln.list.Get(3); ok {
 			t.Error("adopted a token although the holes could not be listed")
 		}
 		mustContain(t, "log", logs.String(), "cannot list the uncovered")
+		if pg.stopCalls != 1 {
+			t.Errorf("StopStreaming calls = %d, want 1", pg.stopCalls)
+		}
 	})
 	t.Run("a refused token refuses the stream", func(t *testing.T) {
 		pg := &fakePG{ln: lineageFake{strict: true, holes: []postgres.Hole{hole}, adoptErr: boom}}
