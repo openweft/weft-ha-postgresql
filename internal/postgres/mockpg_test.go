@@ -239,8 +239,10 @@ func TestLocalController_PromoteOverWire(t *testing.T) {
 		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "f"}})
 		c := NewLocalController(dsn, slogDiscard())
 		t.Cleanup(c.Close)
-		if err := c.Promote(newCtx(t)); err == nil {
-			t.Fatal("expected error when pg_promote returns false")
+		// SUPERVISOR.md:2830: a false return is not a verdict; the outcome is
+		// read from the data directory, so it is not an error.
+		if err := c.Promote(newCtx(t)); err != nil {
+			t.Fatalf("pg_promote returning false is not an error, got %v", err)
 		}
 	})
 }

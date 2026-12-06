@@ -7,7 +7,31 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Added (v0.8.0, not yet released)
+
+- Lineage tokens (W1e), after `SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`
+  (go-supervise/supervisor). Every promotion draws a token `member/epoch/random`
+  from the store (`BeginPromotion`, refused with `ErrNotWon` unless the caller
+  still wins), records it as pending in `weft.lineage` in the data directory
+  BEFORE `pg_promote`, then binds it to the new timeline in the store and the
+  node. A node that cannot prove its timeline is on a known lineage refuses to
+  campaign or to stream; a fork among members is refused, never merged. The
+  bind decision after a crash is an offline function over the data directory
+  (`pg_wal`, `*.history`, `postmaster.pid`); a segment of an unproven timeline is
+  quarantined, never deleted. New flags: `--data-dir`, `--lineage-record-alert`.
+  New metrics: `lineage_refusals_total{reason}`, `lineage_records`.
+  Limits: a hand promotion must set the adoption-off marker; a sibling fork
+  pre-dating the upgrade is not detected by the seed; `restore_command` must
+  stay empty; the `unfence` pre-hook lives in the supervisor repository and is
+  not implemented here; live adoption is a per-tick compare and merge of the
+  leader's published list; `Continue` is used only by the seed (no
+  non-promoting leadership path exists); a pending entry on a node that is up
+  in recovery waits and is not cancelled until Postgres is down.
+
 ### Fixed
+
+- `Promote` no longer returns an error when `pg_promote` returns false (the
+  server may still be promoting): it logs a WARNING and the lineage bind decides.
 
 - `restore_command` gate. A standby with a non-empty effective `restore_command`
   (read from the running server before each announcement and before

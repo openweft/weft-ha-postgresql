@@ -29,7 +29,8 @@ type Reconciler struct {
 	stepHook func(ctx context.Context, snap Snapshot)   // test seam
 	sleep    func(ctx context.Context, d time.Duration) // test seam: wait between freshness polls
 
-	keptWarned bool // strict-mode "keeping previous set" WARN already logged
+	keptWarned  bool // strict-mode "keeping previous set" WARN already logged
+	recordAlert int  // lineage record count above which an alert is logged
 }
 
 // Snapshot is the observed state at the top of one reconcile tick. Exposed
@@ -42,6 +43,8 @@ type Snapshot struct {
 	HasLeader bool
 	Members   []dcs.Member
 	Self      dcs.Member
+	// LineageErr is set when the local lineage list could not be read.
+	LineageErr error
 }
 
 // New builds a Reconciler. period is how often the loop runs.
@@ -119,6 +122,12 @@ func (r *Reconciler) Run(ctx context.Context) error {
 // Step is idempotent : running it twice in succession on a converged
 // cluster is a no-op.
 func (r *Reconciler) step(ctx context.Context) error {
+	// A pending promotion is resolved from the data directory before anything
+	// else: while it is unresolved this node neither announces nor campaigns
+	// (a waiting node, still in recovery, simply continues as a standby).
+	if _, err := r.bindPending(ctx); err != nil {
+		return err
+	}
 	snap, err := r.observe(ctx)
 	if err != nil {
 		return err
@@ -184,6 +193,7 @@ func (r *Reconciler) observe(ctx context.Context) (Snapshot, error) {
 	if members, err := r.store.Members(ctx); err == nil {
 		snap.Members = members
 	}
+	r.observeLineage(ctx, &snap)
 	return snap, nil
 }
 
@@ -197,6 +207,7 @@ func (r *Reconciler) stepAsLeader(ctx context.Context, snap Snapshot) error {
 		r.log.Error("inconsistent : DCS says leader is us but Postgres is in recovery — resigning")
 		return r.store.Resign(ctx)
 	}
+	r.leaderLineage(ctx, snap)
 	return r.reconcileSyncSet(ctx, snap)
 }
 
@@ -389,6 +400,10 @@ func (r *Reconciler) stepAsFollower(ctx context.Context, snap Snapshot) error {
 	// Not the leader: the override count is no longer audited here and must
 	// not keep reporting the last leader pass.
 	metrics.SyncCommitOverrides.Set(0)
+	// A fork of the leader's lineage refuses the stream: no Demote, no upstream.
+	if err := r.followLineage(ctx, snap); err != nil {
+		return err
+	}
 	switch snap.LocalRole {
 	case postgres.RolePrimary:
 		r.log.Error("split-brain : local Postgres is primary but DCS leader is elsewhere — demoting")
@@ -428,6 +443,9 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 	// Before anything is read, fenced or recorded: a role that cannot EXECUTE
 	// pg_promote refuses here, with an alert on every tick (the check logs it).
 	if err := r.pg.PromotePrivilege(ctx); err != nil {
+		return err
+	}
+	if err := r.lineageProven(ctx, snap); err != nil {
 		return err
 	}
 	toFence, seen, ok := r.mayPromote(ctx, snap)
@@ -507,14 +525,33 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 		r.log.Error("not promoting : synchronous_commit is below on, RPO 0 would not hold")
 		return errors.New("synchronous_commit below on: refusing to promote")
 	}
-	if err := r.pg.Promote(ctx); err != nil {
+	// Phase 1: win the leadership and record the pending token in one store
+	// transaction, then write it to the local list, BEFORE pg_promote.
+	tok, err := r.store.BeginPromotion(ctx, snap.Self, snap.Self.Timeline, snap.Self.LSN)
+	if err != nil {
+		if errors.Is(err, dcs.ErrNotWon) {
+			r.log.Info("not promoting : another member won the leadership")
+			return nil
+		}
 		return err
 	}
-	// Promotion succeeded — bump the failover counter BEFORE Campaign so we
-	// don't lose the signal if the etcd campaign blocks/fails ; the failover
-	// has happened either way.
+	if err := r.pg.RecordPending(ctx, tok, snap.Self.Timeline, snap.Self.LSN); err != nil {
+		r.log.Error("not promoting : cannot record the pending token locally", "err", err)
+		if cerr := r.store.CancelPromotion(ctx, tok); cerr != nil {
+			r.log.Error("cancelling the pending record failed", "err", cerr)
+		} else if rerr := r.store.Resign(ctx); rerr != nil {
+			r.log.Warn("resign failed", "err", rerr)
+		}
+		return err
+	}
+	if err := r.pg.Promote(ctx); err != nil {
+		// The outcome is read from the data directory at the next tick.
+		return err
+	}
+	// Promotion succeeded — bump the failover counter before binding.
 	metrics.FailoversTotal.Inc()
-	return r.store.Campaign(ctx, snap.Self)
+	_, err = r.bindPending(ctx)
+	return err
 }
 
 // mayPromote is the failover gate. It returns the peers to fence and whether

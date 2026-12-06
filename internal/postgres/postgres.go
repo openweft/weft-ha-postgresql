@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	lin "github.com/openweft/weft-ha-postgresql/internal/lineage"
 	"github.com/openweft/weft-ha-postgresql/internal/metrics"
 )
 
@@ -89,6 +90,20 @@ type Controller interface {
 	// SyncStandbysSettled reports whether pg_stat_replication agrees with the
 	// list: every connected walsender named in removed has sync_state async.
 	SyncStandbysSettled(ctx context.Context, removed []string) (bool, error)
+
+	// Lineage tokens (bind.go). Lineage reads the node's list; RecordPending is
+	// phase 1 before Promote; BindLineage decides the pending entry from the data
+	// directory; Holes lists the own timelines the list does not cover;
+	// CurrentSwitch gives the current timeline, its parent and switch point;
+	// AdoptToken and AdoptLineage add to the list.
+	Lineage(ctx context.Context) (lin.List, error)
+	RecordPending(ctx context.Context, tok lin.Token, parent uint32, p uint64) error
+	BindLineage(ctx context.Context) (BindResult, error)
+	CommitLineage(ctx context.Context, res BindResult) error
+	Holes(ctx context.Context) ([]Hole, error)
+	CurrentSwitch(ctx context.Context) (t, parent uint32, sw uint64, err error)
+	AdoptToken(ctx context.Context, t uint32, tok lin.Token) error
+	AdoptLineage(ctx context.Context, leader lin.List) (lin.List, error)
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -110,6 +125,9 @@ type LocalController struct {
 	persistedTLI uint32        // timeline this process last wrote to it
 	seenFacts    *controlFacts // cluster identity and checkpoint last read while announcing lastTLI
 	gateClosed   bool          // last gate state logged, so each transition is logged once
+
+	dataDirPath string                                                 // WithDataDir; "" = ask Postgres
+	stateFn     func(context.Context) (up, recovering bool, err error) // test seam for pgState
 }
 
 // AllowAsyncFallback reports whether WithAllowAsyncFallback was set.
@@ -623,7 +641,10 @@ func (c *LocalController) Promote(ctx context.Context) error {
 		return fmt.Errorf("pg_promote: %w", err)
 	}
 	if !ok {
-		return errors.New("pg_promote returned false (timeout or non-standby state)")
+		// False is not a failure: the promotion may still go on (SUPERVISOR.md:2830).
+		// The outcome is read from the data directory by BindLineage.
+		c.log.Warn("pg_promote returned false (timeout or non-standby state): the outcome is decided from the data directory")
+		return nil
 	}
 	c.log.Info("postgres promoted to primary")
 	return nil

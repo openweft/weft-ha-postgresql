@@ -48,6 +48,8 @@ type fakePG struct {
 	streamErr       error    // StreamingAmong fails with it
 	privErr         error    // PromotePrivilege refuses with it
 	privCalls       int      // PromotePrivilege calls
+
+	ln lineageFake // lineage tokens (lineage_test.go)
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
@@ -185,6 +187,8 @@ type fakeDCS struct {
 	writeErr error
 	writes   int
 	events   *[]string
+
+	ld lineageDCSFake // lineage tokens (lineage_test.go)
 }
 
 func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, error) {
