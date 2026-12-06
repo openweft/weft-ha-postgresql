@@ -61,6 +61,10 @@ type Controller interface {
 	// StreamingAmong returns the names, among the given ones, that are
 	// streaming from this primary per pg_stat_replication.
 	StreamingAmong(ctx context.Context, names []string) ([]string, error)
+	// PromotePrivilege checks, before any fence, that the role may EXECUTE
+	// pg_promote; a missing privilege is an ErrPrivileges refusal and an alert at
+	// every call.
+	PromotePrivilege(ctx context.Context) error
 	// Promote turns a standby into the primary.
 	Promote(ctx context.Context) error
 	// Demote reconfigures the instance to follow leaderConnURI as a standby.
@@ -164,6 +168,13 @@ func (c *LocalController) connect(ctx context.Context) (*pgxpool.Pool, error) {
 	}
 	cfg.MaxConns = 4
 	cfg.MinConns = 0
+	// Every new physical connection (the first one and each reconnect after a
+	// restart) re-checks the pg_promote privilege and alerts when it is missing.
+	// It never fails the connection: the refusal is made by PromotePrivilege.
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		c.promoteGranted(ctx, conn)
+		return nil
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotConnected, err)
@@ -463,8 +474,13 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	// NULL, which is what pg_stat_wal_receiver returns to a role without
 	// pg_read_all_stats (walreceiver.c:1553-1563, as cited by the coordinator): the
 	// view is UNREADABLE, never "no receiver". Zero rows stay 'n'.
+	// 'x': status is readable but receive_start_lsn or flushed_lsn is NULL (the
+	// WAITING state clears receiveStart): a receiver with no position yet, not
+	// fresh and NOT a privilege problem. Defensive: a just-started receiver cannot
+	// show NULL positions (walreceiverfuncs.c:307-313, as cited by the coordinator).
 	const q = `SELECT COALESCE(CASE WHEN pg_is_in_recovery() THEN ` +
-		`CASE WHEN EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE pid IS NOT NULL AND status IS NULL) THEN 'u' ELSE ` +
+		`CASE WHEN EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE pid IS NOT NULL AND status IS NULL) THEN 'u' ` +
+		`WHEN EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE status IS NOT NULL AND (receive_start_lsn IS NULL OR flushed_lsn IS NULL)) THEN 'x' ELSE ` +
 		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver WHERE status = 'streaming'), 'n') END ` +
 		`ELSE 'w' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END, '')`
 	var ans string
@@ -476,6 +492,10 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	}
 	if ans == "u" {
 		c.log.Error("pg_stat_wal_receiver shows a receiver whose status is hidden: the role lacks pg_read_all_stats (GRANT pg_monitor TO <role>); this standby's receiver cannot be read, treating it as not fresh")
+		return 0, nil
+	}
+	if ans == "x" {
+		c.log.Warn("pg_stat_wal_receiver shows a receiver with no receive position yet (status readable, receive_start_lsn or flushed_lsn NULL): not fresh, announcing nothing")
 		return 0, nil
 	}
 	if ans[0] != 'w' && !c.restoreCommandClear(ctx, pool, "announce") {
@@ -550,7 +570,23 @@ func (c *LocalController) StreamingAmong(ctx context.Context, names []string) ([
 // promotePrivilegeQuery asks whether the agent's role may EXECUTE pg_promote:
 // the function is revoked from PUBLIC (system_functions.sql:635 on 16, :670 on 17,
 // as cited by the coordinator, not opened here).
-const promotePrivilegeQuery = `/* weft-promote-priv */ SELECT has_function_privilege(current_user, 'pg_promote(boolean,integer)', 'EXECUTE')`
+// The name is schema-qualified so a search_path cannot make it resolve elsewhere.
+const promotePrivilegeQuery = `/* weft-promote-priv */ SELECT has_function_privilege(current_user, 'pg_catalog.pg_promote(boolean,integer)', 'EXECUTE')`
+
+// PromotePrivilege is the check the election runs BEFORE phase 1 (before any
+// peer is fenced): nil when the role may EXECUTE pg_promote, otherwise an
+// ErrPrivileges refusal and an Error alert, logged at EVERY call (one per tick).
+// It never waits: a promotion that cannot happen is refused, not retried inside.
+func (c *LocalController) PromotePrivilege(ctx context.Context) error {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.promoteGranted(ctx, pool) {
+		return fmt.Errorf("pg_promote refused: %w", ErrPrivileges)
+	}
+	return nil
+}
 
 // promoteGranted reports whether pg_promote may be called. A false answer or a
 // failed check is an Error alert and a refusal: a promotion that would fail on

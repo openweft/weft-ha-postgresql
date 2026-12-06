@@ -160,7 +160,7 @@ func TestAuditSyncCommitOverrides_CountsLogsAndExports(t *testing.T) {
 	}
 
 	// Back to zero: the gauge follows, and nothing is logged as an error.
-	dsn0 := startMockPostgres(t, []mockQuery{{match: "pg_db_role_setting", colName: "string_agg", colOID: 25, value: ""}})
+	dsn0 := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_db_role_setting", colName: "string_agg", colOID: 25, value: ""}})
 	buf.Reset()
 	c0 := NewLocalController(dsn0, log)
 	t.Cleanup(c0.Close)

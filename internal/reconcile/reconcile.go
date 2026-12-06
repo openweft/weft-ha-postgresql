@@ -425,6 +425,11 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 		// expired but our pg never demoted) or unknown. Don't campaign.
 		return nil
 	}
+	// Before anything is read, fenced or recorded: a role that cannot EXECUTE
+	// pg_promote refuses here, with an alert on every tick (the check logs it).
+	if err := r.pg.PromotePrivilege(ctx); err != nil {
+		return err
+	}
 	toFence, seen, ok := r.mayPromote(ctx, snap)
 	if !ok {
 		return nil

@@ -62,11 +62,18 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   alert before any file is scanned, and the other major's magic is invalid. Rule
   0' refuses a member whose `pg_wal` holds a valid segment of a timeline outside
   the lineage. CI runs the real-WAL tests on PostgreSQL 16 and 17.
-- pg_control torn reads are retried 10 times, 10 ms apart, stopping on a repeated
-  identical bad read; every offline reading uses no SQL. Promotion checks
-  `EXECUTE` on `pg_promote(boolean,integer)` and refuses with an ERROR when it is
-  missing or unreadable. A `pg_stat_wal_receiver` row with hidden columns
-  (no `pg_read_all_stats`) is unreadable and fails closed.
+- pg_control checks run in order: layout from `PG_VERSION`, version number, byte
+  order (a byte-swapped file is a byte-order alert), exact version (1300 on 16,
+  1700 on 17), then the CRC; only the CRC is retried (10 times, 10 ms apart,
+  stopping on a repeated identical bad read). Every offline reading uses no SQL.
+- `EXECUTE` on `pg_catalog.pg_promote(boolean,integer)` is checked at every
+  connect and reconnect and before phase 1 of each election tick; when missing
+  there is an ERROR on every tick, no fence, no write, no `pg_promote`, and the
+  promotion is refused without waiting.
+- A `pg_stat_wal_receiver` row with a pid and a NULL status (no
+  `pg_read_all_stats`) is unreadable and fails closed with the privilege alert;
+  a readable row with a NULL `receive_start_lsn` or `flushed_lsn` is not fresh
+  with no privilege alert; zero rows keep the no-receiver path.
 - A standby whose own LSN or timeline cannot be read after fencing no longer
   promotes on its pre-fence values, and `isMostAdvanced` refuses own LSN 0.
 

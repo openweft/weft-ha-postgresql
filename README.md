@@ -207,15 +207,23 @@ so a hostile member name cannot alter the list.
   the server is down. Its layout moves between majors, so `pg_controldata` (not
   a hand parse) reads it, and the `pg_control version number` it reports must be
   the major's (1300 for 16, 1700 for 17), else the member is not fresh with an
-  ERROR; a CRC warning (a torn read) is retried up to 10 times, 10 ms apart
-  (the same on 16 and 17), stopping early when the same bad read comes twice in
-  a row (a stable corruption). All of these offline readings send no SQL.
-  Promotion also needs `EXECUTE` on `pg_promote(boolean,integer)` (revoked from
-  PUBLIC): checked once PostgreSQL accepts connections, a missing or unreadable
-  privilege logs an ERROR and the promotion is never attempted. A
-  `pg_stat_wal_receiver` row whose privileged columns are NULL (no
-  `pg_read_all_stats`) is an unreadable receiver, not "no receiver": the member
-  is not fresh and an ERROR is logged.
+  ERROR. The checks run in this order: the layout from `PG_VERSION`, the
+  version number, its byte order (so a file written with the other byte order
+  is reported as such, not as a version error), its exact value, and only then
+  the CRC. The first three are judged on the first read and never retried; a
+  CRC warning (a torn read) is retried up to 10 times, 10 ms apart (the same on
+  16 and 17), stopping early when the same bad read comes twice in a row (a
+  stable corruption). All of these offline readings send no SQL.
+  Promotion also needs `EXECUTE` on `pg_catalog.pg_promote(boolean,integer)`
+  (revoked from PUBLIC): checked at every connection and reconnection and before
+  phase 1 of every election tick. If it is missing the node logs an ERROR on
+  EVERY tick, fences nothing, writes nothing, never calls `pg_promote` and
+  refuses the promotion (it never waits). A `pg_stat_wal_receiver` row with a pid
+  whose `status` is NULL (no `pg_read_all_stats`) is an unreadable receiver, not
+  "no receiver": the member is not fresh and the privilege ERROR is logged. A
+  readable row whose `receive_start_lsn` or `flushed_lsn` is NULL (a WAITING
+  receiver) is not fresh either, with no privilege alert; zero rows keep the
+  no-receiver path.
   When a live server answers, its major must agree with
   `PG_VERSION`. The magic is 0xD113 for 16 and 0xD116 for 17, and a page
   carrying the other major's magic is not a page. An unknown or unreadable

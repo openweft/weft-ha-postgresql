@@ -54,6 +54,55 @@ func TestPromote_PrivilegeGate(t *testing.T) {
 	}
 }
 
+// C': the check made before phase 1 refuses without pg_promote and alerts at
+// EVERY call; the query names the function in pg_catalog.
+func TestPromotePrivilege_AlertsEveryCall(t *testing.T) {
+	var buf bytes.Buffer
+	dsn, sqls := startRecordingMock(t, []mockQuery{promotePrivAnswer("f", "")})
+	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
+	defer c.Close()
+	for i := 0; i < 3; i++ {
+		if err := c.PromotePrivilege(newCtx(t)); !errors.Is(err, ErrPrivileges) {
+			t.Fatalf("call %d: err = %v; want ErrPrivileges", i, err)
+		}
+	}
+	// One alert from the connection's own check, then one per call.
+	if n := strings.Count(buf.String(), "level=ERROR"); n != 4 {
+		t.Errorf("%d alerts for 1 connect and 3 calls:\n%s", n, buf.String())
+	}
+	for _, s := range sqls.all() {
+		if strings.Contains(s, "pg_promote(wait") {
+			t.Errorf("pg_promote was called: %s", s)
+		}
+		if strings.Contains(s, "weft-promote-priv") && !strings.Contains(s, "'pg_catalog.pg_promote(boolean,integer)'") {
+			t.Errorf("privilege query not schema-qualified: %s", s)
+		}
+	}
+	ok := NewLocalController(func() string {
+		d, _ := startRecordingMock(t, []mockQuery{promotePrivAnswer("t", "")})
+		return d
+	}(), slogDiscard())
+	defer ok.Close()
+	if err := ok.PromotePrivilege(newCtx(t)); err != nil {
+		t.Errorf("granted: %v", err)
+	}
+}
+
+// Every new connection re-checks the privilege and alerts, without failing it.
+func TestConnect_AlertsWhenPromotePrivilegeIsMissing(t *testing.T) {
+	var buf bytes.Buffer
+	dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("f", ""),
+		{match: "pg_is_in_recovery", colName: "pg_is_in_recovery", colOID: 16, value: "t"}})
+	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
+	defer c.Close()
+	if r, err := c.Role(newCtx(t)); err != nil || r != RoleReplica {
+		t.Fatalf("role = %v, %v; the alert must not fail the connection", r, err)
+	}
+	if !strings.Contains(buf.String(), "level=ERROR") || !strings.Contains(buf.String(), "pg_promote") {
+		t.Errorf("no alert at connect:\n%s", buf.String())
+	}
+}
+
 // Without pg_read_all_stats pg_stat_wal_receiver returns the pid with the
 // privileged columns NULL (walreceiver.c:1553-1563, as cited by the coordinator).
 // That is an unreadable view, never "no receiver": fail closed with an alert,
@@ -67,6 +116,9 @@ func TestTimeline_UnreadableReceiverFailsClosed(t *testing.T) {
 		noRecv    bool // the no-receiver path (walEnded) was taken
 	}{
 		{"hidden columns: unreadable", "u", 0, true, false},
+		// Control: a privileged role sees status, but a WAITING receiver has no
+		// positions: not fresh, and NO privilege alert.
+		{"waiting receiver, privileged: not fresh, no alert", "x", 0, false, false},
 		{"full row: streaming", "r3", 3, false, false},
 		{"zero rows: no receiver, cached value", "n", 5, false, true},
 	} {
@@ -89,7 +141,7 @@ func TestTimeline_UnreadableReceiverFailsClosed(t *testing.T) {
 		for _, s := range sqls.all() {
 			ctl = ctl || strings.Contains(s, "pg_control_checkpoint")
 		}
-		if tc.ans == "u" && ctl {
+		if (tc.ans == "u" || tc.ans == "x") && ctl {
 			t.Errorf("%s: the no-receiver path ran after an unreadable view", tc.name)
 		}
 		if tc.ans == "n" && !ctl {

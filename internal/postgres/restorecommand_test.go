@@ -96,7 +96,7 @@ func TestPromote_RestoreCommandGate(t *testing.T) {
 		c.Close()
 		promoted := false
 		for _, s := range sqls.all() {
-			promoted = promoted || strings.Contains(s, "pg_promote")
+			promoted = promoted || strings.Contains(s, "SELECT pg_promote(wait")
 		}
 		if tc.refuse {
 			if !errors.Is(err, ErrRestoreCommand) || promoted {

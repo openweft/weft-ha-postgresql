@@ -53,6 +53,55 @@ func TestReadWalGeometry_ControlVersionAgainstMajor(t *testing.T) {
 	}
 }
 
+// Check order: a byte-swapped file (1300 = 0x0514 read as 0x14050000, 1700 as
+// 0xA4060000), which also fails its CRC, is a BYTE-ORDER refusal and not a version
+// or CRC one, on the first read, with no retry. A wrong version with a CRC
+// warning is a version refusal, also without retry; the CRC is judged last.
+func TestReadWalGeometry_CheckOrder(t *testing.T) {
+	crc := []byte("WARNING: Calculated CRC checksum does not match value stored in file.\n")
+	for _, tc := range []struct {
+		name    string
+		major   string
+		ctlVer  uint64
+		stderr  []byte
+		want    error
+		notWant error
+	}{
+		{"swapped 1300 on 16", "16", 0x14050000, crc, errControlByteOrder, errControlVersion},
+		{"swapped 1700 on 17", "17", 0xA4060000, crc, errControlByteOrder, errControlVersion},
+		{"swapped 1300 on 17", "17", 0x14050000, nil, errControlByteOrder, errControlVersion},
+		{"wrong version with CRC warning", "17", 1300, crc, errControlVersion, errControlByteOrder},
+		{"right version with CRC warning, stable", "16", 1300, crc, errControlData, errControlVersion},
+	} {
+		dd := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte(tc.major+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
+			calls++
+			return controlOutV(tc.ctlVer, 16<<20, 8192), tc.stderr, nil
+		})
+		_, err := readWalGeometry(context.Background(), nil, dd)
+		if !errors.Is(err, tc.want) || errors.Is(err, tc.notWant) {
+			t.Errorf("%s: %v; want %v and not %v", tc.name, err, tc.want, tc.notWant)
+		}
+		if wantCalls := map[bool]int{true: 2, false: 1}[tc.want == errControlData]; calls != wantCalls {
+			t.Errorf("%s: %d reads, want %d (only the CRC step retries, and stops on the same bad read twice)", tc.name, calls, wantCalls)
+		}
+	}
+	for _, v := range []uint64{0, 1, 1300, 1700, 65535, 65536 * 0} {
+		if byteSwapped(v) {
+			t.Errorf("byteSwapped(%d) = true", v)
+		}
+	}
+	for _, v := range []uint64{0x14050000, 0xA4060000, 65536} {
+		if !byteSwapped(v) {
+			t.Errorf("byteSwapped(%#x) = false", v)
+		}
+	}
+}
+
 func TestReadWalGeometry_ControlVersionLineRefusals(t *testing.T) {
 	dd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("17\n"), 0o600); err != nil {

@@ -27,10 +27,13 @@ import (
 //     per major and could read a wrong offset on a major it was not checked against;
 //     pg_controldata is built from the same headers as the server, verifies the CRC
 //     itself, and its lines are stable. The layout is therefore pg_controldata's,
-//     not parsed here, and its "pg_control version number" must be the major's
-//     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is tried
-//     until one fits). Its CRC failure is only a WARNING on stderr with exit 0:
-//     that is retried (a torn read; see controlReadRetries), then refused. A
+//     not parsed here. Checks, in this order: the layout comes from PG_VERSION;
+//     the "pg_control version number" is read; its byte order (a swapped number
+//     is a byte-order refusal, never a version one); its exact value, the major's
+//     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is
+//     tried until one fits) - all judged on the FIRST read and never retried; then
+//     the CRC. A CRC failure is only a WARNING on stderr with exit 0: only that
+//     step is retried (a torn read; see controlReadRetries), then refused. A
 //     non-zero exit, a missing binary or a missing or repeated line is "cannot
 //     read": not fresh plus an alert.
 //
@@ -141,6 +144,19 @@ var controlVersion = map[uint64]uint64{16: 1300, 17: 1700}
 // errControlVersion marks a pg_control_version that is not the major's.
 var errControlVersion = errors.New("pg_control version number does not match PG_VERSION")
 
+// errControlByteOrder marks a pg_control written with the other byte order.
+var errControlByteOrder = errors.New("pg_control has the other byte order")
+
+// byteSwapped is the test pg_controldata itself uses for "possible byte ordering
+// mismatch": a version number whose low 16 bits are zero and whose high bits are
+// not is a small version read with its bytes reversed (1300 = 0x0514 reads as
+// 0x14050000). It is checked BEFORE the exact version, so the alert names the
+// right cause. Opened: pg_controldata.c in PostgreSQL 16/17 is cited from memory,
+// not re-opened here; the CI lanes read real files.
+func byteSwapped(v uint64) bool {
+	return v%65536 == 0 && v/65536 != 0
+}
+
 // Torn reads: a pg_control written while pg_controldata reads it fails its CRC,
 // which pg_controldata reports as a WARNING on stderr with exit 0. As
 // get_controlfile does, the read is retried a bounded number of times, and only
@@ -201,6 +217,21 @@ func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk
 		if len(stdout) > controlDataMaxBytes || len(stderr) > controlDataMaxBytes {
 			return 0, 0, fmt.Errorf("%w: output larger than %d bytes", errControlData, controlDataMaxBytes)
 		}
+		// Order: the layout is the major's (above); the version is read, then its
+		// byte order, then its exact value, all judged on the FIRST read and never
+		// retried; only then the CRC, the one step that is retried.
+		if i == 0 {
+			ver, err := parseControlVersion(stdout)
+			if err != nil {
+				return 0, 0, err
+			}
+			if byteSwapped(ver) {
+				return 0, 0, fmt.Errorf("pg_control version number %d reads as a byte-swapped number: the file was written with the other byte order: %w", ver, errControlByteOrder)
+			}
+			if ver != want {
+				return 0, 0, fmt.Errorf("pg_control version %d, PG_VERSION %d wants %d: %w", ver, major, want, errControlVersion)
+			}
+		}
 		if w := bytes.TrimSpace(stderr); len(w) != 0 { // a bad CRC (torn read) is a warning with exit 0
 			last = fmt.Errorf("%w: stderr: %q", errControlData, w)
 			if prev != nil && bytes.Equal(prev, stdout) && bytes.Equal(prevErr, w) {
@@ -208,13 +239,6 @@ func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk
 			}
 			prev, prevErr = append([]byte{}, stdout...), append([]byte{}, w...)
 			continue
-		}
-		ver, err := parseControlVersion(stdout)
-		if err != nil {
-			return 0, 0, err
-		}
-		if ver != want {
-			return 0, 0, fmt.Errorf("pg_control version %d, PG_VERSION %d wants %d: %w", ver, major, want, errControlVersion)
 		}
 		return parseControlData(stdout)
 	}
