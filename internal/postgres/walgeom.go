@@ -85,14 +85,20 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// readPGVersion reads the major from <dd>/PG_VERSION.
-func readPGVersion(dd string) (uint64, error) {
-	f, err := os.Open(filepath.Join(dd, "PG_VERSION"))
+// readSmallFile reads at most 64 bytes of a file; an open or read failure is
+// returned as is.
+func readSmallFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %w", errPGVersion, err)
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, 64))
+	return io.ReadAll(io.LimitReader(f, 64))
+}
+
+// readPGVersion reads the major from <dd>/PG_VERSION.
+func readPGVersion(dd string) (uint64, error) {
+	data, err := readSmallFile(filepath.Join(dd, "PG_VERSION"))
 	if err != nil {
 		return 0, fmt.Errorf("%w: %w", errPGVersion, err)
 	}
@@ -253,15 +259,13 @@ func readWalGeometry(ctx context.Context, pool rowQuerier, dd string) (walGeom, 
 	if err != nil {
 		return walGeom{}, err
 	}
-	magic, ok := majorMagic[major]
-	if !ok {
-		return walGeom{}, fmt.Errorf("PG_VERSION %d: %w", major, errWalMajor)
-	}
+	// readControlGeometry refuses a major outside controlVersion (the same keys
+	// as majorMagic, asserted by a test) before anything is run.
 	seg, blk, err := readControlGeometry(ctx, dd, major)
 	if err != nil {
 		return walGeom{}, err
 	}
-	g := walGeom{Seg: seg, Blk: blk, Magic: magic}
+	g := walGeom{Seg: seg, Blk: blk, Magic: majorMagic[major]}
 	if !g.valid() {
 		return walGeom{}, fmt.Errorf("WAL geometry %d/%d: %w", seg, blk, errWalGeometry)
 	}

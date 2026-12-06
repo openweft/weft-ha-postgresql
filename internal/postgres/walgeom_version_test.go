@@ -132,6 +132,24 @@ func TestReadWalGeometry_PGVersionRefusals(t *testing.T) {
 			t.Errorf("%s: %+v, %v; want %v", name, g, err, tc.want)
 		}
 	}
+	// The cause of each is kept, and the verified majors agree between the tables.
+	if _, err := readPGVersion(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing PG_VERSION: %v; want the open error", err)
+	}
+	if _, err := readSmallFile(filepath.Join(unreadable, "PG_VERSION")); err == nil {
+		t.Error("a directory was read as a file")
+	}
+	if _, err := readSmallFile(filepath.Join(missing, "PG_VERSION")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("readSmallFile of a missing file: %v", err)
+	}
+	if len(majorMagic) != len(controlVersion) {
+		t.Errorf("majorMagic has %d majors, controlVersion %d", len(majorMagic), len(controlVersion))
+	}
+	for m := range controlVersion {
+		if _, ok := majorMagic[m]; !ok {
+			t.Errorf("major %d has a control version and no page magic", m)
+		}
+	}
 	if calls != 0 {
 		t.Errorf("pg_controldata ran %d times before the major was accepted", calls)
 	}
