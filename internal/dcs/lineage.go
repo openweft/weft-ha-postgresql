@@ -22,6 +22,8 @@ import (
 	"strconv"
 
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
 )
@@ -201,6 +203,56 @@ func (d *EtcdDCS) recKey(from uint64) string {
 	return d.recPrefix() + fmt.Sprintf("%020d", from)
 }
 
+// Response accessors that cannot panic. A failed call leaves a nil response; the
+// error is what the caller must act on, and these keep a caller that forgot to
+// look at it from dereferencing nil: it sees an empty answer, never a crash, so
+// a test that forces the failure fails by assertion on the error it expects.
+
+// kvsOf is the keys of a Get response (none for a nil response).
+func kvsOf(r *clientv3.GetResponse) []*mvccpb.KeyValue { return (*pb.RangeResponse)(r).GetKvs() }
+
+// txnOK reports whether a transaction response is a committed one.
+func txnOK(r *clientv3.TxnResponse) bool { return (*pb.TxnResponse)(r).GetSucceeded() }
+
+// txnKvs is the keys answered by the i-th operation of a transaction.
+func txnKvs(r *clientv3.TxnResponse, i int) []*mvccpb.KeyValue {
+	rs := (*pb.TxnResponse)(r).GetResponses()
+	if i < 0 || i >= len(rs) {
+		return nil
+	}
+	return rs[i].GetResponseRange().GetKvs()
+}
+
+// txnRevision is the store revision a transaction response carries.
+func txnRevision(r *clientv3.TxnResponse) int64 {
+	return (*pb.TxnResponse)(r).GetHeader().GetRevision()
+}
+
+// leaseOf is the lease of a session (0 for none).
+func leaseOf(s *concurrency.Session) clientv3.LeaseID {
+	if s == nil {
+		return 0
+	}
+	return s.Lease()
+}
+
+// electionKey is the key of an election ("" for none or before the campaign).
+func electionKey(e *concurrency.Election) string {
+	if e == nil {
+		return ""
+	}
+	return e.Key()
+}
+
+// encodeJSON encodes a fixed structure of strings and integers (a Record, a
+// Member). Encoding such a value cannot fail, so there is no error to return and
+// no unreachable guard to keep; TestEncodeJSONRoundTrips holds that claim.
+func encodeJSON(v any) []byte {
+	var b bytes.Buffer
+	_ = json.NewEncoder(&b).Encode(v)
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
+}
+
 func parseCounter(kvs []byte) (uint64, error) {
 	if len(kvs) == 0 {
 		return 0, nil
@@ -225,7 +277,7 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
 	}
 	var s Snapshot
-	for _, kv := range resp.Kvs {
+	for _, kv := range kvsOf(resp) {
 		switch k := string(kv.Key); {
 		case k == d.counterKey():
 			if s.Counter, err = parseCounter(kv.Value); err != nil {
@@ -257,11 +309,8 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 	if err != nil {
 		return 0, err
 	}
-	val, err := json.Marshal(self)
-	if err != nil {
-		return 0, fmt.Errorf("marshal self: %w", err)
-	}
-	key := fmt.Sprintf("%s/%x", d.electionPrefix(), sess.Lease())
+	val := encodeJSON(self)
+	key := fmt.Sprintf("%s/%x", d.electionPrefix(), leaseOf(sess))
 	for range 5 {
 		resp, err := d.client.Txn(ctx).Then(
 			clientv3.OpGet(d.counterKey()),
@@ -272,7 +321,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		}
 		var n uint64
 		cmps := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", 0)}
-		if kvs := resp.Responses[0].GetResponseRange().Kvs; len(kvs) == 1 {
+		if kvs := txnKvs(resp, 0); len(kvs) == 1 {
 			if n, err = parseCounter(kvs[0].Value); err != nil {
 				return 0, err
 			}
@@ -282,7 +331,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		}
 		var last *Record
 		var lastRev int64
-		if kvs := resp.Responses[1].GetResponseRange().Kvs; len(kvs) == 1 {
+		if kvs := txnKvs(resp, 1); len(kvs) == 1 {
 			r, err := DecodeRecord(kvs[0].Value)
 			if err != nil {
 				return 0, err
@@ -303,17 +352,17 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			return 0, err
 		}
 		ops = append(ops,
-			clientv3.OpPut(key, string(val), clientv3.WithLease(sess.Lease())),
+			clientv3.OpPut(key, string(val), clientv3.WithLease(leaseOf(sess))),
 			clientv3.OpPut(d.counterKey(), strconv.FormatUint(epoch, 10)))
 		tx, err := d.client.Txn(ctx).If(append(cmps, extra...)...).Then(ops...).Commit()
 		if err != nil {
 			return 0, fmt.Errorf("leadership transaction: %w", err)
 		}
-		if !tx.Succeeded {
+		if !txnOK(tx) {
 			continue
 		}
 		d.mu.Lock()
-		d.election = concurrency.ResumeElection(sess, d.electionPrefix(), key, tx.Header.Revision)
+		d.election = concurrency.ResumeElection(sess, d.electionPrefix(), key, txnRevision(tx))
 		d.mu.Unlock()
 		// The election is won only if our key is the oldest under the prefix:
 		// the same rule concurrency.Election.Campaign waits for.
@@ -321,7 +370,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		if err != nil {
 			return 0, fmt.Errorf("check election rank: %w", err)
 		}
-		if len(first.Kvs) == 0 || string(first.Kvs[0].Key) != key {
+		if fk := kvsOf(first); len(fk) != 1 || string(fk[0].Key) != key {
 			if _, derr := d.client.Delete(ctx, key); derr != nil {
 				d.log.Error("could not delete the election key of a lost election", "key", key, "err", derr)
 			}
@@ -347,10 +396,7 @@ func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32
 		if tok, err = lineage.NewToken(self.Name, e); err != nil {
 			return nil, nil, err
 		}
-		b, err := json.Marshal(Record{Kind: KindPending, From: e, To: e, Token: tok.String(), Parent: parent, P: p})
-		if err != nil {
-			return nil, nil, err
-		}
+		b := encodeJSON(Record{Kind: KindPending, From: e, To: e, Token: tok.String(), Parent: parent, P: p})
 		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
 	})
 	if errors.Is(err, ErrNotWon) {
@@ -380,16 +426,9 @@ func (d *EtcdDCS) Continue(ctx context.Context, self Member, t uint32, tok *line
 		if last != nil && last.Kind == KindContinued && last.TLI == t && last.Token == want {
 			ext := *last
 			ext.To = e
-			b, err := json.Marshal(ext)
-			if err != nil {
-				return nil, nil, err
-			}
-			return []clientv3.Op{clientv3.OpPut(d.recKey(last.From), string(b))}, nil, nil
+			return []clientv3.Op{clientv3.OpPut(d.recKey(last.From), string(encodeJSON(ext)))}, nil, nil
 		}
-		b, err := json.Marshal(Record{Kind: KindContinued, From: e, To: e, TLI: t, Token: want})
-		if err != nil {
-			return nil, nil, err
-		}
+		b := encodeJSON(Record{Kind: KindContinued, From: e, To: e, TLI: t, Token: want})
 		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
 	})
 }
@@ -424,17 +463,13 @@ func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, to func(cur
 	if err := next.validate(); err != nil {
 		return err
 	}
-	b, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
 	tx, err := d.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).
-		Then(clientv3.OpPut(key, string(b))).Commit()
+		Then(clientv3.OpPut(key, string(encodeJSON(next)))).Commit()
 	if err != nil {
 		return fmt.Errorf("write lineage record: %w", err)
 	}
-	if !tx.Succeeded {
+	if !txnOK(tx) {
 		return ErrLineageConflict
 	}
 	return nil
@@ -452,9 +487,9 @@ func (d *EtcdDCS) BindPromotion(ctx context.Context, tok lineage.Token, t uint32
 // revision. It is written as a selection, not as a guarded index: an absent
 // record is an error, never a panic.
 func recordAt(resp *clientv3.GetResponse, epoch uint64) (Record, int64, error) {
-	if len(resp.Kvs) == 1 {
-		r, err := DecodeRecord(resp.Kvs[0].Value)
-		return r, resp.Kvs[0].ModRevision, err
+	if kvs := kvsOf(resp); len(kvs) == 1 {
+		r, err := DecodeRecord(kvs[0].Value)
+		return r, kvs[0].ModRevision, err
 	}
 	return Record{}, 0, fmt.Errorf("%w: no record for epoch %d", ErrBadRecord, epoch)
 }
@@ -479,7 +514,7 @@ func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32,
 	if err != nil {
 		return err
 	}
-	if elec.Key() == "" {
+	if electionKey(elec) == "" {
 		return ErrNotLeader
 	}
 	seed := Record{Kind: KindBound, From: tok.Epoch, To: tok.Epoch, Token: tok.String(), TLI: t, Parent: parent, Switch: switchPoint}
@@ -497,18 +532,10 @@ func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32,
 	if cur.Kind != KindContinued || cur.Token != "" || cur.TLI != t || cur.To != tok.Epoch {
 		return fmt.Errorf("%w: the leader's epoch %d holds %s, not an untokened continuation of timeline %d", ErrLineageConflict, tok.Epoch, cur.Kind, t)
 	}
-	sb, err := json.Marshal(seed)
-	if err != nil {
-		return err
-	}
-	ops := []clientv3.Op{clientv3.OpPut(d.recKey(tok.Epoch), string(sb)), clientv3.OpDelete(d.offKey())}
+	ops := []clientv3.Op{clientv3.OpPut(d.recKey(tok.Epoch), string(encodeJSON(seed))), clientv3.OpDelete(d.offKey())}
 	if cur.From < cur.To {
 		cur.To--
-		b, err := json.Marshal(cur)
-		if err != nil {
-			return err
-		}
-		ops = append(ops, clientv3.OpPut(d.recKey(cur.From), string(b)))
+		ops = append(ops, clientv3.OpPut(d.recKey(cur.From), string(encodeJSON(cur))))
 	}
 	tx, err := d.client.Txn(ctx).If(
 		clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
@@ -517,7 +544,7 @@ func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32,
 	if err != nil {
 		return fmt.Errorf("write seed: %w", err)
 	}
-	if !tx.Succeeded {
+	if !txnOK(tx) {
 		return ErrLineageConflict
 	}
 	return nil
@@ -544,20 +571,17 @@ func (d *EtcdDCS) PublishLineage(ctx context.Context, self Member) error {
 	if err != nil {
 		return err
 	}
-	if elec.Key() == "" {
+	if electionKey(elec) == "" {
 		return ErrNotLeader
 	}
-	val, err := json.Marshal(self)
-	if err != nil {
-		return fmt.Errorf("marshal self: %w", err)
-	}
+	val := encodeJSON(self)
 	tx, err := d.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev())).
 		Then(clientv3.OpPut(elec.Key(), string(val), clientv3.WithIgnoreLease())).Commit()
 	if err != nil {
 		return fmt.Errorf("publish lineage: %w", err)
 	}
-	if !tx.Succeeded {
+	if !txnOK(tx) {
 		return ErrNotLeader
 	}
 	return nil

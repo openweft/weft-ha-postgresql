@@ -20,6 +20,14 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   (`pg_wal`, `*.history`, `postmaster.pid`); a segment of an unproven timeline is
   quarantined, never deleted. New flags: `--data-dir`, `--lineage-record-alert`.
   New metrics: `lineage_refusals_total{reason}`, `lineage_records`.
+  A standby that finds the leader's token differs from its own for a timeline
+  id stops the walreceiver (`ALTER SYSTEM RESET primary_conninfo` and a reload),
+  so the fork is refused in effect, not only in the log. A pending promotion
+  that stays in recovery past `DefaultPromoteWait` (2 minutes) fences the node;
+  the next tick decides from the data directory with Postgres down. A false
+  `pg_promote` is not an error: `bindNode`'s outcome (a) (history file present,
+  bound) or (b) (segment without history, cancelled) decides, and tests run the
+  false answer and the decision together.
   Limits: a hand promotion must set the adoption-off marker; a sibling fork
   pre-dating the upgrade is not detected by the seed; `restore_command` must
   stay empty; the `unfence` pre-hook lives in the supervisor repository and is

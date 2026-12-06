@@ -300,7 +300,7 @@ func TestReadLineageRefusals(t *testing.T) {
 	ctx := context.Background()
 
 	_, err := newStore(t, ep, "rl-cancel", nil).ReadLineage(cancelledCtx())
-	mustErr(t, "a read with no session", err, "")
+	mustErr(t, "a read with no session", err, "etcd session")
 
 	st := connectedStore(t, ep, "rl-get")
 	h := hookOf(st)
@@ -357,7 +357,7 @@ func TestLeadershipTransactionRefusals(t *testing.T) {
 	}
 
 	_, err := newStore(t, ep, "lt-cancel", nil).Continue(cancelledCtx(), self, 2, nil)
-	mustErr(t, "a leadership with no session", err, "")
+	mustErr(t, "a leadership with no session", err, "etcd session")
 
 	st := connectedStore(t, ep, "lt-counter")
 	put(st, "counter", "x")
@@ -633,8 +633,8 @@ func TestTransitionRefusals(t *testing.T) {
 		t.Errorf("cancelling the zero token = %v, want nil", err)
 	}
 	tokX := mustTok(t, "n1", 1)
-	mustErr(t, "a bind with no session", newStore(t, ep, "tr-nosess", nil).BindPromotion(cancelledCtx(), tokX, 3, 2, 9), "")
-	mustErr(t, "a cancel with no session", newStore(t, ep, "tr-nosess2", nil).CancelPromotion(cancelledCtx(), tokX), "")
+	mustErr(t, "a bind with no session", newStore(t, ep, "tr-nosess", nil).BindPromotion(cancelledCtx(), tokX, 3, 2, 9), "etcd session")
+	mustErr(t, "a cancel with no session", newStore(t, ep, "tr-nosess2", nil).CancelPromotion(cancelledCtx(), tokX), "etcd session")
 
 	pending := func(cluster string) (*EtcdDCS, lineage.Token) {
 		t.Helper()
@@ -761,7 +761,7 @@ func TestSeedRefusals(t *testing.T) {
 		return s.Records
 	}
 
-	mustErr(t, "a seed with no session", newStore(t, ep, "sd-nosess", nil).Seed(cancelledCtx(), mustTok(t, "n1", 1), 2, 1, 5), "")
+	mustErr(t, "a seed with no session", newStore(t, ep, "sd-nosess", nil).Seed(cancelledCtx(), mustTok(t, "n1", 1), 2, 1, 5), "etcd session")
 
 	st := leader("sd-invalid", 2, 1, nil)
 	err := st.Seed(ctx, mustTok(t, "n1", 1), 2, 2, 5)
@@ -875,8 +875,8 @@ func TestMarkerAndPublishRefusals(t *testing.T) {
 	ep := startEmbeddedEtcd(t)
 	ctx := context.Background()
 
-	mustErr(t, "a marker with no session", newStore(t, ep, "mp-nosess", nil).SetAdoptionOff(cancelledCtx(), "x"), "")
-	mustErr(t, "a publish with no session", newStore(t, ep, "mp-nosess2", nil).PublishLineage(cancelledCtx(), Member{Name: "x"}), "")
+	mustErr(t, "a marker with no session", newStore(t, ep, "mp-nosess", nil).SetAdoptionOff(cancelledCtx(), "x"), "etcd session")
+	mustErr(t, "a publish with no session", newStore(t, ep, "mp-nosess2", nil).PublishLineage(cancelledCtx(), Member{Name: "x"}), "etcd session")
 
 	logs := &memLog{}
 	st := newStore(t, ep, "mp-marker", slog.New(logs))

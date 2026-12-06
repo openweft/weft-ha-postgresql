@@ -143,7 +143,13 @@ crash the pending entry is resolved offline from `pg_wal`, the `*.history`
 files and `postmaster.pid`; an unproven segment is moved to
 `<data-dir>.weft-quarantine/`, never deleted. `--lineage-record-alert` sets the
 store record count that triggers an alert. Keep `restore_command` empty; a hand
-promotion must set the adoption-off marker. See the CHANGELOG for the limits.
+promotion must set the adoption-off marker. A standby that sees another token
+for a timeline id also stops its walreceiver, and a promotion stuck in
+recovery for more than two minutes fences the node.
+
+Limits (spec lines above): the `unfence` pre-hook belongs to the supervisor
+repository and is not implemented here; a sibling fork that predates the
+upgrade is not detected by the seed. See the CHANGELOG for the rest.
 
 ### Synchronous replication and RPO 0
 
