@@ -39,6 +39,16 @@ const (
 	header     = "weft-lineage 1"
 )
 
+// The operating-system calls Save depends on, replaceable by tests so that each
+// failure is reached and asserted.
+var (
+	randSource io.Reader = rand.Reader
+	fsOpenFile           = os.OpenFile
+	fsSync               = func(f *os.File) error { return f.Sync() }
+	fsClose              = func(f *os.File) error { return f.Close() }
+	fsRename             = os.Rename
+)
+
 // Errors. ErrDamaged and ErrUnproven are the refusals: the caller blocks.
 var (
 	// ErrDamaged is returned for a file or text that does not parse, fails its
@@ -65,7 +75,7 @@ func NewToken(member string, epoch uint64) (Token, error) {
 	if err := validMember(member); err != nil {
 		return Token{}, err
 	}
-	if _, err := io.ReadFull(rand.Reader, t.Nonce[:]); err != nil {
+	if _, err := io.ReadFull(randSource, t.Nonce[:]); err != nil {
 		return Token{}, fmt.Errorf("lineage: nonce: %w", err)
 	}
 	return t, nil
@@ -90,19 +100,15 @@ func (t Token) String() string {
 
 // ParseToken is the exact inverse of String; anything else is ErrDamaged.
 func ParseToken(s string) (Token, error) {
-	i := strings.LastIndexByte(s, '/')
-	if i < 0 {
-		return Token{}, fmt.Errorf("%w: token %q", ErrDamaged, s)
-	}
-	j := strings.LastIndexByte(s[:i], '/')
-	if j < 0 {
-		return Token{}, fmt.Errorf("%w: token %q", ErrDamaged, s)
-	}
-	t := Token{Member: s[:j]}
+	// A member name holds no '/', so the first separator ends it and the
+	// second ends the epoch. A missing separator leaves an empty epoch or
+	// nonce below, which is refused by value, not by an index.
+	member, rest, _ := strings.Cut(s, "/")
+	ep, n, _ := strings.Cut(rest, "/")
+	t := Token{Member: member}
 	if err := validMember(t.Member); err != nil {
 		return Token{}, err
 	}
-	ep := s[j+1 : i]
 	if ep == "" || (len(ep) > 1 && ep[0] == '0') {
 		return Token{}, fmt.Errorf("%w: epoch %q", ErrDamaged, ep)
 	}
@@ -110,7 +116,6 @@ func ParseToken(s string) (Token, error) {
 	if t.Epoch, err = strconv.ParseUint(ep, 10, 64); err != nil {
 		return Token{}, fmt.Errorf("%w: epoch %q", ErrDamaged, ep)
 	}
-	n := s[i+1:]
 	if len(n) != 32 || n != strings.ToLower(n) {
 		return Token{}, fmt.Errorf("%w: nonce %q", ErrDamaged, n)
 	}
@@ -180,14 +185,14 @@ func (l List) validate() error {
 		return fmt.Errorf("%w: %d entries", ErrDamaged, len(l))
 	}
 	var last uint32
-	pend := 0
 	for i, e := range l {
 		if err := validMember(e.Token.Member); err != nil {
 			return err
 		}
 		if e.Pending {
-			pend++
-			if i != len(l)-1 || pend > 1 || e.Parent == 0 {
+			// Last place and only one follow from each other: a second pending
+			// entry leaves the first one not last.
+			if i != len(l)-1 || e.Parent == 0 {
 				return fmt.Errorf("%w: misplaced pending entry", ErrDamaged)
 			}
 			if e.Parent < last {
@@ -328,7 +333,7 @@ func Unmarshal(data []byte) (List, error) {
 		return nil, fmt.Errorf("%w: no final newline", ErrDamaged)
 	}
 	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
-	if len(lines) < 2 || lines[0] != header {
+	if lines[0] != header {
 		return nil, fmt.Errorf("%w: header", ErrDamaged)
 	}
 	last := lines[len(lines)-1]
@@ -374,9 +379,6 @@ func Unmarshal(data []byte) (List, error) {
 			return nil, fmt.Errorf("%w: line %q", ErrDamaged, ln)
 		}
 		out = append(out, e)
-		if len(out) > MaxEntries {
-			return nil, fmt.Errorf("%w: too many entries", ErrDamaged)
-		}
 	}
 	if err := out.validate(); err != nil {
 		return nil, err
@@ -427,33 +429,40 @@ func Save(path string, l List) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
+	var rnd [8]byte
+	if _, err := io.ReadFull(randSource, rnd[:]); err != nil {
+		return fmt.Errorf("lineage: temporary name: %w", err)
+	}
+	// The name is ours, not CreateTemp's, so removing a failed attempt never
+	// needs the file value that a failed open does not give.
+	name := path + ".tmp" + hex.EncodeToString(rnd[:])
+	tmp, err := fsOpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("lineage: %w", err)
 	}
 	fail := func(err error) error {
 		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
+		_ = os.Remove(name)
 		return fmt.Errorf("lineage: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		return fail(err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := fsSync(tmp); err != nil {
 		return fail(err)
 	}
-	if err := tmp.Close(); err != nil {
+	if err := fsClose(tmp); err != nil {
 		return fail(err)
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := fsRename(name, path); err != nil {
 		return fail(err)
 	}
-	d, err := os.Open(dir)
+	d, err := fsOpenFile(dir, os.O_RDONLY, 0)
 	if err != nil {
 		return fmt.Errorf("lineage: %w", err)
 	}
 	defer func() { _ = d.Close() }()
-	if err := d.Sync(); err != nil {
+	if err := fsSync(d); err != nil {
 		return fmt.Errorf("lineage: sync directory: %w", err)
 	}
 	return nil

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"sort"
 	"strconv"
@@ -79,10 +80,10 @@ func DecodeRecord(data []byte) (Record, error) {
 	if err := dec.Decode(&r); err != nil {
 		return Record{}, fmt.Errorf("%w: %v", ErrBadRecord, err)
 	}
-	if dec.More() {
-		return Record{}, fmt.Errorf("%w: trailing data", ErrBadRecord)
-	}
-	if _, err := dec.Token(); err == nil {
+	// Anything after the value, a stray closer included, is refused: the next
+	// Decode must report the end of the input and nothing else.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
 		return Record{}, fmt.Errorf("%w: trailing data", ErrBadRecord)
 	}
 	if err := r.validate(); err != nil {
@@ -180,14 +181,14 @@ func (s Snapshot) Adopt(t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token
 			match = append(match, r)
 		}
 	}
-	if len(match) != 1 {
-		return block("%d records name parent %d at %X/%X, exactly one is needed", len(match), t0, uint32(l>>32), uint32(l))
+	if len(match) == 1 {
+		tok, err := lineage.ParseToken(match[0].Token)
+		if err != nil {
+			return block("%v", err)
+		}
+		return tok, nil
 	}
-	tok, err := lineage.ParseToken(match[0].Token)
-	if err != nil {
-		return block("%v", err)
-	}
-	return tok, nil
+	return block("%d records name parent %d at %X/%X, exactly one is needed", len(match), t0, uint32(l>>32), uint32(l))
 }
 
 func (d *EtcdDCS) lineagePrefix() string {
@@ -205,8 +206,11 @@ func parseCounter(kvs []byte) (uint64, error) {
 		return 0, nil
 	}
 	n, err := strconv.ParseUint(string(kvs), 10, 64)
-	if err != nil || strconv.FormatUint(n, 10) != string(kvs) {
-		return 0, fmt.Errorf("%w: counter %q", ErrBadRecord, kvs)
+	if err != nil {
+		return 0, fmt.Errorf("%w: counter %q: %v", ErrBadRecord, kvs, err)
+	}
+	if strconv.FormatUint(n, 10) != string(kvs) {
+		return 0, fmt.Errorf("%w: counter %q is not canonical", ErrBadRecord, kvs)
 	}
 	return n, nil
 }
@@ -394,7 +398,7 @@ func (d *EtcdDCS) Continue(ctx context.Context, self Member, t uint32, tok *line
 // compare-and-swap on its revision. It is idempotent: a record already in the
 // wanted state answers nil. It needs no leadership: binding is retried at every
 // start of the agent, by a member that may not be the leader.
-func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, next Record) error {
+func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, to func(cur Record) Record) error {
 	if _, _, err := d.connect(ctx); err != nil {
 		return err
 	}
@@ -403,16 +407,14 @@ func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, next Record
 	if err != nil {
 		return fmt.Errorf("read lineage record: %w", err)
 	}
-	if len(resp.Kvs) != 1 {
-		return fmt.Errorf("%w: no record for epoch %d", ErrBadRecord, tok.Epoch)
-	}
-	cur, err := DecodeRecord(resp.Kvs[0].Value)
+	cur, rev, err := recordAt(resp, tok.Epoch)
 	if err != nil {
 		return err
 	}
 	if cur.Token != tok.String() {
 		return fmt.Errorf("%w: epoch %d holds another token", ErrBadRecord, tok.Epoch)
 	}
+	next := to(cur)
 	if cur == next {
 		return nil
 	}
@@ -427,7 +429,7 @@ func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, next Record
 		return err
 	}
 	tx, err := d.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", resp.Kvs[0].ModRevision)).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).
 		Then(clientv3.OpPut(key, string(b))).Commit()
 	if err != nil {
 		return fmt.Errorf("write lineage record: %w", err)
@@ -441,7 +443,20 @@ func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, next Record
 // BindPromotion is phase 2 of the binding: (t, P′) is added to the record, with
 // P′ the switch point of the new t.history.
 func (d *EtcdDCS) BindPromotion(ctx context.Context, tok lineage.Token, t uint32, parent uint32, switchPoint uint64) error {
-	return d.transition(ctx, tok, Record{Kind: KindBound, From: tok.Epoch, To: tok.Epoch, Token: tok.String(), TLI: t, Parent: parent, Switch: switchPoint})
+	return d.transition(ctx, tok, func(Record) Record {
+		return Record{Kind: KindBound, From: tok.Epoch, To: tok.Epoch, Token: tok.String(), TLI: t, Parent: parent, Switch: switchPoint}
+	})
+}
+
+// recordAt decodes the one record a Get on a record key returned, and its
+// revision. It is written as a selection, not as a guarded index: an absent
+// record is an error, never a panic.
+func recordAt(resp *clientv3.GetResponse, epoch uint64) (Record, int64, error) {
+	if len(resp.Kvs) == 1 {
+		r, err := DecodeRecord(resp.Kvs[0].Value)
+		return r, resp.Kvs[0].ModRevision, err
+	}
+	return Record{}, 0, fmt.Errorf("%w: no record for epoch %d", ErrBadRecord, epoch)
 }
 
 // CancelPromotion cancels a pending record: outcome (b).
@@ -449,21 +464,9 @@ func (d *EtcdDCS) CancelPromotion(ctx context.Context, tok lineage.Token) error 
 	if tok.Epoch == 0 {
 		return nil
 	}
-	if _, _, err := d.connect(ctx); err != nil {
-		return err
-	}
-	resp, err := d.client.Get(ctx, d.recKey(tok.Epoch))
-	if err != nil {
-		return fmt.Errorf("read lineage record: %w", err)
-	}
-	if len(resp.Kvs) != 1 {
-		return fmt.Errorf("%w: no record for epoch %d", ErrBadRecord, tok.Epoch)
-	}
-	cur, err := DecodeRecord(resp.Kvs[0].Value)
-	if err != nil {
-		return err
-	}
-	return d.transition(ctx, tok, Record{Kind: KindCancelled, From: cur.From, To: cur.To, Token: cur.Token, Parent: cur.Parent})
+	return d.transition(ctx, tok, func(cur Record) Record {
+		return Record{Kind: KindCancelled, From: cur.From, To: cur.To, Token: cur.Token, Parent: cur.Parent}
+	})
 }
 
 // Seed is the upgrade seed: the first release with tokens, running as leader on
@@ -487,10 +490,7 @@ func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32,
 	if err != nil {
 		return fmt.Errorf("read lineage record: %w", err)
 	}
-	if len(resp.Kvs) != 1 {
-		return fmt.Errorf("%w: no record for the leader's epoch", ErrBadRecord)
-	}
-	cur, err := DecodeRecord(resp.Kvs[0].Value)
+	cur, rev, err := recordAt(resp, tok.Epoch)
 	if err != nil {
 		return err
 	}
@@ -509,12 +509,10 @@ func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32,
 			return err
 		}
 		ops = append(ops, clientv3.OpPut(d.recKey(cur.From), string(b)))
-	} else if cur.From != tok.Epoch {
-		return fmt.Errorf("%w: epoch mismatch", ErrBadRecord)
 	}
 	tx, err := d.client.Txn(ctx).If(
 		clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
-		clientv3.Compare(clientv3.ModRevision(string(resp.Kvs[0].Key)), "=", resp.Kvs[0].ModRevision),
+		clientv3.Compare(clientv3.ModRevision(d.recKey(cur.From)), "=", rev),
 	).Then(ops...).Commit()
 	if err != nil {
 		return fmt.Errorf("write seed: %w", err)

@@ -4,6 +4,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net"
@@ -237,12 +238,28 @@ func TestLocalController_PromoteOverWire(t *testing.T) {
 	})
 	t.Run("returns false", func(t *testing.T) {
 		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "f"}})
-		c := NewLocalController(dsn, slogDiscard())
+		var logs bytes.Buffer
+		c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&logs, nil)))
 		t.Cleanup(c.Close)
 		// SUPERVISOR.md:2830: a false return is not a verdict; the outcome is
 		// read from the data directory, so it is not an error.
 		if err := c.Promote(newCtx(t)); err != nil {
 			t.Fatalf("pg_promote returning false is not an error, got %v", err)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "returned false") {
+			t.Errorf("a false pg_promote must be logged as a WARN, log = %q", logs.String())
+		}
+	})
+	t.Run("true is not a warning", func(t *testing.T) {
+		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "t"}})
+		var logs bytes.Buffer
+		c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&logs, nil)))
+		t.Cleanup(c.Close)
+		if err := c.Promote(newCtx(t)); err != nil {
+			t.Fatalf("Promote: %v", err)
+		}
+		if strings.Contains(logs.String(), "level=WARN") {
+			t.Errorf("a true pg_promote logged a WARN: %q", logs.String())
 		}
 	})
 }
@@ -332,7 +349,8 @@ func TestLocalController_FlushLSNQueryError(t *testing.T) {
 func TestLocalController_PromoteQueryError(t *testing.T) {
 	c := NewLocalController(startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
-	if err := c.Promote(newCtx(t)); err == nil {
-		t.Fatal("expected error from failing pg_promote query")
+	err := c.Promote(newCtx(t))
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("a failing pg_promote must return its error, got %v", err)
 	}
 }
