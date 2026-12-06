@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -164,6 +165,55 @@ func TestReadWalGeometry_PGVersionRefusals(t *testing.T) {
 	})
 	if _, err := readWalGeometry(context.Background(), nil, ok); !errors.Is(err, boom) || !errors.Is(err, errControlData) {
 		t.Errorf("failing run: %v; want errControlData wrapping the cause", err)
+	}
+}
+
+// The installation's major is judged before pg_control is read: a pg_controldata
+// of another major is refused under its own error, with no pg_control read.
+func TestReadWalGeometry_BinaryMajorIsJudgedFirst(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name, out string
+		runErr    error
+		want      error
+	}{
+		{"same major", "pg_controldata (PostgreSQL) 17.2\n", nil, nil},
+		{"same major, devel", "pg_controldata (PostgreSQL) 17devel\n", nil, nil},
+		{"older binary", "pg_controldata (PostgreSQL) 16.4\n", nil, errControlBinaryMajor},
+		{"newer binary", "pg_controldata (PostgreSQL) 18beta1\n", nil, errControlBinaryMajor},
+		{"no output", "", nil, errControlData},
+		{"no number", "pg_controldata (PostgreSQL) x\n", nil, errControlData},
+		{"cannot run", "", boom, errControlData},
+	} {
+		dd := t.TempDir()
+		useGeometry(t, dd, "17", 16<<20, 8192)
+		reads := 0
+		stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
+			reads++
+			return controlOutV(1700, 16<<20, 8192), nil, nil
+		})
+		old := runControlVersion
+		runControlVersion = func(context.Context, string) ([]byte, error) { return []byte(tc.out), tc.runErr }
+		g, err := readWalGeometry(context.Background(), nil, dd)
+		runControlVersion = old
+		if tc.want == nil {
+			if err != nil || g.Seg != 16<<20 || reads != 1 {
+				t.Errorf("%s: %+v, %v, %d reads", tc.name, g, err, reads)
+			}
+			continue
+		}
+		if !errors.Is(err, tc.want) || g != (walGeom{}) || reads != 0 {
+			t.Errorf("%s: %+v, %v, %d reads; want %v and no pg_control read", tc.name, g, err, reads, tc.want)
+		}
+		if tc.runErr != nil && !errors.Is(err, tc.runErr) {
+			t.Errorf("%s: the cause was lost: %v", tc.name, err)
+		}
+		if tc.want == errControlBinaryMajor && errors.Is(err, errControlVersion) {
+			t.Errorf("%s: named a version cause: %v", tc.name, err)
+		}
+	}
+	if m, err := binaryMajor(append(bytes.Repeat([]byte(" "), controlDataMaxBytes+1), '1', '7')); err == nil {
+		t.Errorf("oversized version output accepted: %d", m)
 	}
 }
 

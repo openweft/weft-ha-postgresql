@@ -74,6 +74,49 @@ var runControlData = func(ctx context.Context, dd string) (stdout, stderr []byte
 	return out.b, errb.b, err
 }
 
+// errControlBinaryMajor marks a pg_controldata whose major is not PG_VERSION's:
+// a binary of another major would fail on the CRC (safe, but it names the wrong
+// cause), so the installation is judged first and refused under its own error.
+var errControlBinaryMajor = errors.New("the installed pg_controldata is of another major than PG_VERSION")
+
+// runControlVersion runs `pg_controldata --version` (its stdout). A variable so
+// that a test can replace the binary; dd is only for the stub.
+var runControlVersion = func(ctx context.Context, _ string) ([]byte, error) {
+	bin, err := exec.LookPath("pg_controldata")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
+	defer cancel()
+	var out cappedBuffer
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return out.b, nil
+}
+
+// binaryMajor parses "pg_controldata (PostgreSQL) 17.2" (or "17devel", "17beta1")
+// into 17: the last field, up to the first non-digit.
+func binaryMajor(out []byte) (uint64, error) {
+	f := strings.Fields(string(out))
+	if len(f) == 0 || len(out) > controlDataMaxBytes {
+		return 0, fmt.Errorf("%w: unreadable version output", errControlData)
+	}
+	v := f[len(f)-1]
+	n := 0
+	for n < len(v) && v[n] >= '0' && v[n] <= '9' {
+		n++
+	}
+	m, err := strconv.ParseUint(v[:n], 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%w: version %q: %w", errControlData, v, err)
+	}
+	return m, nil
+}
+
 // cappedBuffer keeps at most controlDataMaxBytes+1 bytes: one more than the bound
 // is enough to tell that the bound was exceeded.
 type cappedBuffer struct{ b []byte }
@@ -205,6 +248,18 @@ func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk
 	want, ok := controlVersion[major]
 	if !ok {
 		return 0, 0, fmt.Errorf("PG_VERSION %d: %w", major, errWalMajor)
+	}
+	// The installation's major first: before pg_control is read at all.
+	vout, err := runControlVersion(ctx, dd)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: pg_controldata --version: %w", errControlData, err)
+	}
+	bm, err := binaryMajor(vout)
+	if err != nil {
+		return 0, 0, err
+	}
+	if bm != major {
+		return 0, 0, fmt.Errorf("pg_controldata is major %d, PG_VERSION says %d: %w", bm, major, errControlBinaryMajor)
 	}
 	var last error
 	var prev, prevErr []byte // the previous bad read, to tell a stable corruption from a torn read

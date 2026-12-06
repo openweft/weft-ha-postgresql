@@ -1,8 +1,11 @@
 package postgres
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +22,15 @@ func TestMain(m *testing.M) {
 	if err := os.Chdir(dir); err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain:", err)
 		os.Exit(1)
+	}
+	// The installed pg_controldata is of the data directory's own major unless a
+	// test says otherwise.
+	runControlVersion = func(_ context.Context, dd string) ([]byte, error) {
+		b, err := os.ReadFile(filepath.Join(dd, "PG_VERSION"))
+		if err != nil {
+			return nil, err
+		}
+		return []byte("pg_controldata (PostgreSQL) " + strings.TrimSpace(string(b)) + ".0\n"), nil
 	}
 	code := m.Run()
 	_ = os.Chdir(os.TempDir())

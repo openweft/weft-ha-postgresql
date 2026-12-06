@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -245,4 +246,76 @@ func TestPG_ServerMajorIsTheLanes(t *testing.T) {
 // files in TestAdmits_RewoundNodeSiblingSegmentWindow.
 func TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL(t *testing.T) {
 	t.Skip("not drivable: without an archive two promotions of one parent both take timeline T+1, so a sibling timeline with its own id cannot be built under archive_mode off; covered on crafted files in TestAdmits_RewoundNodeSiblingSegmentWindow")
+}
+
+// TestPG_RealControlFileGeometryAndCorruption runs the REAL pg_controldata of
+// the lane on a copy of a real pg_control (no server is started on it): the
+// unmodified copy gives the cluster's geometry, a copy with one byte flipped in
+// the CRC-covered area is refused as a stable corruption after two reads, and a
+// pg_controldata of the wrong major is refused before pg_control is read.
+func TestPG_RealControlFileGeometryAndCorruption(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	run(t, "initdb", "-D", src, "-U", "postgres", "--auth=trust")
+	pgVersion, err := os.ReadFile(filepath.Join(src, "PG_VERSION"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := os.ReadFile(filepath.Join(src, "global", "pg_control"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := func(name string, flip bool) string {
+		dd := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Join(dd, "global"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		c := append([]byte{}, control...)
+		if flip {
+			c[0] ^= 0xff // system_identifier: inside the CRC-covered area
+		}
+		if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), pgVersion, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dd, "global", "pg_control"), c, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dd
+	}
+	reads := 0
+	real := runControlData
+	runControlData = func(ctx context.Context, dd string) ([]byte, []byte, error) {
+		reads++
+		return real(ctx, dd)
+	}
+	t.Cleanup(func() { runControlData = real })
+
+	ctx := context.Background()
+	g, err := readWalGeometry(ctx, nil, scratch("good", false))
+	if err != nil || g.Seg != 16<<20 || g.Blk != 8192 || reads != 1 {
+		t.Fatalf("unmodified copy: %+v, %v after %d reads; want 16 MiB / 8192 after 1", g, err, reads)
+	}
+	reads = 0
+	g, err = readWalGeometry(ctx, nil, scratch("bad", true))
+	if !errors.Is(err, errControlData) || g != (walGeom{}) {
+		t.Fatalf("corrupted copy: %+v, %v; want errControlData", g, err)
+	}
+	if !strings.Contains(err.Error(), "stable corruption") || reads > 2 {
+		t.Fatalf("corrupted copy: %v after %d reads; want a stable corruption after at most 2", err, reads)
+	}
+
+	// The installation's major against PG_VERSION: a data directory of another
+	// major is refused under the binary-major error, with no pg_control read.
+	other := scratch("other", false)
+	other16 := "16\n"
+	if strings.TrimSpace(string(pgVersion)) == "16" {
+		other16 = "17\n"
+	}
+	if err := os.WriteFile(filepath.Join(other, "PG_VERSION"), []byte(other16), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reads = 0
+	if _, err := readWalGeometry(ctx, nil, other); !errors.Is(err, errControlBinaryMajor) || reads != 0 {
+		t.Fatalf("wrong-major PG_VERSION: %v after %d reads; want errControlBinaryMajor and none", err, reads)
+	}
 }
