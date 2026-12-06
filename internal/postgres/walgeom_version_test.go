@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // A PG16 pg_control (version 1300) and a PG17 one (1700), each read under both
@@ -80,8 +81,8 @@ func TestReadWalGeometry_TornReadRetries(t *testing.T) {
 	calls := 0
 	stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
 		calls++
-		if calls < 3 {
-			return controlOutV(1300, 16<<20, 8192), warn, nil
+		if calls < 3 { // each torn read differs from the last
+			return controlOutV(1300, 16<<20, uint64(8192+calls)), warn, nil
 		}
 		return controlOutV(1300, 16<<20, 8192), nil, nil
 	})
@@ -90,6 +91,7 @@ func TestReadWalGeometry_TornReadRetries(t *testing.T) {
 		t.Fatalf("torn then clean: %+v, %v after %d reads", g, err, calls)
 	}
 
+	// A stable corruption (the same bad read twice in a row) stops at once.
 	calls = 0
 	stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
 		calls++
@@ -98,8 +100,29 @@ func TestReadWalGeometry_TornReadRetries(t *testing.T) {
 	if g, err := readWalGeometry(context.Background(), nil, dd); !errors.Is(err, errControlData) || g != (walGeom{}) {
 		t.Fatalf("corrupt CRC: %+v, %v; want errControlData", g, err)
 	}
-	if calls != controlReadAttempts {
-		t.Fatalf("corrupt CRC read %d times, want the bound %d", calls, controlReadAttempts)
+	if calls != 2 {
+		t.Fatalf("stable corruption read %d times, want 2", calls)
+	}
+
+	// Torn reads that keep changing are retried up to 10 times, then refused.
+	for _, major := range []string{"16", "17"} {
+		if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte(major+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls = 0
+		stubControlData(t, func(context.Context, string) ([]byte, []byte, error) {
+			calls++
+			return controlOutV(controlVersionOf(major), 16<<20, uint64(8192+calls)), warn, nil
+		})
+		if g, err := readWalGeometry(context.Background(), nil, dd); !errors.Is(err, errControlData) || g != (walGeom{}) {
+			t.Fatalf("%s: endless torn reads: %+v, %v; want errControlData", major, g, err)
+		}
+		if calls != 11 || controlReadRetries != 10 || controlReadPause != 10*time.Millisecond {
+			t.Fatalf("%s: %d reads, %d retries, pause %v; want 1+10 reads, 10 ms apart", major, calls, controlReadRetries, controlReadPause)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("16\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// A failing run (short file: pg_controldata exits non-zero) is not retried.

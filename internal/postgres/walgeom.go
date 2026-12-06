@@ -30,7 +30,7 @@ import (
 //     not parsed here, and its "pg_control version number" must be the major's
 //     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is tried
 //     until one fits). Its CRC failure is only a WARNING on stderr with exit 0:
-//     that is retried a bounded number of times (a torn read), then refused. A
+//     that is retried (a torn read; see controlReadRetries), then refused. A
 //     non-zero exit, a missing binary or a missing or repeated line is "cannot
 //     read": not fresh plus an alert.
 //
@@ -145,9 +145,14 @@ var errControlVersion = errors.New("pg_control version number does not match PG_
 // which pg_controldata reports as a WARNING on stderr with exit 0. As
 // get_controlfile does, the read is retried a bounded number of times, and only
 // then refused; a transient torn read must not raise a false alert.
+//
+// At most controlReadRetries retries, controlReadPause apart, the same on 16 and
+// 17. The same bad read twice in a row (identical output and warning) is a stable
+// corruption, not a torn read: the retries stop there.
 const (
-	controlReadAttempts = 5
-	controlReadPause    = 20 * time.Millisecond
+	controlReadRetries  = 10
+	controlReadAttempts = controlReadRetries + 1
+	controlReadPause    = 10 * time.Millisecond
 )
 
 // parseControlVersion reads "pg_control version number", which must appear once.
@@ -180,6 +185,7 @@ func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk
 		return 0, 0, fmt.Errorf("PG_VERSION %d: %w", major, errWalMajor)
 	}
 	var last error
+	var prev, prevErr []byte // the previous bad read, to tell a stable corruption from a torn read
 	for i := 0; i < controlReadAttempts; i++ {
 		if i > 0 {
 			select {
@@ -197,6 +203,10 @@ func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk
 		}
 		if w := bytes.TrimSpace(stderr); len(w) != 0 { // a bad CRC (torn read) is a warning with exit 0
 			last = fmt.Errorf("%w: stderr: %q", errControlData, w)
+			if prev != nil && bytes.Equal(prev, stdout) && bytes.Equal(prevErr, w) {
+				return 0, 0, fmt.Errorf("the same bad read twice in a row (stable corruption): %w", last)
+			}
+			prev, prevErr = append([]byte{}, stdout...), append([]byte{}, w...)
 			continue
 		}
 		ver, err := parseControlVersion(stdout)

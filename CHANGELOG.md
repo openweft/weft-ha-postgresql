@@ -62,6 +62,11 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   alert before any file is scanned, and the other major's magic is invalid. Rule
   0' refuses a member whose `pg_wal` holds a valid segment of a timeline outside
   the lineage. CI runs the real-WAL tests on PostgreSQL 16 and 17.
+- pg_control torn reads are retried 10 times, 10 ms apart, stopping on a repeated
+  identical bad read; every offline reading uses no SQL. Promotion checks
+  `EXECUTE` on `pg_promote(boolean,integer)` and refuses with an ERROR when it is
+  missing or unreadable. A `pg_stat_wal_receiver` row with hidden columns
+  (no `pg_read_all_stats`) is unreadable and fails closed.
 - A standby whose own LSN or timeline cannot be read after fencing no longer
   promotes on its pre-fence values, and `isMostAdvanced` refuses own LSN 0.
 

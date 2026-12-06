@@ -459,14 +459,23 @@ func (c *LocalController) Timeline(ctx context.Context) (uint32, error) {
 	// arm it needs (docs, functions-conditional), so the WAL-position functions,
 	// which cannot run during recovery (functions-admin, 9.28.3), are not
 	// reached on a standby.
+	// 'u': a receiver row exists (pid not NULL) whose privileged column status is
+	// NULL, which is what pg_stat_wal_receiver returns to a role without
+	// pg_read_all_stats (walreceiver.c:1553-1563, as cited by the coordinator): the
+	// view is UNREADABLE, never "no receiver". Zero rows stay 'n'.
 	const q = `SELECT COALESCE(CASE WHEN pg_is_in_recovery() THEN ` +
-		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver WHERE status = 'streaming'), 'n') ` +
+		`CASE WHEN EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE pid IS NOT NULL AND status IS NULL) THEN 'u' ELSE ` +
+		`COALESCE('r' || (SELECT received_tli FROM pg_stat_wal_receiver WHERE status = 'streaming'), 'n') END ` +
 		`ELSE 'w' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END, '')`
 	var ans string
 	if err := pool.QueryRow(ctx, q).Scan(&ans); err != nil {
 		return 0, fmt.Errorf("timeline: %w", err)
 	}
 	if ans == "" {
+		return 0, nil
+	}
+	if ans == "u" {
+		c.log.Error("pg_stat_wal_receiver shows a receiver whose status is hidden: the role lacks pg_read_all_stats (GRANT pg_monitor TO <role>); this standby's receiver cannot be read, treating it as not fresh")
 		return 0, nil
 	}
 	if ans[0] != 'w' && !c.restoreCommandClear(ctx, pool, "announce") {
@@ -538,6 +547,27 @@ func (c *LocalController) StreamingAmong(ctx context.Context, names []string) ([
 	return out, nil
 }
 
+// promotePrivilegeQuery asks whether the agent's role may EXECUTE pg_promote:
+// the function is revoked from PUBLIC (system_functions.sql:635 on 16, :670 on 17,
+// as cited by the coordinator, not opened here).
+const promotePrivilegeQuery = `/* weft-promote-priv */ SELECT has_function_privilege(current_user, 'pg_promote(boolean,integer)', 'EXECUTE')`
+
+// promoteGranted reports whether pg_promote may be called. A false answer or a
+// failed check is an Error alert and a refusal: a promotion that would fail on
+// permissions must not be attempted after the old primary was fenced.
+func (c *LocalController) promoteGranted(ctx context.Context, pool rowQuerier) bool {
+	var granted bool
+	if err := pool.QueryRow(ctx, promotePrivilegeQuery).Scan(&granted); err != nil {
+		c.log.Error("the EXECUTE privilege on pg_promote cannot be checked: promotion refused", "err", err)
+		return false
+	}
+	if !granted {
+		c.log.Error("the agent's role lacks EXECUTE on pg_promote(boolean,integer) (revoked from PUBLIC): promotion refused; GRANT EXECUTE ON FUNCTION pg_promote(boolean,integer) TO <role>")
+		return false
+	}
+	return true
+}
+
 // Promote calls pg_promote() with wait=true so the function only returns once
 // Postgres has finished WAL recovery and switched out of standby mode. A 60 s
 // internal timeout caps the wait — beyond that, the caller's ctx takes over.
@@ -548,6 +578,9 @@ func (c *LocalController) Promote(ctx context.Context) error {
 	}
 	if !c.restoreCommandClear(ctx, pool, "promote") {
 		return fmt.Errorf("pg_promote refused: %w", ErrRestoreCommand)
+	}
+	if !c.promoteGranted(ctx, pool) {
+		return fmt.Errorf("pg_promote refused: %w", ErrPrivileges)
 	}
 	var ok bool
 	if err := pool.QueryRow(ctx, "SELECT pg_promote(wait => true, wait_seconds => 60)").Scan(&ok); err != nil {

@@ -89,7 +89,7 @@ func TestPromote_RestoreCommandGate(t *testing.T) {
 	} {
 		var buf bytes.Buffer
 		dsn, sqls := startRecordingMock(t, []mockQuery{
-			restoreAnswer(tc.value, tc.queryErr),
+			restoreAnswer(tc.value, tc.queryErr), promotePrivAnswer("t", ""),
 			{match: "pg_promote", colName: "pg_promote", colOID: 16, value: "t"}})
 		c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
 		err := c.Promote(newCtx(t))

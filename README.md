@@ -207,7 +207,15 @@ so a hostile member name cannot alter the list.
   the server is down. Its layout moves between majors, so `pg_controldata` (not
   a hand parse) reads it, and the `pg_control version number` it reports must be
   the major's (1300 for 16, 1700 for 17), else the member is not fresh with an
-  ERROR; a CRC warning (a torn read) is retried a bounded number of times first.
+  ERROR; a CRC warning (a torn read) is retried up to 10 times, 10 ms apart
+  (the same on 16 and 17), stopping early when the same bad read comes twice in
+  a row (a stable corruption). All of these offline readings send no SQL.
+  Promotion also needs `EXECUTE` on `pg_promote(boolean,integer)` (revoked from
+  PUBLIC): checked once PostgreSQL accepts connections, a missing or unreadable
+  privilege logs an ERROR and the promotion is never attempted. A
+  `pg_stat_wal_receiver` row whose privileged columns are NULL (no
+  `pg_read_all_stats`) is an unreadable receiver, not "no receiver": the member
+  is not fresh and an ERROR is logged.
   When a live server answers, its major must agree with
   `PG_VERSION`. The magic is 0xD113 for 16 and 0xD116 for 17, and a page
   carrying the other major's magic is not a page. An unknown or unreadable
