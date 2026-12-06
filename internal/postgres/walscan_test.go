@@ -194,6 +194,7 @@ func TestRule2_NoFileAtTheSwitchSegmentAdmits(t *testing.T) {
 func TestRule2_AFirstPageThatContinuesTheParent(t *testing.T) {
 	// The file's first page continues a record of the previous segment (100 bytes
 	// after the header), the chain starts after it.
+
 	s := newSeg(testGeom, tlT, segS)
 	s.pageHdr(0, xlpFirstContrec, 100)
 	s.pos = walLongHdrSize + 104
@@ -314,6 +315,7 @@ func TestRule0a_DescendantFilesPastTheSwitchSegment(t *testing.T) {
 func TestRule0b_DescendantFileAtTheSwitchSegment(t *testing.T) {
 	// T's own file ends at S; the file of T+1 for the same segment is a copy of the
 	// parent's bytes (pages say T) that goes on after S.
+
 	for _, tc := range []struct {
 		name string
 		page uint32
@@ -339,6 +341,7 @@ func TestRule0b_DescendantFileAtTheSwitchSegment(t *testing.T) {
 
 func TestScan_NoDescendantNoFalseAlarm(t *testing.T) {
 	// WAL of a timeline that is not T or a descendant is not the parent's.
+
 	dir := t.TempDir()
 	put(t, dir, 7, twoRecs(7, segS+1), "")
 	put(t, dir, 7, newSeg(testGeom, 7, segS+2), "")
@@ -441,6 +444,7 @@ func TestScan_StableAcrossDirectoryOrder(t *testing.T) {
 	// Whatever the order of the entries, the verdict is the same: both a refusing
 	// file and an unreadable one are present, and the refusal must always win or
 	// the error always must, never one or the other by luck.
+
 	dir := t.TempDir()
 	put(t, dir, tlT, newSeg(testGeom, tlT, segS+1), "")
 	writeSeg(t, dir, walFileName(tlT, segS+2, testGeom.Seg), make([]byte, 10))
@@ -455,6 +459,7 @@ func TestScan_StableAcrossDirectoryOrder(t *testing.T) {
 
 func TestWalEndPosition(t *testing.T) {
 	// No file: 0.
+
 	if got, err := walEndPosition(t.TempDir(), testGeom); got != 0 || err != nil {
 		t.Errorf("empty: %d %v", got, err)
 	}
@@ -517,6 +522,10 @@ func TestWalEndPosition(t *testing.T) {
 }
 
 func TestWalNames(t *testing.T) {
+	walNamesBody(t)
+}
+
+func walNamesBody(t *testing.T) {
 	for _, seg := range []uint64{1 << 20, 16 << 20, 1 << 30} {
 		for _, segno := range []uint64{0, 1, 255, 4096, 4294967295 / seg * 3} {
 			name := walFileName(7, segno, seg)

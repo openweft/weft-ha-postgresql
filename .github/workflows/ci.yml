@@ -54,6 +54,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-${{ matrix.pg }}
           echo /usr/lib/postgresql/${{ matrix.pg }}/bin >> "$GITHUB_PATH"
+      # The French-locale test needs pg_controldata to really speak French: the
+      # locale must exist (else setlocale falls back to C) and the PG message
+      # catalogs (pg_controldata-<major>.mo, shipped in the postgresql-<major>
+      # package) must be installed. The test checks it as a precondition.
+      - name: generate the fr_FR.UTF-8 locale
+        run: |
+          sudo apt-get install -y locales language-pack-fr-base
+          sudo locale-gen fr_FR.UTF-8
+          locale -a
+          ls /usr/share/locale/fr/LC_MESSAGES/pg_controldata-${{ matrix.pg }}.mo
       - run: go vet -tags pgintegration ./internal/postgres
       - run: go test -tags pgintegration -run 'TestPG_' -count=1 -v -timeout 15m ./internal/postgres
         env:

@@ -13,28 +13,13 @@ import (
 	"testing"
 )
 
-// guarded runs f and reports a panic as a test failure, so that a guard whose
-// removal crashes the code is caught by an assertion that names it, not by
-// luck.
-func guarded(t *testing.T, what string, f func()) {
-	t.Helper()
-	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("%s: panicked: %v", what, r)
-		}
-	}()
-	f()
-}
-
 // Each input is its own assertion: a malformed row must be refused, never
 // indexed into.
 func TestParseControl_EveryMalformedRowIsRefusedWithoutPanicking(t *testing.T) {
 	for _, bad := range []string{"", "1", "1 2 3 4", "1 2 3 4 5 6"} {
-		guarded(t, fmt.Sprintf("parseControl(%q)", bad), func() {
-			if _, err := parseControl(bad); err == nil {
-				t.Errorf("parseControl(%q) accepted", bad)
-			}
-		})
+		if _, err := parseControl(bad); err == nil {
+			t.Errorf("parseControl(%q) accepted", bad)
+		}
 	}
 }
 
@@ -330,11 +315,9 @@ func TestOverrideTimeline(t *testing.T) {
 		t.Fatalf("after the override: timeline = %d, %v; want 3", got, err)
 	}
 	// An unreachable server is an error, not a write.
-	guarded(t, "unparsable URI", func() {
-		if err := OverrideTimeline(newCtx(t), "postgres://%zz", "m1", 3, log); err == nil {
-			t.Error("an unparsable URI was accepted")
-		}
-	})
+	if err := OverrideTimeline(newCtx(t), "postgres://%zz", "m1", 3, log); err == nil {
+		t.Error("an unparsable URI was accepted")
+	}
 }
 
 // Every step of the override that can fail ends it with an error naming the
@@ -353,12 +336,10 @@ func TestOverrideTimeline_EachFailureIsReported(t *testing.T) {
 		{"no data_directory answer", []mockQuery{ctl}, "data_directory"},
 		{"data directory cannot be written", []mockQuery{ctl, {match: "data_directory", colName: "d", colOID: 25, value: dir}}, "timeline override:"},
 	} {
-		guarded(t, tc.name, func() {
-			err := OverrideTimeline(newCtx(t), startMockPostgres(t, tc.qs), "m1", 3, log)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("%s: err = %v; want one containing %q", tc.name, err, tc.want)
-			}
-		})
+		err := OverrideTimeline(newCtx(t), startMockPostgres(t, tc.qs), "m1", 3, log)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v; want one containing %q", tc.name, err, tc.want)
+		}
 	}
 	if _, err := os.Stat(dd + ".weft-timeline.json"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a failed override left a file: %v", err)
@@ -375,13 +356,10 @@ func TestReadTLIFile_ReadErrorNamesThePath(t *testing.T) {
 }
 
 func TestCheckPrivileges_ConnectAndRoleQueryFailures(t *testing.T) {
-	guarded(t, "unparsable URI", func() {
-		c := NewLocalController("postgres://%zz", slogDiscard())
-		err := c.CheckPrivileges(newCtx(t))
-		if err == nil || errors.Is(err, ErrPrivileges) {
-			t.Errorf("unparsable URI: %v; want a connection error that is not a privilege refusal", err)
-		}
-	})
+	bad := NewLocalController("postgres://%zz", slogDiscard())
+	if err := bad.CheckPrivileges(newCtx(t)); err == nil || errors.Is(err, ErrPrivileges) {
+		t.Errorf("unparsable URI: %v; want a connection error that is not a privilege refusal", err)
+	}
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "pg_has_role", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	err := c.CheckPrivileges(newCtx(t))
@@ -492,15 +470,13 @@ func TestParseHistory(t *testing.T) {
 		{"decreasing", "2\t0/5\n1\t0/6\n", 3, nil, true},
 		{"parent not below the child", "3\t0/5\n", 3, nil, true},
 	} {
-		guarded(t, tc.name, func() {
-			got, err := parseHistory([]byte(tc.data), tc.child)
-			if (err != nil) != tc.bad {
-				t.Errorf("%s: err = %v; want error %v", tc.name, err, tc.bad)
-			}
-			if !tc.bad && fmt.Sprint(got) != fmt.Sprint(tc.want) {
-				t.Errorf("%s: entries = %v; want %v", tc.name, got, tc.want)
-			}
-		})
+		got, err := parseHistory([]byte(tc.data), tc.child)
+		if (err != nil) != tc.bad {
+			t.Errorf("%s: err = %v; want error %v", tc.name, err, tc.bad)
+		}
+		if !tc.bad && fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: entries = %v; want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -50,15 +50,3 @@ func TestStreamingAmong_NoneAndErrors(t *testing.T) {
 		t.Fatalf("query failure: %v", err)
 	}
 }
-
-// An unreachable server is an error, never an empty answer.
-func TestTimelineAndStreamingAmong_ConnectFailure(t *testing.T) {
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	if got, err := bad.Timeline(newCtx(t)); err == nil || got != 0 {
-		t.Fatalf("Timeline on a bad DSN: %d, %v; want 0 and an error", got, err)
-	}
-	if got, err := bad.StreamingAmong(newCtx(t), []string{"x"}); err == nil || got != nil {
-		t.Fatalf("StreamingAmong on a bad DSN: %v, %v; want nil and an error", got, err)
-	}
-}

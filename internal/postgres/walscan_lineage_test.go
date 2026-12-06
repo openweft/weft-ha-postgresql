@@ -10,6 +10,7 @@ import (
 func TestRule0_PageTimelineOutsideTheLineage(t *testing.T) {
 	// Rule 0(a): history T -> 4 (3 is not an ancestor of 4); a file of 4 whose
 	// first page says 3.
+
 	dir := t.TempDir()
 	put(t, dir, 4, newSeg(testGeom, 3, segS+1), "")
 	if got, err := scanT(dir, []uint32{4}, endOff); got || err != nil {

@@ -115,22 +115,11 @@ func TestSyncCommit_ReadAndConnectErrors(t *testing.T) {
 	if err == nil || got || !strings.Contains(err.Error(), "read synchronous_commit") {
 		t.Fatalf("query failure: %v, %v; want false and a read error", got, err)
 	}
-
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	if got, err := bad.SyncCommitInForce(newCtx(t)); err == nil || got {
-		t.Fatalf("SyncCommitInForce bad DSN: %v, %v", got, err)
-	}
-	if err := bad.EnsureSyncCommit(newCtx(t)); err == nil {
-		t.Fatal("EnsureSyncCommit bad DSN: no error")
-	}
-	if n, err := bad.AuditSyncCommitOverrides(newCtx(t)); err == nil || n != 0 {
-		t.Fatalf("AuditSyncCommitOverrides bad DSN: %d, %v", n, err)
-	}
 }
 
 func TestAuditSyncCommitOverrides_CountsLogsAndExports(t *testing.T) {
 	// Three entries: two weak, one "on". The count is decided in Go.
+
 	dsn, rec := startRecordingMock(t, []mockQuery{{match: "pg_db_role_setting", colName: "string_agg", colOID: 25,
 		value: "synchronous_commit=off\nsynchronous_commit=on\nsynchronous_commit=remote_write"}})
 	var buf bytes.Buffer

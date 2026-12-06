@@ -194,9 +194,7 @@ func TestReadWalGeometry_BinaryMajorIsJudgedFirst(t *testing.T) {
 		})
 		old := runControlVersion
 		runControlVersion = func(context.Context, string) ([]byte, error) { return []byte(tc.out), tc.runErr }
-		var g walGeom
-		var err error
-		noPanic(t, tc.name, func() { g, err = readWalGeometry(context.Background(), nil, dd) })
+		g, err := readWalGeometry(context.Background(), nil, dd)
 		runControlVersion = old
 		if tc.want == nil {
 			if err != nil || g.Seg != 16<<20 || reads != 1 {

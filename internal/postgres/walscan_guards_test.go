@@ -125,6 +125,10 @@ func TestWalSegPage_Bounds(t *testing.T) {
 }
 
 func TestReadRecord_Guards(t *testing.T) {
+	readRecordGuards(t)
+}
+
+func readRecordGuards(t *testing.T) {
 	img := newSeg(smallGeom, 2, 3)
 	if _, err := segOf(img, smallGeom.Seg).readRecord(41, false); err == nil || !strings.Contains(err.Error(), "unaligned") {
 		t.Errorf("unaligned position: %v", err)
@@ -220,6 +224,7 @@ func TestNextStart_Guards(t *testing.T) {
 
 func TestWalkChain_Endings(t *testing.T) {
 	// The first page cannot be read at all: an error, not an empty chain.
+
 	if _, seen, err := walk(segOf(newSeg(smallGeom, 2, 3), 100), smallGeom.Seg); !errors.Is(err, errWalShort) || len(seen) != 0 {
 		t.Errorf("a file shorter than a page: seen %v, err %v; want errWalShort", seen, err)
 	}
@@ -269,6 +274,7 @@ func TestWalkChain_Endings(t *testing.T) {
 func TestHoldsAtS_ContinuationAfterTheChain(t *testing.T) {
 	// The chain ends at a page end and the next page continues a record: WAL
 	// whose start the walk cannot see is WAL past the switch point.
+
 	img := newSeg(smallGeom, 2, 3)
 	img.rec(uint32(smallGeom.Blk - walLongHdrSize))
 	img.pageHdr(1, xlpFirstContrec, 50)
@@ -339,6 +345,10 @@ func TestListWalNames_ReadError(t *testing.T) {
 }
 
 func TestParseWalName_Length(t *testing.T) {
+	parseWalNameLength(t)
+}
+
+func parseWalNameLength(t *testing.T) {
 	for _, name := range []string{"00000002000000000000000", "0000000200000000000000030", "", "00000002000000000000000G"} {
 		if _, _, ok := parseWalName(name, smallGeom.Seg); ok {
 			t.Errorf("parseWalName(%q) accepted", name)
@@ -356,6 +366,10 @@ func TestParsePageHeader_ShortBuffers(t *testing.T) {
 }
 
 func TestScanParentWAL_UnusableGeometry(t *testing.T) {
+	unusableGeometryBody(t)
+}
+
+func unusableGeometryBody(t *testing.T) {
 	if _, err := scanParentWAL(t.TempDir(), 2, nil, 500, walGeom{}); !errors.Is(err, errWalGeometry) {
 		t.Errorf("scanParentWAL with no geometry: %v; want errWalGeometry", err)
 	}
@@ -365,6 +379,10 @@ func TestScanParentWAL_UnusableGeometry(t *testing.T) {
 }
 
 func TestScanParentWAL_UnopenableSwitchSegment(t *testing.T) {
+	unopenableSwitchSegmentBody(t)
+}
+
+func unopenableSwitchSegmentBody(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, walFileName(tlT, segS, testGeom.Seg)), 0o700); err != nil {
 		t.Fatal(err)

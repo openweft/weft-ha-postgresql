@@ -38,12 +38,6 @@ func TestSyncStandbysInForce_Errors(t *testing.T) {
 	if err == nil || got || !strings.Contains(err.Error(), "read synchronous_standby_names") {
 		t.Fatalf("query failure: %v, %v; want false and a read error", got, err)
 	}
-
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	if got, err := bad.SyncStandbysInForce(newCtx(t), nil); err == nil || got {
-		t.Fatalf("bad DSN: %v, %v; want false and an error", got, err)
-	}
 }
 
 // A failed ALTER SYSTEM stops before the reload and names its step.

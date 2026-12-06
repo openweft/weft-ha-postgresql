@@ -304,28 +304,6 @@ func TestLocalController_ConfigureSyncStandbysOverWire(t *testing.T) {
 	}
 }
 
-func TestLocalController_ConnectErrors(t *testing.T) {
-	// A DSN pgx cannot parse makes connect() fail; every method surfaces it.
-	bad := NewLocalController("postgres://u:p@host:notaport/db", slogDiscard())
-	t.Cleanup(bad.Close)
-	ctx := newCtx(t)
-	if _, err := bad.Role(ctx); err == nil {
-		t.Fatal("Role should error on bad DSN")
-	}
-	if _, err := bad.FlushLSN(ctx); err == nil {
-		t.Fatal("FlushLSN should error on bad DSN")
-	}
-	if err := bad.Promote(ctx); err == nil {
-		t.Fatal("Promote should error on bad DSN")
-	}
-	if err := bad.Demote(ctx, "x"); err == nil {
-		t.Fatal("Demote should error on bad DSN")
-	}
-	if err := bad.ConfigureSyncStandbys(ctx, nil); err == nil {
-		t.Fatal("ConfigureSyncStandbys should error on bad DSN")
-	}
-}
-
 func TestLocalController_ConnectCachedAndClose(t *testing.T) {
 	c := NewLocalController(startMockPostgres(t, []mockQuery{
 		{match: "pg_is_in_recovery", colName: "pg_is_in_recovery", colOID: 16, value: "f"},

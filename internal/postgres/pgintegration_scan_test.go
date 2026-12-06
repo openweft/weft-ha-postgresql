@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -246,6 +247,67 @@ func TestPG_ServerMajorIsTheLanes(t *testing.T) {
 // files in TestAdmits_RewoundNodeSiblingSegmentWindow.
 func TestPG_RewoundNodeKeepsOneSiblingSegmentOnRealWAL(t *testing.T) {
 	t.Skip("not drivable: without an archive two promotions of one parent both take timeline T+1, so a sibling timeline with its own id cannot be built under archive_mode off; covered on crafted files in TestAdmits_RewoundNodeSiblingSegmentWindow")
+}
+
+// TestPG_RealControlFileUnderAFrenchParentLocale: with the parent's LC_ALL, LANG
+// and LANGUAGE set to French, the real pg_controldata still gives the geometry
+// of a clean copy and a corrupted copy is still refused (the command's own
+// environment is LC_ALL=C).
+func TestPG_RealControlFileUnderAFrenchParentLocale(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	run(t, "initdb", "-D", src, "-U", "postgres", "--auth=trust") // before the French environment
+	control, err := os.ReadFile(filepath.Join(src, "global", "pg_control"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgVersion, err := os.ReadFile(filepath.Join(src, "PG_VERSION"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	major, err := strconv.ParseUint(strings.TrimSpace(string(pgVersion)), 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(root, "bad")
+	if err := os.MkdirAll(filepath.Join(bad, "global"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := append([]byte{}, control...)
+	c[0] ^= 0xff // system_identifier: inside the CRC-covered area
+	if err := os.WriteFile(filepath.Join(bad, "global", "pg_control"), c, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LC_ALL", "fr_FR.UTF-8")
+	t.Setenv("LANG", "fr_FR.UTF-8")
+	t.Setenv("LANGUAGE", "fr")
+	oldVersion := runControlVersion
+	runControlVersion = realRunControlVersion
+	t.Cleanup(func() { runControlVersion = oldVersion })
+
+	// Precondition: with this parent environment, pg_controldata run directly
+	// (not through controlCommand) really speaks French. Otherwise the test
+	// below would pass without the LC_ALL=C pin, proving nothing.
+	raw, rerr := exec.Command("pg_controldata", "--", src).CombinedOutput()
+	if rerr != nil {
+		t.Fatalf("pg_controldata under the French parent env: %v\n%s", rerr, raw)
+	}
+	if strings.Contains(string(raw), "pg_control version number") {
+		msg := "pg_controldata did not speak French under LC_ALL=fr_FR.UTF-8 (locale or message catalog missing):\n" + string(raw)
+		if os.Getenv("CI") != "" {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
+	}
+	t.Logf("precondition met, pg_controldata speaks French; first line: %q", strings.SplitN(string(raw), "\n", 2)[0])
+
+	ctx := context.Background()
+	if seg, blk, err := readControlGeometry(ctx, src, major); err != nil || seg != 16<<20 || blk != 8192 {
+		t.Fatalf("clean copy under a French parent: %d/%d, %v; want 16 MiB / 8192", seg, blk, err)
+	}
+	if _, _, err := readControlGeometry(ctx, bad, major); !errors.Is(err, errControlData) {
+		t.Fatalf("corrupted copy under a French parent: %v; want errControlData (stable corruption)", err)
+	}
 }
 
 // TestPG_RealControlFileGeometryAndCorruption runs the REAL pg_controldata of
