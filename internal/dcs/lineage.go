@@ -216,11 +216,12 @@ func txnOK(r *clientv3.TxnResponse) bool { return (*pb.TxnResponse)(r).GetSuccee
 
 // txnKvs is the keys answered by the i-th operation of a transaction.
 func txnKvs(r *clientv3.TxnResponse, i int) []*mvccpb.KeyValue {
-	rs := (*pb.TxnResponse)(r).GetResponses()
-	if i < 0 || i >= len(rs) {
-		return nil
+	for j, op := range (*pb.TxnResponse)(r).GetResponses() {
+		if j == i {
+			return op.GetResponseRange().GetKvs()
+		}
 	}
-	return rs[i].GetResponseRange().GetKvs()
+	return nil
 }
 
 // txnRevision is the store revision a transaction response carries.
