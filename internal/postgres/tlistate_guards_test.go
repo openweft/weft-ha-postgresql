@@ -305,6 +305,8 @@ func TestCrossCheckReplayed(t *testing.T) {
 		{"view unreadable", 2, []mockQuery{{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"}, {match: "last_replayed_tli", queryErr: "boom"}}, [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 0, false},
 		{"history of h* unreadable", 2, view("9"), [][]uint32{{2}}, nil, false, 0, false},
 		{"history of h* malformed", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: "garbage\n"}, false, 0, false},
+		{"R below h*, history of h* malformed", 2, view("1"), [][]uint32{{2, 3}}, map[uint32]string{3: "garbage\n"}, false, 0, false},
+		{"R below h*, history of h* unreadable", 2, view("1"), [][]uint32{{2, 3}}, nil, false, 0, false},
 		{"history of h* over the size bound", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: "BIG"}, false, 0, false},
 		{"first listing fails", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 1, false},
 		{"second listing fails", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 2, false},

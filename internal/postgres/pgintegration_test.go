@@ -297,8 +297,8 @@ func TestPG_RestoreCommandRefusal(t *testing.T) {
 // cold-started member (true timeline 2, no walreceiver) and asserts it announces
 // 0, not the pg_control checkpoint timeline: the member is not fresh and blocks
 // the election instead of under-stating. It also asserts, on each lane (PostgreSQL 16
-// and 17), that the server has no pg_stat_recovery view, so the second exact
-// source is not available there.
+// and 17; 19 has the view, which only refuses), that the server has no
+// pg_stat_recovery view on 16 and 17.
 func TestPG_TimelineFileAbsentIsNotFresh(t *testing.T) {
 	a, b, c := buildCluster(t)
 	_ = b
@@ -324,8 +324,13 @@ func TestPG_TimelineFileAbsentIsNotFresh(t *testing.T) {
 		if tli != 0 {
 			t.Fatalf("%s: announced %d with no recorded file and no receiver; want 0 (not fresh)", n.name, tli)
 		}
-		if v := n.sql(t, `SELECT COALESCE(to_regclass('pg_catalog.pg_stat_recovery')::text, 'absent')`); v != "absent" {
-			t.Logf("%s: this server HAS pg_stat_recovery (%s): the second source applies", n.name, v)
+		// The view exists from PostgreSQL 19 on; it is refuse-only there (it never
+		// announces a timeline), so the announcement above stays 0 on every major.
+		v := n.sql(t, `SELECT COALESCE(to_regclass('pg_catalog.pg_stat_recovery')::text, 'absent')`)
+		if want := os.Getenv("WEFT_PG_MAJOR"); want == "19" && v == "absent" {
+			t.Fatalf("%s: PostgreSQL 19 has no pg_stat_recovery", n.name)
+		} else if want != "" && want != "19" && v != "absent" {
+			t.Fatalf("%s: PostgreSQL %s has pg_stat_recovery (%s)", n.name, want, v)
 		}
 		t.Logf("%s: file absent, announced timeline %d (true timeline 2)", n.name, tli)
 		n.stop(t)

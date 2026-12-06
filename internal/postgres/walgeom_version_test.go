@@ -24,6 +24,10 @@ func TestReadWalGeometry_ControlVersionAgainstMajor(t *testing.T) {
 	}{
 		{"PG16 control under 16", "16", 1300, xlogPageMagic16, nil},
 		{"PG17 control under 17", "17", 1700, xlogPageMagic, nil},
+		{"PG19 control under 19", "19", 1905, xlogPageMagic19, nil},
+		{"PG17 control under 19", "19", 1700, 0, errControlVersion},
+		{"PG16 control under 19", "19", 1300, 0, errControlVersion},
+		{"PG19 control under 17", "17", 1905, 0, errControlVersion},
 		{"PG16 control under 17", "17", 1300, 0, errControlVersion},
 		{"PG17 control under 16", "16", 1700, 0, errControlVersion},
 		{"unknown control version", "17", 1800, 0, errControlVersion},
@@ -71,6 +75,10 @@ func TestReadWalGeometry_CheckOrder(t *testing.T) {
 		{"swapped 1300 on 16", "16", 0x14050000, crc, errControlByteOrder, errControlVersion},
 		{"swapped 1700 on 17", "17", 0xA4060000, crc, errControlByteOrder, errControlVersion},
 		{"swapped 1300 on 17", "17", 0x14050000, nil, errControlByteOrder, errControlVersion},
+		{"swapped 1905 on 19", "19", 0x71070000, crc, errControlByteOrder, errControlVersion},
+		{"swapped 1905 on 19, no CRC warning", "19", 0x71070000, nil, errControlByteOrder, errControlVersion},
+		{"wrong version on 19, CRC warning hidden", "19", 1700, nil, errControlVersion, errControlByteOrder},
+		{"wrong version on 19 with CRC warning", "19", 1300, crc, errControlVersion, errControlByteOrder},
 		{"wrong version with CRC warning", "17", 1300, crc, errControlVersion, errControlByteOrder},
 		{"right version with CRC warning, stable", "16", 1300, crc, errControlData, errControlVersion},
 	} {
@@ -91,12 +99,12 @@ func TestReadWalGeometry_CheckOrder(t *testing.T) {
 			t.Errorf("%s: %d reads, want %d (only the CRC step retries, and stops on the same bad read twice)", tc.name, calls, wantCalls)
 		}
 	}
-	for _, v := range []uint64{0, 1, 1300, 1700, 65535, 65536 * 0} {
+	for _, v := range []uint64{0, 1, 1300, 1700, 1905, 65535, 65536 * 0} {
 		if byteSwapped(v) {
 			t.Errorf("byteSwapped(%d) = true", v)
 		}
 	}
-	for _, v := range []uint64{0x14050000, 0xA4060000, 65536} {
+	for _, v := range []uint64{0x14050000, 0xA4060000, 0x71070000, 65536} {
 		if !byteSwapped(v) {
 			t.Errorf("byteSwapped(%#x) = false", v)
 		}
