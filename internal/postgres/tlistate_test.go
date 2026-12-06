@@ -42,6 +42,7 @@ func rec(sys string, lsn uint64, tli uint32) tliRecord {
 // same cluster, a checkpoint that has not gone back, and every lower bound the
 // node's own files give. Each refusal is one row.
 func TestTLIRecord_Validate(t *testing.T) {
+	defer failOnPanic(t)
 	facts := controlFacts{SystemID: ctlSysID, CheckpointLSN: 1000, CheckpointTLI: 2, MinRecoveryTLI: 3, WaldirMaxTLI: 4}
 	for _, tc := range []struct {
 		name string
@@ -70,6 +71,7 @@ func TestTLIRecord_Validate(t *testing.T) {
 }
 
 func TestParseControl(t *testing.T) {
+	defer failOnPanic(t)
 	f, err := parseControl("7400000000000000001 4294967296 2 3 4")
 	if err != nil || !reflect.DeepEqual(f, controlFacts{SystemID: "7400000000000000001", CheckpointLSN: 4294967296, CheckpointTLI: 2, MinRecoveryTLI: 3, WaldirMaxTLI: 4}) {
 		t.Fatalf("parseControl = %+v, %v", f, err)
@@ -82,6 +84,7 @@ func TestParseControl(t *testing.T) {
 }
 
 func TestTLIFile_RoundTripAtomicAndBounded(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "tli.json")
 	if _, err := readTLIFile(p); !errors.Is(err, os.ErrNotExist) {
@@ -127,6 +130,7 @@ func TestTLIFile_RoundTripAtomicAndBounded(t *testing.T) {
 // timeline only when the file is bound to this data directory; every other case
 // is a refusal (0) counted under its reason.
 func TestTimeline_PersistedFileBindingAndRefusals(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name   string
 		file   func(path string) // nil: leave absent
@@ -169,6 +173,7 @@ func TestTimeline_PersistedFileBindingAndRefusals(t *testing.T) {
 
 // The in-memory value is subject to the same lower bounds as the file.
 func TestTimeline_CachedValueBelowPgWalIsRefused(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 6),
 		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(),
 		WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
@@ -182,6 +187,7 @@ func TestTimeline_CachedValueBelowPgWalIsRefused(t *testing.T) {
 // A control-read failure is an error (the reconciler keeps its previous view),
 // not a silent 0 and not the file's value.
 func TestTimeline_ControlReadErrorPropagates(t *testing.T) {
+	defer failOnPanic(t)
 	p := filepath.Join(t.TempDir(), "tli.json")
 	if err := writeTLIFile(p, rec(ctlSysID, 90, 3)); err != nil {
 		t.Fatal(err)
@@ -196,6 +202,7 @@ func TestTimeline_ControlReadErrorPropagates(t *testing.T) {
 }
 
 func TestTimeline_AnnouncementsArePersisted(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name, value string
 		want        uint32
@@ -217,6 +224,7 @@ func TestTimeline_AnnouncementsArePersisted(t *testing.T) {
 
 // Persisting is best-effort: a failure to write must not fail the announcement.
 func TestTimeline_PersistFailureDoesNotFailTheAnnouncement(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{ctlAnswer(ctlSysID, 100, 1, 0, 0),
 		{match: "received_tli", colName: "tli", colOID: 25, value: "r3"}}), slogDiscard(),
 		WithTimelineFile(filepath.Join(t.TempDir(), "no-such-dir", "tli.json")))
@@ -227,6 +235,7 @@ func TestTimeline_PersistFailureDoesNotFailTheAnnouncement(t *testing.T) {
 }
 
 func TestDemote_ClearsThePersistedTimeline(t *testing.T) {
+	defer failOnPanic(t)
 	p := filepath.Join(t.TempDir(), "tli.json")
 	if err := writeTLIFile(p, rec(ctlSysID, 90, 3)); err != nil {
 		t.Fatal(err)
@@ -249,6 +258,7 @@ func TestDemote_ClearsThePersistedTimeline(t *testing.T) {
 }
 
 func TestTimelinePath_DefaultIsBesideTheDataDirectory(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{
 		{match: "data_directory", colName: "d", colOID: 25, value: "/var/lib/postgresql/17/main/"}}), slogDiscard())
 	t.Cleanup(c.Close)
@@ -283,6 +293,7 @@ func privMock(t *testing.T, stats string, ctl mockQuery, dd mockQuery) *LocalCon
 }
 
 func TestCheckPrivileges(t *testing.T) {
+	defer failOnPanic(t)
 	okDD := mockQuery{match: "data_directory", colName: "d", colOID: 25, value: "/data/pg"}
 	okCtl := ctlAnswer(ctlSysID, 1, 1, 0, 0)
 	for _, tc := range []struct {
@@ -310,6 +321,7 @@ func TestCheckPrivileges(t *testing.T) {
 }
 
 func TestWaitPrivileges(t *testing.T) {
+	defer failOnPanic(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// Postgres still starting: retried until the check answers.

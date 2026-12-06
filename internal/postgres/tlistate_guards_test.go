@@ -29,6 +29,7 @@ func guarded(t *testing.T, what string, f func()) {
 // Each input is its own assertion: a malformed row must be refused, never
 // indexed into.
 func TestParseControl_EveryMalformedRowIsRefusedWithoutPanicking(t *testing.T) {
+	defer failOnPanic(t)
 	for _, bad := range []string{"", "1", "1 2 3 4", "1 2 3 4 5 6"} {
 		guarded(t, fmt.Sprintf("parseControl(%q)", bad), func() {
 			if _, err := parseControl(bad); err == nil {
@@ -41,6 +42,7 @@ func TestParseControl_EveryMalformedRowIsRefusedWithoutPanicking(t *testing.T) {
 // A failing step ends the write, leaves no temporary file, and leaves the
 // previous content alone.
 func TestWriteTLIFile_FailureLeavesNoTemporaryFile(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "tli.json")
 	// The rename onto a non-empty directory fails after the temporary file was
@@ -63,6 +65,7 @@ func TestWriteTLIFile_FailureLeavesNoTemporaryFile(t *testing.T) {
 }
 
 func TestSyncDir_MissingDirectoryReportsTheOpenError(t *testing.T) {
+	defer failOnPanic(t)
 	if err := syncDir(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +77,7 @@ func TestSyncDir_MissingDirectoryReportsTheOpenError(t *testing.T) {
 // The size bound is exact: tliStateMaxBytes is read, one more is refused, even
 // when the content is a valid record followed by whitespace.
 func TestReadTLIFile_SizeBoundAndUnreadableFile(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	base := `{"version":1,"system_identifier":"1","checkpoint_lsn":1,"timeline":1}`
 	write := func(size int) string {
@@ -97,6 +101,7 @@ func TestReadTLIFile_SizeBoundAndUnreadableFile(t *testing.T) {
 }
 
 func TestRemoveTLIFile_FailureIsReported(t *testing.T) {
+	defer failOnPanic(t)
 	p := filepath.Join(t.TempDir(), "tli.json")
 	if err := os.MkdirAll(filepath.Join(p, "x"), 0o700); err != nil {
 		t.Fatal(err)
@@ -109,6 +114,7 @@ func TestRemoveTLIFile_FailureIsReported(t *testing.T) {
 // persistTimeline writes only a non-zero timeline that differs from the last
 // one written, and records it as written only when the write succeeded.
 func TestPersistTimeline_WritesOnlyChangesAndRecordsOnlySuccess(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "tli.json")
 	c := NewLocalController(startMockPostgres(t, []mockQuery{ctlAnswer(ctlSysID, 100, 1, 0, 0)}), slogDiscard(), WithTimelineFile(p))
@@ -196,6 +202,7 @@ func TestPersistTimeline_WritesOnlyChangesAndRecordsOnlySuccess(t *testing.T) {
 // pg_control checkpoint timeline, and the refusal is counted under its own
 // reason and logged with it.
 func TestTimeline_NoUsablePathIsNotFresh(t *testing.T) {
+	defer failOnPanic(t)
 	var buf lockedBuf
 	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 2, 0, 0),
 		{match: "data_directory", colName: "d", colOID: 25, value: "relative/dir"},
@@ -220,6 +227,7 @@ func TestTimeline_NoUsablePathIsNotFresh(t *testing.T) {
 // peer on 3 that holds less out-rank it. It announces 0 instead, for every way
 // the file can be missing or refused.
 func TestTimeline_NeverAnnouncesALowerTimelineThanItsOwn(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name string
 		file func(p string)
@@ -247,6 +255,7 @@ func TestTimeline_NeverAnnouncesALowerTimelineThanItsOwn(t *testing.T) {
 // recorded for the next start. Where the server lacks the view (17) it is not
 // used and the member stays not fresh.
 func TestTimeline_ReplayedTimelineIsTheSecondSource(t *testing.T) {
+	defer failOnPanic(t)
 	view := func(v string) []mockQuery {
 		return []mockQuery{
 			{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"},
@@ -295,6 +304,7 @@ func TestTimeline_ReplayedTimelineIsTheSecondSource(t *testing.T) {
 // member; a value below pg_control's bounds, or no member, is refused. After it,
 // a node that had no file announces the value.
 func TestOverrideTimeline(t *testing.T) {
+	defer failOnPanic(t)
 	dd := filepath.Join(t.TempDir(), "data")
 	q := func() string {
 		return startMockPostgres(t, []mockQuery{ctlAnswer(ctlSysID, 100, 2, 2, 0),
@@ -340,6 +350,7 @@ func TestOverrideTimeline(t *testing.T) {
 // Every step of the override that can fail ends it with an error naming the
 // step, and writes nothing.
 func TestOverrideTimeline_EachFailureIsReported(t *testing.T) {
+	defer failOnPanic(t)
 	log := slogDiscard()
 	dd := filepath.Join(t.TempDir(), "data")
 	dir := filepath.Join(t.TempDir(), "absent", "data")
@@ -367,6 +378,7 @@ func TestOverrideTimeline_EachFailureIsReported(t *testing.T) {
 
 // A read error that is not "absent" is reported with the path, not as EOF.
 func TestReadTLIFile_ReadErrorNamesThePath(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir() // opening a directory succeeds; reading it fails
 	_, err := readTLIFile(dir)
 	if err == nil || !strings.Contains(err.Error(), "read "+dir) {
@@ -375,6 +387,7 @@ func TestReadTLIFile_ReadErrorNamesThePath(t *testing.T) {
 }
 
 func TestCheckPrivileges_ConnectAndRoleQueryFailures(t *testing.T) {
+	defer failOnPanic(t)
 	guarded(t, "unparsable URI", func() {
 		c := NewLocalController("postgres://%zz", slogDiscard())
 		err := c.CheckPrivileges(newCtx(t))
@@ -409,6 +422,7 @@ func (l *lockedBuf) String() string {
 
 // The gate's state is logged on each transition, not on every poll.
 func TestNoteGate_LogsOnTransitionsOnly(t *testing.T) {
+	defer failOnPanic(t)
 	var buf lockedBuf
 	c := NewLocalController("postgres://unused", slog.New(slog.NewTextHandler(&buf, nil)))
 	lines := func() int { return strings.Count(buf.String(), "\n") }
@@ -432,6 +446,7 @@ func TestNoteGate_LogsOnTransitionsOnly(t *testing.T) {
 // file: a directory opens, then fails on Read, and the error must be the
 // operating system's.
 func TestReadTLIFile_ReadErrorIsReported(t *testing.T) {
+	defer failOnPanic(t)
 	_, err := readTLIFile(t.TempDir())
 	if err == nil {
 		t.Fatal("a directory was read as a record")
@@ -445,6 +460,7 @@ func TestReadTLIFile_ReadErrorIsReported(t *testing.T) {
 // While the receiver is streaming, every period re-establishes a lost record
 // from received_tli, so the NEXT failover does not wait for a timeline switch.
 func TestTimeline_StreamingReestablishesALostRecord(t *testing.T) {
+	defer failOnPanic(t)
 	p := filepath.Join(t.TempDir(), "tli.json")
 	var buf lockedBuf
 	c := NewLocalController(startMockPostgres(t, []mockQuery{ctlAnswer(ctlSysID, 100, 2, 0, 0),
@@ -475,6 +491,7 @@ func TestTimeline_StreamingReestablishesALostRecord(t *testing.T) {
 // white space skipped, blank and '#' lines ignored, "%u\t%X/%X" per line with the
 // reason text ignored, parents strictly increasing and below the child.
 func TestParseHistory(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name  string
 		data  string
@@ -508,6 +525,7 @@ func TestParseHistory(t *testing.T) {
 // past the switch point the higher timeline's history records for T; with WAL
 // there, with a scan that cannot decide, or with nothing known, it is refused.
 func TestLowerBound_AncestorTimelineAdmission(t *testing.T) {
+	defer failOnPanic(t)
 	mk := func(sw map[uint32]uint64) controlFacts {
 		return controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2, WaldirMaxTLI: 3, Lineage: lineage{Switch: sw, scan: noWAL}}
 	}
@@ -540,6 +558,7 @@ func TestLowerBound_AncestorTimelineAdmission(t *testing.T) {
 // here at the start of segment 5, so segment 5 is already at or after S and
 // segment 4 is below it.
 func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t *testing.T) {
+	defer failOnPanic(t)
 	const history = "2\t0/5000000\tno recovery target specified\n"
 	for _, tc := range []struct {
 		name    string
@@ -593,6 +612,7 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 // a segment on T+1 and no T+1.history: the member must be refused (not fresh),
 // never announced as T+1 and never as T.
 func TestTimeline_SegmentOnNextTimelineWithoutHistoryIsNotFresh(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name string
 		file func(p string)

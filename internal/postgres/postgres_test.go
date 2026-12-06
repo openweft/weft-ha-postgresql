@@ -3,6 +3,7 @@ package postgres
 import "testing"
 
 func TestRoleString(t *testing.T) {
+	defer failOnPanic(t)
 	cases := map[Role]string{
 		RolePrimary: "primary",
 		RoleReplica: "replica",

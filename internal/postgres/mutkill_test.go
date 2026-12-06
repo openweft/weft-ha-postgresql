@@ -16,6 +16,7 @@ import (
 // removal still ends in some other error is not held by a test that checks
 // err != nil alone.
 func TestGeometryRefusalsAreTheNamedOnes(t *testing.T) {
+	defer failOnPanic(t)
 	dd := t.TempDir()
 	ctx := context.Background()
 
@@ -85,6 +86,7 @@ func TestGeometryRefusalsAreTheNamedOnes(t *testing.T) {
 }
 
 func TestRunControlData_MissingBinary(t *testing.T) {
+	defer failOnPanic(t)
 	t.Setenv("PATH", t.TempDir())
 	if _, _, err := runControlData(context.Background(), t.TempDir()); !errors.Is(err, exec.ErrNotFound) {
 		t.Errorf("no pg_controldata on PATH: %v", err)
@@ -92,6 +94,7 @@ func TestRunControlData_MissingBinary(t *testing.T) {
 }
 
 func TestScanOffLineage_UnreadableDirectoryIsUndecided(t *testing.T) {
+	defer failOnPanic(t)
 	g := walGeom{Seg: 16 << 20, Blk: 8192, Magic: xlogPageMagic}
 	if f, err := scanOffLineage(filepath.Join(t.TempDir(), "absent"), 2, map[uint32]bool{2: true}, g); err == nil || f != "" {
 		t.Errorf("absent pg_wal: %q, %v; want an error", f, err)
@@ -99,6 +102,7 @@ func TestScanOffLineage_UnreadableDirectoryIsUndecided(t *testing.T) {
 }
 
 func TestLocalController_ConnectCachesThePool(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, nil), slogDiscard())
 	t.Cleanup(c.Close)
 	p1, err := c.connect(newCtx(t))
@@ -112,6 +116,7 @@ func TestLocalController_ConnectCachesThePool(t *testing.T) {
 }
 
 func TestDemote_AlterSystemFailureIsNamed(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{
 		{match: "primary_conninfo", queryErr: "denied"},
 		{match: "pg_reload_conf", colName: "pg_reload_conf", colOID: 16, value: "t"},
@@ -123,6 +128,7 @@ func TestDemote_AlterSystemFailureIsNamed(t *testing.T) {
 }
 
 func TestPromote_FailureModesAreNamed(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "SELECT pg_promote(wait", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	if err := c.Promote(newCtx(t)); err == nil || strings.Contains(err.Error(), "returned false") || !strings.Contains(err.Error(), "pg_promote:") {

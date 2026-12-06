@@ -29,6 +29,7 @@ func alterStmt(t *testing.T, rec *sqlLog) string {
 // D1: a standby that FLUSHED an acknowledged commit but replays slowly must
 // report the flushed position.
 func TestFlushLSN_UsesReceiveLSNOnStandby(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, []mockQuery{walGate("t"), {match: "pg_wal_lsn_diff", colName: "lsn", colOID: 20, value: "42"}})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -45,6 +46,7 @@ func TestFlushLSN_UsesReceiveLSNOnStandby(t *testing.T) {
 
 // D2: an empty standby list must NOT silently become asynchronous.
 func TestConfigureSyncStandbys_EmptyIsStrictPlaceholder(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, syncAnswers)
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -60,6 +62,7 @@ func TestConfigureSyncStandbys_EmptyIsStrictPlaceholder(t *testing.T) {
 
 // D2: only the explicit opt-in writes the empty string.
 func TestConfigureSyncStandbys_AsyncFallbackOptIn(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, syncAnswers)
 	c := NewLocalController(dsn, slogDiscard(), WithAllowAsyncFallback(true))
 	t.Cleanup(c.Close)
@@ -75,6 +78,7 @@ func TestConfigureSyncStandbys_AsyncFallbackOptIn(t *testing.T) {
 // A member named "*" is a wildcard even when quoted (PostgreSQL drops the
 // quotes before matching), so it must never reach the list.
 func TestConfigureSyncStandbys_WildcardNameDropped(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, syncAnswers)
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -100,6 +104,7 @@ func TestConfigureSyncStandbys_WildcardNameDropped(t *testing.T) {
 
 // D2b: a hostile member name must not change the list's meaning.
 func TestConfigureSyncStandbys_QuotesHostileNames(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, syncAnswers)
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -116,6 +121,7 @@ func TestConfigureSyncStandbys_QuotesHostileNames(t *testing.T) {
 // A control character in a name (newline, NUL, ...) must be dropped, not
 // quoted into the setting.
 func TestConfigureSyncStandbys_ControlCharacterNameDropped(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, syncAnswers)
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
@@ -131,6 +137,7 @@ func TestConfigureSyncStandbys_ControlCharacterNameDropped(t *testing.T) {
 // The strict-mode warning is logged once per activation (Patroni
 // replication_modes.rst line 103), not on every reconcile tick.
 func TestConfigureSyncStandbys_StrictWarnOnlyOnStateChange(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, _ := startRecordingMock(t, syncAnswers)
 	var buf strings.Builder
 	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))

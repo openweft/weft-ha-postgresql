@@ -11,6 +11,7 @@ func inForceAnswer(value string) []mockQuery {
 
 // SyncStandbysInForce compares the RUNNING value with what would be written.
 func TestSyncStandbysInForce_ComparesRunningValue(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name    string
 		running string
@@ -32,6 +33,7 @@ func TestSyncStandbysInForce_ComparesRunningValue(t *testing.T) {
 }
 
 func TestSyncStandbysInForce_Errors(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "current_setting", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
 	got, err := c.SyncStandbysInForce(newCtx(t), []string{"s1"})
@@ -48,6 +50,7 @@ func TestSyncStandbysInForce_Errors(t *testing.T) {
 
 // A failed ALTER SYSTEM stops before the reload and names its step.
 func TestConfigureSyncStandbys_AlterFailureStopsBeforeReload(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, rec := startRecordingMock(t, []mockQuery{
 		{match: "ALTER SYSTEM", queryErr: "denied"},
 		{match: "pg_reload_conf", colName: "x", colOID: 16, value: "t"},
@@ -67,6 +70,7 @@ func TestConfigureSyncStandbys_AlterFailureStopsBeforeReload(t *testing.T) {
 
 // A failed write must not count as "already warned": the retry logs again.
 func TestConfigureSyncStandbys_FailedWriteRearmsWarning(t *testing.T) {
+	defer failOnPanic(t)
 	dsn, _ := startRecordingMock(t, []mockQuery{
 		{match: "ALTER SYSTEM", queryErr: "denied"},
 	})

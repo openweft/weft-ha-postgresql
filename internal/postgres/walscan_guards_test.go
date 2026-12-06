@@ -61,6 +61,7 @@ func walk(w *walSeg, limit uint64) (uint64, []uint64, error) {
 }
 
 func TestWalSegPage_CacheAndErrors(t *testing.T) {
+	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	img.rec(100)
 	big := append(append([]byte{}, img.bytes()...), img.bytes()...)
@@ -88,6 +89,7 @@ func TestWalSegPage_CacheAndErrors(t *testing.T) {
 }
 
 func TestWalSegPage_EndOfFile(t *testing.T) {
+	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	for _, e := range []error{io.EOF, io.ErrUnexpectedEOF} {
 		w := newWalSeg(&fakeReader{failAt: 1, failErr: e}, smallGeom.Seg, smallGeom, exactTLI(2), img.base())
@@ -102,6 +104,7 @@ func TestWalSegPage_EndOfFile(t *testing.T) {
 }
 
 func TestWalSegPage_Bounds(t *testing.T) {
+	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	data := append(append([]byte{}, img.bytes()...), img.bytes()...)
 	// A size past the segment: the page index itself is refused.
@@ -125,6 +128,7 @@ func TestWalSegPage_Bounds(t *testing.T) {
 }
 
 func TestReadRecord_Guards(t *testing.T) {
+	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	if _, err := segOf(img, smallGeom.Seg).readRecord(41, false); err == nil || !strings.Contains(err.Error(), "unaligned") {
 		t.Errorf("unaligned position: %v", err)
@@ -164,6 +168,7 @@ func TestReadRecord_Guards(t *testing.T) {
 }
 
 func TestReadRecord_ContinuationPages(t *testing.T) {
+	defer failOnPanic(t)
 	const tot = 2000
 	left := uint32(tot - (smallGeom.Blk - 40)) // what page 1 must still announce
 	for _, tc := range []struct {
@@ -190,6 +195,7 @@ func TestReadRecord_ContinuationPages(t *testing.T) {
 }
 
 func TestNextStart_Guards(t *testing.T) {
+	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	w := segOf(img, smallGeom.Seg)
 	for _, tc := range []struct{ end, want uint64 }{{41, 48}, {smallGeom.Seg, smallGeom.Seg}, {smallGeom.Seg + 3, smallGeom.Seg + 8}} {
@@ -219,7 +225,10 @@ func TestNextStart_Guards(t *testing.T) {
 }
 
 func TestWalkChain_Endings(t *testing.T) {
+	defer
 	// The first page cannot be read at all: an error, not an empty chain.
+	failOnPanic(t)
+
 	if _, seen, err := walk(segOf(newSeg(smallGeom, 2, 3), 100), smallGeom.Seg); !errors.Is(err, errWalShort) || len(seen) != 0 {
 		t.Errorf("a file shorter than a page: seen %v, err %v; want errWalShort", seen, err)
 	}
@@ -267,8 +276,11 @@ func TestWalkChain_Endings(t *testing.T) {
 }
 
 func TestHoldsAtS_ContinuationAfterTheChain(t *testing.T) {
+	defer
 	// The chain ends at a page end and the next page continues a record: WAL
 	// whose start the walk cannot see is WAL past the switch point.
+	failOnPanic(t)
+
 	img := newSeg(smallGeom, 2, 3)
 	img.rec(uint32(smallGeom.Blk - walLongHdrSize))
 	img.pageHdr(1, xlpFirstContrec, 50)
@@ -284,6 +296,7 @@ func TestHoldsAtS_ContinuationAfterTheChain(t *testing.T) {
 }
 
 func TestFileGuards(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "d"), 0o700); err != nil {
 		t.Fatal(err)
@@ -307,6 +320,7 @@ func TestFileGuards(t *testing.T) {
 }
 
 func TestPageValid_ReadErrors(t *testing.T) {
+	defer failOnPanic(t)
 	img := newSeg(smallGeom, 2, 3)
 	if ok, err := pageValid(&fakeReader{failAt: 1, failErr: errTestBoom}, "f", exactTLI(2), nil, 3, smallGeom); ok || !errors.Is(err, errTestBoom) {
 		t.Errorf("an I/O error: %v, %v; want it returned", ok, err)
@@ -332,6 +346,7 @@ func (d *dirScript) Readdirnames(int) ([]string, error) {
 }
 
 func TestListWalNames_ReadError(t *testing.T) {
+	defer failOnPanic(t)
 	files, err := listWalNames(&dirScript{}, "x", smallGeom, func(uint32, uint64) bool { return true })
 	if !errors.Is(err, errTestBoom) || files != nil {
 		t.Errorf("a directory read that fails: %v, %v; want the error", files, err)
@@ -339,6 +354,7 @@ func TestListWalNames_ReadError(t *testing.T) {
 }
 
 func TestParseWalName_Length(t *testing.T) {
+	defer failOnPanic(t)
 	for _, name := range []string{"00000002000000000000000", "0000000200000000000000030", "", "00000002000000000000000G"} {
 		if _, _, ok := parseWalName(name, smallGeom.Seg); ok {
 			t.Errorf("parseWalName(%q) accepted", name)
@@ -347,6 +363,7 @@ func TestParseWalName_Length(t *testing.T) {
 }
 
 func TestParsePageHeader_ShortBuffers(t *testing.T) {
+	defer failOnPanic(t)
 	if _, ok := parsePageHeader(make([]byte, 19), exactTLI(2), 0, smallGeom, false); ok {
 		t.Error("a 19-byte header accepted")
 	}
@@ -356,6 +373,7 @@ func TestParsePageHeader_ShortBuffers(t *testing.T) {
 }
 
 func TestScanParentWAL_UnusableGeometry(t *testing.T) {
+	defer failOnPanic(t)
 	if _, err := scanParentWAL(t.TempDir(), 2, nil, 500, walGeom{}); !errors.Is(err, errWalGeometry) {
 		t.Errorf("scanParentWAL with no geometry: %v; want errWalGeometry", err)
 	}
@@ -365,6 +383,7 @@ func TestScanParentWAL_UnusableGeometry(t *testing.T) {
 }
 
 func TestScanParentWAL_UnopenableSwitchSegment(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, walFileName(tlT, segS, testGeom.Seg)), 0o700); err != nil {
 		t.Fatal(err)
@@ -378,6 +397,7 @@ func TestScanParentWAL_UnopenableSwitchSegment(t *testing.T) {
 // its first page alone. A descendant's file at that segment holding the pages of
 // T (a copy) is not WAL of the descendant, and rule 2 does not apply.
 func TestScanParentWAL_SwitchAtASegmentStartIsRule1Only(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	put(t, dir, tlT+1, twoRecs(tlT, segS), "")
 	if ok, err := scanParentWAL(dir, tlT, []uint32{tlT + 1}, segS*testGeom.Seg, testGeom); err != nil || ok {
@@ -388,6 +408,7 @@ func TestScanParentWAL_SwitchAtASegmentStartIsRule1Only(t *testing.T) {
 // Files are visited in the order of their names (timeline, then segment), so the
 // error of a scan never depends on the directory's order.
 func TestScanParentWAL_ErrorOfTheFirstFileByName(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	for _, n := range []string{walFileName(tlT+1, segS+1, testGeom.Seg), walFileName(tlT, segS+2, testGeom.Seg)} {
 		if err := os.Mkdir(filepath.Join(dir, n), 0o700); err != nil {
@@ -401,6 +422,7 @@ func TestScanParentWAL_ErrorOfTheFirstFileByName(t *testing.T) {
 }
 
 func TestReadWalGeometry_GeometryErrorIsTyped(t *testing.T) {
+	defer failOnPanic(t)
 	dd := t.TempDir()
 	useGeometry(t, dd, "16", 16<<20+1, 8192)
 	g, err := readWalGeometry(context.Background(), nil, dd)

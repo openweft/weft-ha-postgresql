@@ -8,8 +8,11 @@ import (
 
 // A page timeline inside (T, U] but absent from the history is no evidence.
 func TestRule0_PageTimelineOutsideTheLineage(t *testing.T) {
+	defer
 	// Rule 0(a): history T -> 4 (3 is not an ancestor of 4); a file of 4 whose
 	// first page says 3.
+	failOnPanic(t)
+
 	dir := t.TempDir()
 	put(t, dir, 4, newSeg(testGeom, 3, segS+1), "")
 	if got, err := scanT(dir, []uint32{4}, endOff); got || err != nil {
@@ -36,6 +39,7 @@ func TestRule0_PageTimelineOutsideTheLineage(t *testing.T) {
 // Rule 0(b): a page whose timeline is lower than the previous page's ends the
 // walk, so nothing after it is validated.
 func TestRule0b_TimelineGoingDownEndsTheWalk(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name string
 		tli1 uint32
@@ -59,6 +63,7 @@ func TestRule0b_TimelineGoingDownEndsTheWalk(t *testing.T) {
 
 // Rule 2 reads the regular file AND the .partial: either one refuses.
 func TestRule2_BothFilesOfTheSwitchSegmentAreRead(t *testing.T) {
+	defer failOnPanic(t)
 	ok := twoRecs(tlT, segS)
 	bad := twoRecs(tlT, segS)
 	bad.rec(200)
@@ -89,6 +94,7 @@ func TestRule2_BothFilesOfTheSwitchSegmentAreRead(t *testing.T) {
 // A lagging standby holds T's WAL and <T+1>.history but no WAL of T+1: its
 // position is its T position, never an error.
 func TestWalEndPosition_LaggingStandbyWithADescendantHistory(t *testing.T) {
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	put(t, dir, tlT, twoRecs(tlT, segS), "")
 	want, err := walEndPosition(dir, testGeom)

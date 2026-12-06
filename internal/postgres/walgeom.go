@@ -56,6 +56,17 @@ const controlDataTimeout = 30 * time.Second
 // of PG_VERSION, never the source of the major.
 const serverMajorQuery = `/* weft-server-major */ SELECT current_setting('server_version_num')`
 
+// controlCommand builds a pg_controldata command whose environment is EXACTLY
+// LC_ALL=C and PATH: nothing of the parent's locale (LC_ALL, LC_MESSAGES, LANG,
+// LANGUAGE) reaches it, because labels and the CRC warning are translated and
+// parseControlData and crcWarning read them in English. The one place the
+// environment is built, so a test can read it.
+func controlCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
+	return cmd
+}
+
 // runControlData runs pg_controldata on a data directory and returns its stdout
 // and stderr. A variable so that a test can replace the binary.
 var runControlData = func(ctx context.Context, dd string) (stdout, stderr []byte, err error) {
@@ -66,9 +77,7 @@ var runControlData = func(ctx context.Context, dd string) (stdout, stderr []byte
 	ctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
 	defer cancel()
 	var out, errb cappedBuffer
-	cmd := exec.CommandContext(ctx, bin, "--", dd)
-	// Labels are translated; C keeps them as parseControlData reads them.
-	cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
+	cmd := controlCommand(ctx, bin, "--", dd)
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err = cmd.Run()
 	return out.b, errb.b, err
@@ -85,8 +94,7 @@ var runControlVersion = func(ctx context.Context, _ string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
 	defer cancel()
 	var out cappedBuffer
-	cmd := exec.CommandContext(ctx, "pg_controldata", "--version") // a missing binary fails in Run
-	cmd.Env = []string{"LC_ALL=C", "PATH=" + os.Getenv("PATH")}
+	cmd := controlCommand(ctx, "pg_controldata", "--version") // a missing binary fails in Run
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
 		return nil, err

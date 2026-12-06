@@ -176,6 +176,7 @@ func buildCluster(t *testing.T) (a, b, c *pgNode) {
 // election inputs elect exactly one winner by (timeline, LSN, name) without
 // losing a committed row.
 func TestPG_FullClusterColdStart(t *testing.T) {
+	defer failOnPanic(t)
 	a, b, c := buildCluster(t)
 	nodes := []*pgNode{a, b, c}
 
@@ -194,6 +195,7 @@ func TestPG_FullClusterColdStart(t *testing.T) {
 		{"absent primary_conninfo", "primary_conninfo = ''"},
 	} {
 		t.Run(variant.name, func(t *testing.T) {
+			defer failOnPanic(t)
 			for _, n := range nodes {
 				os.WriteFile(filepath.Join(n.dir, "standby.signal"), nil, 0o600)
 				n.conf(t, variant.conf)
@@ -261,6 +263,7 @@ func TestPG_FullClusterColdStart(t *testing.T) {
 // reaching pg_promote; after the setting is cleared and reloaded it announces 2
 // again. Not covered here: an archive that actually delivers newer WAL.
 func TestPG_RestoreCommandRefusal(t *testing.T) {
+	defer failOnPanic(t)
 	_, _, c := buildCluster(t)
 	ctx := context.Background()
 	ctrl := c.controller()
@@ -300,6 +303,7 @@ func TestPG_RestoreCommandRefusal(t *testing.T) {
 // and 17), that the server has no pg_stat_recovery view, so the second exact
 // source is not available there.
 func TestPG_TimelineFileAbsentIsNotFresh(t *testing.T) {
+	defer failOnPanic(t)
 	a, b, c := buildCluster(t)
 	_ = b
 	a.stop(t)

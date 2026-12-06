@@ -19,6 +19,7 @@ func restoreAnswer(value, queryErr string) mockQuery {
 }
 
 func TestTimeline_RestoreCommandGate(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name, value, queryErr string
 		want                  uint32
@@ -48,6 +49,7 @@ func TestTimeline_RestoreCommandGate(t *testing.T) {
 // The gate covers the standby that has no receiver as well: it is the cold-start
 // path, where the announced position is the persisted one.
 func TestTimeline_RestoreCommandGateNoReceiver(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct{ name, value, queryErr string }{
 		{"set", "cp /archive/%f %p", ""},
 		{"unreadable", "", "boom"},
@@ -67,6 +69,7 @@ func TestTimeline_RestoreCommandGateNoReceiver(t *testing.T) {
 
 // A primary does not fetch WAL: restore_command does not make it stale.
 func TestTimeline_RestoreCommandIgnoredOnPrimary(t *testing.T) {
+	defer failOnPanic(t)
 	c := NewLocalController(startMockPostgres(t, []mockQuery{
 		restoreAnswer("cp /archive/%f %p", ""),
 		{match: "received_tli", colName: "tli", colOID: 25, value: "w00000003"}}), slogDiscard(),
@@ -79,6 +82,7 @@ func TestTimeline_RestoreCommandIgnoredOnPrimary(t *testing.T) {
 }
 
 func TestPromote_RestoreCommandGate(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name, value, queryErr string
 		refuse                bool
@@ -115,6 +119,7 @@ func TestPromote_RestoreCommandGate(t *testing.T) {
 // under: a restore done while the agent keeps running (another cluster, or a
 // checkpoint that went back) must drop it, as it drops the persisted record.
 func TestTimeline_CachedValueDroppedOnRestoreUnderRunningAgent(t *testing.T) {
+	defer failOnPanic(t)
 	for _, tc := range []struct {
 		name string
 		ctl  mockQuery
@@ -145,6 +150,7 @@ func TestTimeline_CachedValueDroppedOnRestoreUnderRunningAgent(t *testing.T) {
 
 // admits must refuse, not panic, on a zero lineage and on an unknown parent.
 func TestLineage_AdmitsZeroAndUnknownParent(t *testing.T) {
+	defer failOnPanic(t)
 	if (lineage{}).admits(2) {
 		t.Error("a zero lineage admitted a timeline")
 	}
