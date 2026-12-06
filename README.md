@@ -94,6 +94,7 @@ cmd/weft-ha-postgresql/   cobra root + `agent` subcommand
 internal/config/          bootstrap config + validation
 internal/dcs/             distributed config store (etcd): leader election, membership
 internal/postgres/        local Postgres control: role, LSN, promote/demote, sync standbys
+internal/lineage/         lineage tokens: weft.lineage file format, compare/merge
 internal/fencing/         STONITH: hard-stop the node's micro-VM via the weft API
 internal/reconcile/       the HA state machine (observe → decide → act)
 internal/api/             role API the SQL router probes (/primary, /replica, /health)
@@ -129,6 +130,26 @@ set explicitly) is not strictly greater than three times `--reconcile-interval`
 (default 5s): a TTL that short lets a candidate see "no leader" before a
 standby has announced its last position. The values above leave the defaults
 valid; with a longer interval, raise the TTL with it.
+
+### Lineage tokens
+
+With `--data-dir` set, each promotion carries a token (`member/epoch/random`)
+written as pending to `<data-dir>/weft.lineage` before `pg_promote` and bound to
+the new timeline afterwards, in the store and on the node (spec:
+`SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`,
+go-supervise/supervisor). A node whose timeline is not on a known lineage does
+not campaign and does not stream; a fork among members is refused. After a
+crash the pending entry is resolved offline from `pg_wal`, the `*.history`
+files and `postmaster.pid`; an unproven segment is moved to
+`<data-dir>.weft-quarantine/`, never deleted. `--lineage-record-alert` sets the
+store record count that triggers an alert. Keep `restore_command` empty; a hand
+promotion must set the adoption-off marker. A standby that sees another token
+for a timeline id also stops its walreceiver, and a promotion stuck in
+recovery for more than two minutes fences the node.
+
+Limits (spec lines above): the `unfence` pre-hook belongs to the supervisor
+repository and is not implemented here; a sibling fork that predates the
+upgrade is not detected by the seed. See the CHANGELOG for the rest.
 
 ### Synchronous replication and RPO 0
 

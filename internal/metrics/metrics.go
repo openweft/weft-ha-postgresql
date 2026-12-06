@@ -58,10 +58,26 @@ var (
 		Name:      "timeline_refusals_total",
 		Help:      "Timeline announcements refused (timeline 0) for want of a trustworthy persisted timeline, by reason.",
 	}, []string{"reason"})
+
+	// LineageRefusals counts the promotions and streams refused by the lineage
+	// tokens, by reason (fork, unproven, damaged, pending, blocked).
+	LineageRefusals = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "weft_ha_postgresql",
+		Name:      "lineage_refusals_total",
+		Help:      "Promotions or streams refused by the lineage tokens, by reason.",
+	}, []string{"reason"})
+
+	// LineageRecords is the number of lineage records in the store; an alert is
+	// raised above the configured threshold.
+	LineageRecords = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "weft_ha_postgresql",
+		Name:      "lineage_records",
+		Help:      "Number of lineage records held in the store.",
+	})
 )
 
 func init() {
-	prometheus.MustRegister(NodeRole, FailoversTotal, SyncCommitOverrides, WALGateClosed, TimelineRefusals)
+	prometheus.MustRegister(NodeRole, FailoversTotal, SyncCommitOverrides, WALGateClosed, TimelineRefusals, LineageRefusals, LineageRecords)
 }
 
 // Server serves /metrics.

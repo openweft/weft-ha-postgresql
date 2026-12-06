@@ -1,0 +1,644 @@
+package dcs
+
+// Lineage records of W1e (SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3).
+//
+// The records carry NO lease and are never deleted or compacted (round 12,
+// A-P1): the leader key is on a lease, a record written beside it would vanish
+// with its leader, and a missing record must stay detectable. The store keeps a
+// dense epoch counter. Each leadership transaction increments it by
+// compare-and-swap and writes, in the same transaction, the record of that
+// epoch: a pending promotion, or a "continued on (T, τ)" range. A gap in the
+// epochs is a missing record.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"sort"
+	"strconv"
+
+	"github.com/openweft/weft-ha-postgresql/internal/lineage"
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/client/v3/concurrency"
+)
+
+// Record kinds.
+const (
+	KindPending   = "pending"   // phase 1: (τ, parent T, P), written with the leadership
+	KindBound     = "bound"     // phase 2: (τ, t, parent T, switch point P′); also the seed
+	KindCancelled = "cancelled" // the promotion did not complete
+	KindContinued = "continued" // no promotion: the leader continued on (T, τ), epochs [From, To]
+)
+
+// MaxRecordBytes bounds one decoded record.
+const MaxRecordBytes = 4096
+
+// DefaultRecordAlert is the record count above which the operator alerts: it
+// shows a promotion loop long before the store's quota matters.
+const DefaultRecordAlert = 10000
+
+// Record is one lineage record. A pending, bound or cancelled record covers one
+// epoch (From == To == Token.Epoch); a continued record covers a range.
+type Record struct {
+	Kind   string `json:"kind"`
+	From   uint64 `json:"from"`
+	To     uint64 `json:"to"`
+	Token  string `json:"token,omitempty"`  // τ; empty only on a continued record before the seed
+	TLI    uint32 `json:"tli,omitempty"`    // bound: t; continued: T
+	Parent uint32 `json:"parent,omitempty"` // pending, bound, cancelled: T₀
+	P      uint64 `json:"p,omitempty"`      // pending: the announced end of WAL
+	Switch uint64 `json:"switch,omitempty"` // bound: P′, the switch point of t.history
+}
+
+// Errors of the lineage store.
+var (
+	// ErrLineageConflict is a lost compare-and-swap: re-read and retry.
+	ErrLineageConflict = errors.New("dcs: lineage state changed concurrently")
+	// ErrNotWon means another node holds the election: nothing was written that
+	// stays pending (the pending record is cancelled).
+	ErrNotWon = errors.New("dcs: another node holds the election")
+	// ErrAdoptionBlocked is returned by Adopt: the store cannot prove which
+	// promotion made a timeline, so a human decides.
+	ErrAdoptionBlocked = errors.New("lineage unproven: adoption from the store is blocked")
+	// ErrBadRecord is a record that does not decode or break an invariant.
+	ErrBadRecord = errors.New("dcs: bad lineage record")
+)
+
+// DecodeRecord is strict: unknown fields, trailing data, an unknown kind, an
+// unparsable token or a range that does not fit its kind are ErrBadRecord.
+func DecodeRecord(data []byte) (Record, error) {
+	if len(data) > MaxRecordBytes {
+		return Record{}, fmt.Errorf("%w: %d bytes", ErrBadRecord, len(data))
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var r Record
+	if err := dec.Decode(&r); err != nil {
+		return Record{}, fmt.Errorf("%w: %v", ErrBadRecord, err)
+	}
+	// Anything after the value, a stray closer included, is refused: the next
+	// Decode must report the end of the input and nothing else.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		return Record{}, fmt.Errorf("%w: trailing data", ErrBadRecord)
+	}
+	if err := r.validate(); err != nil {
+		return Record{}, err
+	}
+	return r, nil
+}
+
+func (r Record) validate() error {
+	bad := func(f string, a ...any) error { return fmt.Errorf("%w: %s", ErrBadRecord, fmt.Sprintf(f, a...)) }
+	if r.From == 0 || r.To < r.From {
+		return bad("epochs [%d,%d]", r.From, r.To)
+	}
+	var tok lineage.Token
+	if r.Token != "" {
+		var err error
+		if tok, err = lineage.ParseToken(r.Token); err != nil {
+			return bad("%v", err)
+		}
+	}
+	switch r.Kind {
+	case KindPending, KindBound, KindCancelled:
+		if r.From != r.To || r.Token == "" || tok.Epoch != r.From {
+			return bad("%s record not on its token's epoch", r.Kind)
+		}
+		if r.Parent == 0 {
+			return bad("%s record without a parent", r.Kind)
+		}
+		if r.Kind == KindBound && (r.TLI <= r.Parent || r.Switch == 0) {
+			return bad("bound record: timeline %d, parent %d, switch %d", r.TLI, r.Parent, r.Switch)
+		}
+	case KindContinued:
+		if r.TLI == 0 || r.Parent != 0 || r.P != 0 || r.Switch != 0 {
+			return bad("continued record fields")
+		}
+		if r.Token != "" && tok.Epoch > r.To {
+			return bad("continued record names a token of a later epoch")
+		}
+	default:
+		return bad("kind %q", r.Kind)
+	}
+	return nil
+}
+
+// Snapshot is the lineage state of the store as read.
+type Snapshot struct {
+	Counter     uint64
+	Records     []Record
+	AdoptionOff bool
+}
+
+// Gap reports a hole, an overlap, or a record beyond the counter: the epochs
+// 1..Counter must lie each in exactly one record's range.
+func (s Snapshot) Gap() error {
+	rs := append([]Record(nil), s.Records...)
+	sort.Slice(rs, func(i, j int) bool { return rs[i].From < rs[j].From })
+	next := uint64(1)
+	for _, r := range rs {
+		if r.From != next {
+			return fmt.Errorf("epoch %d is missing or overlapped (record starts at %d)", next, r.From)
+		}
+		next = r.To + 1
+	}
+	if next != s.Counter+1 {
+		return fmt.Errorf("records end at epoch %d, the counter is %d", next-1, s.Counter)
+	}
+	return nil
+}
+
+// Adopt is the adoption from the store for a standby that crashed before
+// adopting: exactly one record, bound or pending, names parent t0 at l (bound:
+// its switch point equals l; pending: l <= its P, as in outcome (a)). None, or
+// more than one, blocks. maxListEpoch is the highest epoch any member's list or
+// record names: above the counter, the store was rolled back. Every block is an
+// ErrAdoptionBlocked with its reason.
+func (s Snapshot) Adopt(t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
+	return s.adopt(0, t0, l, maxListEpoch)
+}
+
+// AdoptTimeline is Adopt for the hole of timeline tli: a bound record must also
+// name that timeline id, so a record of another child of the same parent at the
+// same switch point is not adopted for it.
+func (s Snapshot) AdoptTimeline(tli, t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
+	if tli == 0 {
+		return lineage.Token{}, fmt.Errorf("%w: timeline id 0", ErrAdoptionBlocked)
+	}
+	return s.adopt(tli, t0, l, maxListEpoch)
+}
+
+func (s Snapshot) adopt(tli, t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
+	block := func(f string, a ...any) (lineage.Token, error) {
+		return lineage.Token{}, fmt.Errorf("%w: %s", ErrAdoptionBlocked, fmt.Sprintf(f, a...))
+	}
+	if s.AdoptionOff {
+		return block("the adoption-off marker is set")
+	}
+	if err := s.Gap(); err != nil {
+		return block("%v", err)
+	}
+	if maxListEpoch > s.Counter {
+		return block("a member names epoch %d above the store's counter %d: the store was rolled back", maxListEpoch, s.Counter)
+	}
+	var match []Record
+	for _, r := range s.Records {
+		switch {
+		case r.Kind == KindBound && r.Parent == t0 && r.Switch == l && (tli == 0 || r.TLI == tli):
+			match = append(match, r)
+		case r.Kind == KindPending && r.Parent == t0 && l <= r.P:
+			match = append(match, r)
+		}
+	}
+	if len(match) == 1 {
+		tok, err := lineage.ParseToken(match[0].Token)
+		if err != nil {
+			return block("%v", err)
+		}
+		return tok, nil
+	}
+	return block("%d records name parent %d at %X/%X, exactly one is needed", len(match), t0, uint32(l>>32), uint32(l))
+}
+
+func (d *EtcdDCS) lineagePrefix() string {
+	return path.Join("/weft-ha-postgresql", d.cluster, "lineage")
+}
+func (d *EtcdDCS) counterKey() string { return d.lineagePrefix() + "/counter" }
+func (d *EtcdDCS) offKey() string     { return d.lineagePrefix() + "/adoption-off" }
+func (d *EtcdDCS) recPrefix() string  { return d.lineagePrefix() + "/rec/" }
+func (d *EtcdDCS) recKey(from uint64) string {
+	return d.recPrefix() + fmt.Sprintf("%020d", from)
+}
+
+// Response accessors that cannot panic. A failed call leaves a nil response; the
+// error is what the caller must act on, and these keep a caller that forgot to
+// look at it from dereferencing nil: it sees an empty answer, never a crash, so
+// a test that forces the failure fails by assertion on the error it expects.
+
+// kvsOf is the keys of a Get response (none for a nil response).
+func kvsOf(r *clientv3.GetResponse) []*mvccpb.KeyValue { return (*pb.RangeResponse)(r).GetKvs() }
+
+// txnOK reports whether a transaction response is a committed one.
+func txnOK(r *clientv3.TxnResponse) bool { return (*pb.TxnResponse)(r).GetSucceeded() }
+
+// txnKvs is the keys answered by the i-th operation of a transaction.
+func txnKvs(r *clientv3.TxnResponse, i int) []*mvccpb.KeyValue {
+	for j, op := range (*pb.TxnResponse)(r).GetResponses() {
+		if j == i {
+			return op.GetResponseRange().GetKvs()
+		}
+	}
+	return nil
+}
+
+// txnRevision is the store revision a transaction response carries.
+func txnRevision(r *clientv3.TxnResponse) int64 {
+	return (*pb.TxnResponse)(r).GetHeader().GetRevision()
+}
+
+// electionRevision is the creation revision the election key carries: the one it
+// already had when the node held it before the transaction, the transaction's own
+// revision when the key was just created.
+func electionRevision(r *clientv3.TxnResponse, existing int64) int64 {
+	if existing != 0 {
+		return existing
+	}
+	return txnRevision(r)
+}
+
+// leaseOf is the lease of a session (0 for none).
+func leaseOf(s *concurrency.Session) clientv3.LeaseID {
+	if s == nil {
+		return 0
+	}
+	return s.Lease()
+}
+
+// electionKey is the key of an election ("" for none or before the campaign).
+func electionKey(e *concurrency.Election) string {
+	if e == nil {
+		return ""
+	}
+	return e.Key()
+}
+
+// encodeJSON encodes a fixed structure of strings and integers (a Record, a
+// Member). Encoding such a value cannot fail, so there is no error to return and
+// no unreachable guard to keep; TestEncodeJSONRoundTrips holds that claim.
+func encodeJSON(v any) []byte {
+	var b bytes.Buffer
+	_ = json.NewEncoder(&b).Encode(v)
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
+}
+
+func parseCounter(kvs []byte) (uint64, error) {
+	if len(kvs) == 0 {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(string(kvs), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: counter %q: %v", ErrBadRecord, kvs, err)
+	}
+	if strconv.FormatUint(n, 10) != string(kvs) {
+		return 0, fmt.Errorf("%w: counter %q is not canonical", ErrBadRecord, kvs)
+	}
+	return n, nil
+}
+
+// ReadLineage reads the counter, every record and the adoption-off marker.
+func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
+	if _, _, err := d.connect(ctx); err != nil {
+		return Snapshot{}, err
+	}
+	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix())
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
+	}
+	var s Snapshot
+	for _, kv := range kvsOf(resp) {
+		switch k := string(kv.Key); {
+		case k == d.counterKey():
+			if s.Counter, err = parseCounter(kv.Value); err != nil {
+				return Snapshot{}, err
+			}
+		case k == d.offKey():
+			s.AdoptionOff = true
+		default:
+			r, err := DecodeRecord(kv.Value)
+			if err != nil {
+				return Snapshot{}, fmt.Errorf("%s: %w", k, err)
+			}
+			if k != d.recKey(r.From) {
+				return Snapshot{}, fmt.Errorf("%s: %w: stored under the wrong epoch", k, ErrBadRecord)
+			}
+			s.Records = append(s.Records, r)
+		}
+	}
+	return s, nil
+}
+
+// becomeLeader is the leadership transaction: the election key is created, the
+// counter incremented by compare-and-swap, and rec(epoch) written, all in ONE
+// transaction. build receives the new epoch and the last record and returns the
+// operations that write the epoch's record (a new one, or an extension of the
+// last one's range).
+func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoch uint64, last *Record, lastRev int64) ([]clientv3.Op, []clientv3.Cmp, error)) (uint64, error) {
+	sess, _, err := d.connect(ctx)
+	if err != nil {
+		return 0, err
+	}
+	val := encodeJSON(self)
+	key := fmt.Sprintf("%s/%x", d.electionPrefix(), leaseOf(sess))
+	for range 5 {
+		resp, err := d.client.Txn(ctx).Then(
+			clientv3.OpGet(d.counterKey()),
+			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(1)),
+			clientv3.OpGet(key),
+		).Commit()
+		if err != nil {
+			return 0, fmt.Errorf("read lineage counter: %w", err)
+		}
+		var n uint64
+		// A node that already leads (the upgrade seed continues a leadership it
+		// holds) owns this key under its own session: the transaction then
+		// requires the key to be the one read, instead of absent, and the
+		// election keeps the key's own creation revision.
+		held := txnKvs(resp, 2)
+		keyRev := int64(0)
+		if len(held) == 1 {
+			keyRev = held[0].CreateRevision
+		}
+		cmps := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", keyRev)}
+		if kvs := txnKvs(resp, 0); len(kvs) == 1 {
+			if n, err = parseCounter(kvs[0].Value); err != nil {
+				return 0, err
+			}
+			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(d.counterKey()), "=", kvs[0].ModRevision))
+		} else {
+			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(d.counterKey()), "=", 0))
+		}
+		var last *Record
+		var lastRev int64
+		if kvs := txnKvs(resp, 1); len(kvs) == 1 {
+			r, err := DecodeRecord(kvs[0].Value)
+			if err != nil {
+				return 0, err
+			}
+			if r.To != n {
+				return 0, fmt.Errorf("%w: last record ends at %d, the counter is %d", ErrBadRecord, r.To, n)
+			}
+			last, lastRev = &r, kvs[0].ModRevision
+			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(string(kvs[0].Key)), "=", lastRev))
+		} else if n != 0 {
+			return 0, fmt.Errorf("%w: counter %d with no record", ErrBadRecord, n)
+		} else {
+			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(d.recPrefix()+fmt.Sprintf("%020d", 1)), "=", 0))
+		}
+		epoch := n + 1
+		ops, extra, err := build(epoch, last, lastRev)
+		if err != nil {
+			return 0, err
+		}
+		ops = append(ops,
+			clientv3.OpPut(key, string(val), clientv3.WithLease(leaseOf(sess))),
+			clientv3.OpPut(d.counterKey(), strconv.FormatUint(epoch, 10)))
+		tx, err := d.client.Txn(ctx).If(append(cmps, extra...)...).Then(ops...).Commit()
+		if err != nil {
+			return 0, fmt.Errorf("leadership transaction: %w", err)
+		}
+		if !txnOK(tx) {
+			continue
+		}
+		d.mu.Lock()
+		d.election = concurrency.ResumeElection(sess, d.electionPrefix(), key, electionRevision(tx, keyRev))
+		d.mu.Unlock()
+		// The election is won only if our key is the oldest under the prefix:
+		// the same rule concurrency.Election.Campaign waits for.
+		first, err := d.client.Get(ctx, d.electionPrefix()+"/", clientv3.WithFirstCreate()...)
+		if err != nil {
+			// The transaction committed: the epoch is returned with the error so
+			// a caller that wrote a record in it can cancel it, and the key is
+			// not left behind to be taken for a won election.
+			if _, derr := d.client.Delete(ctx, key); derr != nil {
+				d.log.Error("could not delete the election key after an unreadable rank", "key", key, "err", derr)
+			}
+			d.dropSession(sess)
+			return epoch, fmt.Errorf("check election rank: %w", err)
+		}
+		if fk := kvsOf(first); len(fk) != 1 || string(fk[0].Key) != key {
+			if _, derr := d.client.Delete(ctx, key); derr != nil {
+				d.log.Error("could not delete the election key of a lost election", "key", key, "err", derr)
+			}
+			d.dropSession(sess)
+			return epoch, ErrNotWon
+		}
+		return epoch, nil
+	}
+	return 0, ErrLineageConflict
+}
+
+// dropSession forgets the election of a leadership that was not won and closes
+// its session, which revokes the lease: connect opens a new session for the next
+// attempt, and the old one would otherwise keep its lease alive for good.
+func (d *EtcdDCS) dropSession(sess *concurrency.Session) {
+	d.mu.Lock()
+	d.election = nil
+	if d.session == sess {
+		d.session = nil
+	}
+	d.mu.Unlock()
+	if err := sess.Close(); err != nil {
+		d.log.Warn("closing the session of a lost election failed", "err", err)
+	}
+}
+
+// BeginPromotion is phase 1, store half: in the SAME transaction that makes the
+// member leader for epoch e, it writes the pending record (τ, parent T, P) with
+// τ = (member, e, ν), ν drawn from the operating system's generator. If the
+// election is then found held by another node, the key is deleted and the
+// record cancelled. Nothing is promoted yet.
+func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32, p uint64) (lineage.Token, error) {
+	var tok lineage.Token
+	epoch, err := d.becomeLeader(ctx, self, func(e uint64, _ *Record, _ int64) ([]clientv3.Op, []clientv3.Cmp, error) {
+		var err error
+		if tok, err = lineage.NewToken(self.Name, e); err != nil {
+			return nil, nil, err
+		}
+		b := encodeJSON(Record{Kind: KindPending, From: e, To: e, Token: tok.String(), Parent: parent, P: p})
+		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
+	})
+	if err != nil && epoch != 0 {
+		// The leadership transaction committed, so the pending record exists:
+		// every error after it (a lost election, an unreadable rank) cancels it.
+		if cerr := d.CancelPromotion(ctx, tok); cerr != nil {
+			return lineage.Token{}, errors.Join(err, cerr)
+		}
+		return lineage.Token{}, err
+	}
+	if err != nil {
+		return lineage.Token{}, err
+	}
+	return tok, nil
+}
+
+// Continue is the leadership transaction of a member that does NOT promote: it
+// continues on (T, τ) (τ nil before the seed). When the previous record is a
+// continuation of the same (T, τ), its range [a, b] is extended to [a, e] in the
+// same transaction and no record is added, so a flapping network adds nothing.
+// It returns the epoch of the leadership.
+func (d *EtcdDCS) Continue(ctx context.Context, self Member, t uint32, tok *lineage.Token) (uint64, error) {
+	want := ""
+	if tok != nil {
+		want = tok.String()
+	}
+	return d.becomeLeader(ctx, self, func(e uint64, last *Record, _ int64) ([]clientv3.Op, []clientv3.Cmp, error) {
+		if last != nil && last.Kind == KindContinued && last.TLI == t && last.Token == want {
+			ext := *last
+			ext.To = e
+			return []clientv3.Op{clientv3.OpPut(d.recKey(last.From), string(encodeJSON(ext)))}, nil, nil
+		}
+		b := encodeJSON(Record{Kind: KindContinued, From: e, To: e, TLI: t, Token: want})
+		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
+	})
+}
+
+// transition rewrites the record of tok's epoch from pending to next, by
+// compare-and-swap on its revision. It is idempotent: a record already in the
+// wanted state answers nil. It needs no leadership: binding is retried at every
+// start of the agent, by a member that may not be the leader.
+func (d *EtcdDCS) transition(ctx context.Context, tok lineage.Token, to func(cur Record) Record) error {
+	if _, _, err := d.connect(ctx); err != nil {
+		return err
+	}
+	key := d.recKey(tok.Epoch)
+	resp, err := d.client.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("read lineage record: %w", err)
+	}
+	cur, rev, err := recordAt(resp, tok.Epoch)
+	if err != nil {
+		return err
+	}
+	if cur.Token != tok.String() {
+		return fmt.Errorf("%w: epoch %d holds another token", ErrBadRecord, tok.Epoch)
+	}
+	next := to(cur)
+	if cur == next {
+		return nil
+	}
+	if cur.Kind != KindPending {
+		return fmt.Errorf("%w: record of epoch %d is %s, not pending", ErrLineageConflict, tok.Epoch, cur.Kind)
+	}
+	if err := next.validate(); err != nil {
+		return err
+	}
+	tx, err := d.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).
+		Then(clientv3.OpPut(key, string(encodeJSON(next)))).Commit()
+	if err != nil {
+		return fmt.Errorf("write lineage record: %w", err)
+	}
+	if !txnOK(tx) {
+		return ErrLineageConflict
+	}
+	return nil
+}
+
+// BindPromotion is phase 2 of the binding: (t, P′) is added to the record, with
+// P′ the switch point of the new t.history.
+func (d *EtcdDCS) BindPromotion(ctx context.Context, tok lineage.Token, t uint32, parent uint32, switchPoint uint64) error {
+	return d.transition(ctx, tok, func(Record) Record {
+		return Record{Kind: KindBound, From: tok.Epoch, To: tok.Epoch, Token: tok.String(), TLI: t, Parent: parent, Switch: switchPoint}
+	})
+}
+
+// recordAt decodes the one record a Get on a record key returned, and its
+// revision. It is written as a selection, not as a guarded index: an absent
+// record is an error, never a panic.
+func recordAt(resp *clientv3.GetResponse, epoch uint64) (Record, int64, error) {
+	if kvs := kvsOf(resp); len(kvs) == 1 {
+		r, err := DecodeRecord(kvs[0].Value)
+		return r, kvs[0].ModRevision, err
+	}
+	return Record{}, 0, fmt.Errorf("%w: no record for epoch %d", ErrBadRecord, epoch)
+}
+
+// CancelPromotion cancels a pending record: outcome (b).
+func (d *EtcdDCS) CancelPromotion(ctx context.Context, tok lineage.Token) error {
+	if tok.Epoch == 0 {
+		return nil
+	}
+	return d.transition(ctx, tok, func(cur Record) Record {
+		return Record{Kind: KindCancelled, From: cur.From, To: cur.To, Token: cur.Token, Parent: cur.Parent}
+	})
+}
+
+// Seed is the upgrade seed: the first release with tokens, running as leader on
+// T > 1 with no bound token, writes a bound record (τ, T, the last entry of its
+// T.history) over its own epoch's "continued" record, guarded by its leadership,
+// and clears the adoption-off marker (which blocks "until the next seed"). A
+// continued range [a, e] is split: [a, e-1] stays, e becomes the seed.
+func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32, switchPoint uint64) error {
+	_, elec, err := d.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if electionKey(elec) == "" {
+		return ErrNotLeader
+	}
+	seed := Record{Kind: KindBound, From: tok.Epoch, To: tok.Epoch, Token: tok.String(), TLI: t, Parent: parent, Switch: switchPoint}
+	if err := seed.validate(); err != nil {
+		return err
+	}
+	resp, err := d.client.Get(ctx, d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(1))
+	if err != nil {
+		return fmt.Errorf("read lineage record: %w", err)
+	}
+	cur, rev, err := recordAt(resp, tok.Epoch)
+	if err != nil {
+		return err
+	}
+	if cur.Kind != KindContinued || cur.Token != "" || cur.TLI != t || cur.To != tok.Epoch {
+		return fmt.Errorf("%w: the leader's epoch %d holds %s, not an untokened continuation of timeline %d", ErrLineageConflict, tok.Epoch, cur.Kind, t)
+	}
+	ops := []clientv3.Op{clientv3.OpPut(d.recKey(tok.Epoch), string(encodeJSON(seed))), clientv3.OpDelete(d.offKey())}
+	if cur.From < cur.To {
+		cur.To--
+		ops = append(ops, clientv3.OpPut(d.recKey(cur.From), string(encodeJSON(cur))))
+	}
+	tx, err := d.client.Txn(ctx).If(
+		clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+		clientv3.Compare(clientv3.ModRevision(d.recKey(cur.From)), "=", rev),
+	).Then(ops...).Commit()
+	if err != nil {
+		return fmt.Errorf("write seed: %w", err)
+	}
+	if !txnOK(tx) {
+		return ErrLineageConflict
+	}
+	return nil
+}
+
+// SetAdoptionOff writes the logged marker a human sets after restoring the
+// store or promoting by hand; it blocks adoption until the next seed.
+func (d *EtcdDCS) SetAdoptionOff(ctx context.Context, reason string) error {
+	if _, _, err := d.connect(ctx); err != nil {
+		return err
+	}
+	if _, err := d.client.Put(ctx, d.offKey(), reason); err != nil {
+		return fmt.Errorf("set adoption-off marker: %w", err)
+	}
+	d.log.Warn("ADOPTION OFF marker set: lineage adoption from the store is blocked until the next seed", "reason", reason)
+	return nil
+}
+
+// PublishLineage republishes the leader key with the member's bound list, a
+// copy for live adoption. The key stays on its lease; the write is guarded by
+// the leadership.
+func (d *EtcdDCS) PublishLineage(ctx context.Context, self Member) error {
+	_, elec, err := d.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if electionKey(elec) == "" {
+		return ErrNotLeader
+	}
+	val := encodeJSON(self)
+	tx, err := d.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev())).
+		Then(clientv3.OpPut(elec.Key(), string(val), clientv3.WithIgnoreLease())).Commit()
+	if err != nil {
+		return fmt.Errorf("publish lineage: %w", err)
+	}
+	if !txnOK(tx) {
+		return ErrNotLeader
+	}
+	return nil
+}

@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	lin "github.com/openweft/weft-ha-postgresql/internal/lineage"
 	"github.com/openweft/weft-ha-postgresql/internal/metrics"
 )
 
@@ -69,6 +70,9 @@ type Controller interface {
 	Promote(ctx context.Context) error
 	// Demote reconfigures the instance to follow leaderConnURI as a standby.
 	Demote(ctx context.Context, leaderConnURI string) error
+	// StopStreaming clears primary_conninfo: the node stops streaming from an
+	// upstream whose lineage token differs from its own.
+	StopStreaming(ctx context.Context) error
 	// ConfigureSyncStandbys sets synchronous_standby_names so commits wait for
 	// at least one standby in another DC (RPO 0 on failover). An empty list
 	// makes commits block (strict placeholder) unless async fallback is on.
@@ -89,6 +93,20 @@ type Controller interface {
 	// SyncStandbysSettled reports whether pg_stat_replication agrees with the
 	// list: every connected walsender named in removed has sync_state async.
 	SyncStandbysSettled(ctx context.Context, removed []string) (bool, error)
+
+	// Lineage tokens (bind.go). Lineage reads the node's list; RecordPending is
+	// phase 1 before Promote; BindLineage decides the pending entry from the data
+	// directory; Holes lists the own timelines the list does not cover;
+	// CurrentSwitch gives the current timeline, its parent and switch point;
+	// AdoptToken and AdoptLineage add to the list.
+	Lineage(ctx context.Context) (lin.List, error)
+	RecordPending(ctx context.Context, tok lin.Token, parent uint32, p uint64) error
+	BindLineage(ctx context.Context) (BindResult, error)
+	CommitLineage(ctx context.Context, res BindResult) error
+	Holes(ctx context.Context) ([]Hole, error)
+	CurrentSwitch(ctx context.Context) (t, parent uint32, sw uint64, err error)
+	AdoptToken(ctx context.Context, t uint32, tok lin.Token) error
+	AdoptLineage(ctx context.Context, leader lin.List) (lin.List, error)
 }
 
 // LocalController drives Postgres over pgx. The pool is lazily created on
@@ -110,6 +128,9 @@ type LocalController struct {
 	persistedTLI uint32        // timeline this process last wrote to it
 	seenFacts    *controlFacts // cluster identity and checkpoint last read while announcing lastTLI
 	gateClosed   bool          // last gate state logged, so each transition is logged once
+
+	dataDirPath string                                                 // WithDataDir; "" = ask Postgres
+	stateFn     func(context.Context) (up, recovering bool, err error) // test seam for pgState
 }
 
 // AllowAsyncFallback reports whether WithAllowAsyncFallback was set.
@@ -175,13 +196,17 @@ func (c *LocalController) connect(ctx context.Context) (*pgxpool.Pool, error) {
 		c.promoteGranted(ctx, conn)
 		return nil
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := newPoolFn(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotConnected, err)
 	}
 	c.pool = pool
 	return pool, nil
 }
+
+// newPoolFn is the seam of pool creation: pgxpool refuses a config only when it
+// was not made by ParseConfig, which connect never passes, so a test makes it fail.
+var newPoolFn = pgxpool.NewWithConfig
 
 // Close releases the connection pool. Safe to call multiple times.
 func (c *LocalController) Close() {
@@ -623,7 +648,10 @@ func (c *LocalController) Promote(ctx context.Context) error {
 		return fmt.Errorf("pg_promote: %w", err)
 	}
 	if !ok {
-		return errors.New("pg_promote returned false (timeout or non-standby state)")
+		// False is not a failure: the promotion may still go on (SUPERVISOR.md:2830).
+		// The outcome is read from the data directory by BindLineage.
+		c.log.Warn("pg_promote returned false (timeout or non-standby state): the outcome is decided from the data directory")
+		return nil
 	}
 	c.log.Info("postgres promoted to primary")
 	return nil
@@ -656,6 +684,24 @@ func (c *LocalController) Demote(ctx context.Context, leaderConnURI string) erro
 		return fmt.Errorf("pg_reload_conf: %w", err)
 	}
 	c.log.Info("postgres demoted to replica", "upstream", leaderConnURI)
+	return nil
+}
+
+// StopStreaming clears primary_conninfo and reloads, so the walreceiver stops
+// pulling WAL from an upstream whose lineage forks from the own (SUPERVISOR.md:2819-2843
+// @ 0690cd189709dc39830b268e71a2a889bf9bbcc3: refuse to stream from a different token).
+func (c *LocalController) StopStreaming(ctx context.Context) error {
+	pool, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, "ALTER SYSTEM RESET primary_conninfo"); err != nil {
+		return fmt.Errorf("alter system reset primary_conninfo: %w", err)
+	}
+	if _, err := pool.Exec(ctx, "SELECT pg_reload_conf()"); err != nil {
+		return fmt.Errorf("pg_reload_conf: %w", err)
+	}
+	c.log.Warn("postgres stopped streaming: the upstream lineage forks from the own")
 	return nil
 }
 

@@ -71,6 +71,13 @@ type Config struct {
 	// holds. Setting it true trades RPO 0 for write availability and logs an
 	// ERROR each time the fallback is taken.
 	AllowAsyncFallback bool
+	// DataDir is the local Postgres data directory. It is where the lineage
+	// file (weft.lineage) lives and what the offline bind decision reads
+	// (pg_wal, *.history, postmaster.pid). Empty disables the lineage files.
+	DataDir string
+	// LineageRecordAlert is the store record count above which the leader logs
+	// an alert (0 = the built-in default).
+	LineageRecordAlert int
 }
 
 // hasControl reports whether s contains an ASCII/Unicode control character.
