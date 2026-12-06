@@ -26,9 +26,13 @@ import (
 //     majors (CheckPoint grew a field in 17), so a hand parse would need one table
 //     per major and could read a wrong offset on a major it was not checked against;
 //     pg_controldata is built from the same headers as the server, verifies the CRC
-//     itself, and its two lines are stable. Its CRC failure is only a WARNING on
-//     stderr with exit 0, so any stderr output, a non-zero exit, a missing binary or
-//     a missing or repeated line is "cannot read": not fresh plus an alert.
+//     itself, and its lines are stable. The layout is therefore pg_controldata's,
+//     not parsed here, and its "pg_control version number" must be the major's
+//     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is tried
+//     until one fits). Its CRC failure is only a WARNING on stderr with exit 0:
+//     that is retried a bounded number of times (a torn read), then refused. A
+//     non-zero exit, a missing binary or a missing or repeated line is "cannot
+//     read": not fresh plus an alert.
 //
 // When a server IS running its server_version_num must agree with PG_VERSION; a
 // disagreement is refused.
@@ -126,19 +130,85 @@ func parseControlData(out []byte) (seg, blk uint64, err error) {
 	return seg, blk, nil
 }
 
-// readControlGeometry takes wal_segment_size and wal_block_size from pg_control.
-func readControlGeometry(ctx context.Context, dd string) (seg, blk uint64, err error) {
-	stdout, stderr, err := runControlData(ctx, dd)
-	if err != nil {
-		return 0, 0, fmt.Errorf("%w: %w", errControlData, err)
+// controlVersion maps a verified major to its PG_CONTROL_VERSION (1300 on 16,
+// 1700 on 17: the ControlFileData layout moves between them). The layout is the
+// one pg_controldata of that major prints, so the version it reports must be the
+// major's; a mismatch (a pg_controldata of another major, or a pg_control of
+// another major than PG_VERSION says) is refused, never re-read under another
+// layout.
+var controlVersion = map[uint64]uint64{16: 1300, 17: 1700}
+
+// errControlVersion marks a pg_control_version that is not the major's.
+var errControlVersion = errors.New("pg_control version number does not match PG_VERSION")
+
+// Torn reads: a pg_control written while pg_controldata reads it fails its CRC,
+// which pg_controldata reports as a WARNING on stderr with exit 0. As
+// get_controlfile does, the read is retried a bounded number of times, and only
+// then refused; a transient torn read must not raise a false alert.
+const (
+	controlReadAttempts = 5
+	controlReadPause    = 20 * time.Millisecond
+)
+
+// parseControlVersion reads "pg_control version number", which must appear once.
+func parseControlVersion(out []byte) (uint64, error) {
+	n := 0
+	var ver uint64
+	for _, line := range strings.Split(string(out), "\n") {
+		label, val, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(label) != "pg_control version number" {
+			continue
+		}
+		n++
+		v, err := strconv.ParseUint(strings.TrimSpace(val), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %q: %w", errControlData, line, err)
+		}
+		ver = v
 	}
-	if len(stdout) > controlDataMaxBytes || len(stderr) > controlDataMaxBytes {
-		return 0, 0, fmt.Errorf("%w: output larger than %d bytes", errControlData, controlDataMaxBytes)
+	if n != 1 {
+		return 0, fmt.Errorf("%w: version lines %d", errControlData, n)
 	}
-	if len(bytes.TrimSpace(stderr)) != 0 { // a bad CRC is a warning with exit 0
-		return 0, 0, fmt.Errorf("%w: stderr: %q", errControlData, bytes.TrimSpace(stderr))
+	return ver, nil
+}
+
+// readControlGeometry takes wal_segment_size and wal_block_size from pg_control
+// of the given major, checking pg_control's version number against it.
+func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk uint64, err error) {
+	want, ok := controlVersion[major]
+	if !ok {
+		return 0, 0, fmt.Errorf("PG_VERSION %d: %w", major, errWalMajor)
 	}
-	return parseControlData(stdout)
+	var last error
+	for i := 0; i < controlReadAttempts; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, 0, fmt.Errorf("%w: %w", errControlData, ctx.Err())
+			case <-time.After(controlReadPause):
+			}
+		}
+		stdout, stderr, err := runControlData(ctx, dd)
+		if err != nil {
+			return 0, 0, fmt.Errorf("%w: %w", errControlData, err)
+		}
+		if len(stdout) > controlDataMaxBytes || len(stderr) > controlDataMaxBytes {
+			return 0, 0, fmt.Errorf("%w: output larger than %d bytes", errControlData, controlDataMaxBytes)
+		}
+		if w := bytes.TrimSpace(stderr); len(w) != 0 { // a bad CRC (torn read) is a warning with exit 0
+			last = fmt.Errorf("%w: stderr: %q", errControlData, w)
+			continue
+		}
+		ver, err := parseControlVersion(stdout)
+		if err != nil {
+			return 0, 0, err
+		}
+		if ver != want {
+			return 0, 0, fmt.Errorf("pg_control version %d, PG_VERSION %d wants %d: %w", ver, major, want, errControlVersion)
+		}
+		return parseControlData(stdout)
+	}
+	return 0, 0, fmt.Errorf("after %d reads: %w", controlReadAttempts, last)
 }
 
 // readWalGeometry resolves the geometry and the page magic of the data directory
@@ -153,7 +223,7 @@ func readWalGeometry(ctx context.Context, pool rowQuerier, dd string) (walGeom, 
 	if !ok {
 		return walGeom{}, fmt.Errorf("PG_VERSION %d: %w", major, errWalMajor)
 	}
-	seg, blk, err := readControlGeometry(ctx, dd)
+	seg, blk, err := readControlGeometry(ctx, dd, major)
 	if err != nil {
 		return walGeom{}, err
 	}

@@ -204,7 +204,11 @@ so a hostile member name cannot alter the list.
   (segment size, block size) from `pg_controldata`, both read offline: nothing
   needs a running server. `pg_controldata` is the source because pg_control is
   the file the server itself trusts for the geometry, and it is readable while
-  the server is down. When a live server answers, its major must agree with
+  the server is down. Its layout moves between majors, so `pg_controldata` (not
+  a hand parse) reads it, and the `pg_control version number` it reports must be
+  the major's (1300 for 16, 1700 for 17), else the member is not fresh with an
+  ERROR; a CRC warning (a torn read) is retried a bounded number of times first.
+  When a live server answers, its major must agree with
   `PG_VERSION`. The magic is 0xD113 for 16 and 0xD116 for 17, and a page
   carrying the other major's magic is not a page. An unknown or unreadable
   major, or unreadable geometry, is "cannot read": the member is not fresh, an

@@ -13,8 +13,21 @@ import (
 )
 
 // controlOut is the part of pg_controldata's output the geometry reads.
-func controlOut(seg, blk uint64) []byte {
-	return []byte(fmt.Sprintf("pg_control version number:            1700\nDatabase block size:                  8192\nBlocks per segment of large relation: 131072\nWAL block size:                       %d\nBytes per WAL segment:                %d\nMaximum length of identifiers:        64\n", blk, seg))
+func controlOut(seg, blk uint64) []byte { return controlOutV(1700, seg, blk) }
+
+// controlOutV is controlOut for a given pg_control version number (1300 is
+// PostgreSQL 16, 1700 is 17). These are built to pg_controldata's printed
+// format, not taken from a real file (the pgintegration lane reads a real one).
+func controlOutV(ver, seg, blk uint64) []byte {
+	return []byte(fmt.Sprintf("pg_control version number:            %d\nDatabase block size:                  8192\nBlocks per segment of large relation: 131072\nWAL block size:                       %d\nBytes per WAL segment:                %d\nMaximum length of identifiers:        64\n", ver, blk, seg))
+}
+
+// controlVersionOf is the pg_control version a PG_VERSION major goes with.
+func controlVersionOf(major string) uint64 {
+	if strings.TrimSpace(major) == "16" {
+		return 1300
+	}
+	return 1700
 }
 
 // stubControlData replaces the pg_controldata run for the test.
@@ -36,7 +49,7 @@ func useGeometry(t *testing.T, dd, major string, seg, blk uint64) {
 		if got != dd {
 			return nil, nil, fmt.Errorf("pg_controldata run on %q, want %q", got, dd)
 		}
-		return controlOut(seg, blk), nil, nil
+		return controlOutV(controlVersionOf(major), seg, blk), nil, nil
 	})
 }
 
@@ -80,7 +93,7 @@ func TestReadWalGeometry_OfflineMajorAndGeometry(t *testing.T) {
 		{"major 0", "0\n", down, 0, errWalMajor},
 	} {
 		dd := t.TempDir()
-		useGeometry(t, dd, "17", 16<<20, 8192)
+		useGeometry(t, dd, strings.TrimSpace(tc.major), 16<<20, 8192)
 		if tc.major == "" {
 			if err := os.Remove(filepath.Join(dd, "PG_VERSION")); err != nil {
 				t.Fatal(err)
