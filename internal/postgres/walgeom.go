@@ -216,6 +216,9 @@ const (
 	controlReadPause    = 10 * time.Millisecond
 )
 
+// crcWarning is the head of pg_controldata's CRC warning (run with LC_ALL=C).
+const crcWarning = "Calculated CRC checksum does not match"
+
 // parseControlVersion reads "pg_control version number", which must appear once.
 func parseControlVersion(out []byte) (uint64, error) {
 	n := 0
@@ -289,7 +292,13 @@ func readControlGeometry(ctx context.Context, dd string, major uint64) (seg, blk
 				return 0, 0, fmt.Errorf("pg_control version %d, PG_VERSION %d wants %d: %w", ver, major, want, errControlVersion)
 			}
 		}
-		if w := bytes.TrimSpace(stderr); len(w) != 0 { // a bad CRC (torn read) is a warning with exit 0
+		w := bytes.TrimSpace(stderr)
+		if len(w) == 0 && bytes.Contains(stdout, []byte(crcWarning)) {
+			// Measured on the PG16 CI lane (pgintegration, real pg_controldata 16): the
+			// CRC warning is on STDOUT there, with exit 0 and an empty stderr.
+			w = []byte(crcWarning)
+		}
+		if len(w) != 0 { // a bad CRC (torn read) is a warning with exit 0
 			last = fmt.Errorf("%w: stderr: %q", errControlData, w)
 			if prev != nil && bytes.Equal(prev, stdout) && bytes.Equal(prevErr, w) {
 				return 0, 0, fmt.Errorf("the same bad read twice in a row (stable corruption): %w", last)

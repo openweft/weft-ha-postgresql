@@ -152,6 +152,7 @@ func TestReadWalGeometry_PGControlRefusals(t *testing.T) {
 	}{
 		{"binary missing or failing", nil, nil, errors.New("exec: not found")},
 		{"CRC warning on stderr with exit 0", controlOut(16<<20, 8192), []byte("WARNING: Calculated CRC checksum does not match value stored in file.\n"), nil},
+		{"CRC warning on stdout with exit 0 (PG16)", append([]byte("WARNING: Calculated CRC checksum does not match value stored in file.\n"), controlOut(16<<20, 8192)...), nil, nil},
 		{"no output", nil, nil, nil},
 		{"no segment line", []byte("WAL block size:  8192\n"), nil, nil},
 		{"no block line", []byte("Bytes per WAL segment:  16777216\n"), nil, nil},
