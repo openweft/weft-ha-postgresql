@@ -104,6 +104,11 @@ func (c *LocalController) pgState(ctx context.Context, dd string) (up, recoverin
 	return false, false, nil
 }
 
+// killFn is the liveness probe of postmasterAlive (signal 0: nothing is
+// delivered, only the existence of the process and the right to signal it are
+// checked); a seam so a test can make the probe fail in any way.
+var killFn = syscall.Kill
+
 // postmasterAlive reads <dd>/postmaster.pid: absent means down, a dead pid means
 // down, anything unreadable is an error.
 func postmasterAlive(dd string) (bool, error) {
@@ -119,12 +124,8 @@ func postmasterAlive(dd string) (bool, error) {
 	if err != nil || pid <= 0 {
 		return false, fmt.Errorf("postmaster.pid first line %q is not a pid", first)
 	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false, err
-	}
-	if err := p.Signal(syscall.Signal(0)); err != nil {
-		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
+	if err := killFn(pid, 0); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
 			return false, nil
 		}
 		if errors.Is(err, syscall.EPERM) {
@@ -335,16 +336,29 @@ func walTLI(name, suffix string, hexLen int) (uint32, bool) {
 	if len(core) != hexLen {
 		return 0, false
 	}
-	for _, r := range core {
-		if !(r >= '0' && r <= '9' || r >= 'A' && r <= 'F') {
+	var v uint32
+	for i, r := range core {
+		d, ok := upperHexDigit(r)
+		if !ok {
 			return 0, false
 		}
+		if i < 8 {
+			v = v<<4 | d
+		}
 	}
-	v, err := strconv.ParseUint(core[:8], 16, 32)
-	if err != nil {
-		return 0, false
+	return v, true
+}
+
+// upperHexDigit is the value of r when it is 0-9 or A-F: Postgres writes WAL
+// names in upper case only.
+func upperHexDigit(r rune) (uint32, bool) {
+	switch {
+	case r >= '0' && r <= '9':
+		return uint32(r - '0'), true
+	case r >= 'A' && r <= 'F':
+		return uint32(r-'A') + 10, true
 	}
-	return uint32(v), true
+	return 0, false
 }
 
 // quarantine moves files of <dd>/pg_wal to a directory beside the data

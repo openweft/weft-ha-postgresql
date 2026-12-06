@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	lin "github.com/openweft/weft-ha-postgresql/internal/lineage"
@@ -112,8 +113,15 @@ func TestNoDataDirectory_EveryEntryPointRefuses(t *testing.T) {
 	wantErr(t, "Lineage", err)
 	_, err = c.BindLineage(ctx)
 	wantErr(t, "BindLineage", err)
-	wantErr(t, "CommitLineage bound", c.CommitLineage(ctx, BindResult{Kind: BindBound, Token: tok, TLI: 2}))
-	wantErr(t, "CommitLineage cancelled", c.CommitLineage(ctx, BindResult{Kind: BindCancelled, Token: tok}))
+	// The refusal is the data directory's own, not the "pending entry changed"
+	// verdict an empty path would reach.
+	for _, k := range []BindKind{BindBound, BindCancelled} {
+		err := c.CommitLineage(ctx, BindResult{Kind: k, Token: tok, TLI: 2})
+		wantErr(t, "CommitLineage", err)
+		if errors.Is(err, ErrLineageUncertain) {
+			t.Errorf("CommitLineage kind %v: err = %v; want the data directory error", k, err)
+		}
+	}
 	_, err = c.Holes(ctx)
 	wantErr(t, "Holes", err)
 	_, _, _, err = c.CurrentSwitch(ctx)
@@ -122,7 +130,10 @@ func TestNoDataDirectory_EveryEntryPointRefuses(t *testing.T) {
 	_, err = c.AdoptLineage(ctx, nil)
 	wantErr(t, "AdoptLineage", err)
 	wantErr(t, "RecordPending", c.RecordPending(ctx, tok, 1, 1))
-	wantErr(t, "StopStreaming", c.StopStreaming(ctx))
+	// The connection failure itself, not the statement that would follow it.
+	if err := c.StopStreaming(ctx); err == nil || !strings.Contains(err.Error(), "parse postgres uri") {
+		t.Errorf("StopStreaming: err = %v; want the connection error", err)
+	}
 }
 
 func TestDataDirectory_AskedOfTheServerWhenNotNamed(t *testing.T) {
@@ -222,6 +233,48 @@ func TestPostmasterAlive(t *testing.T) {
 			t.Errorf("%s: postmasterAlive = %v, %v; want alive=%v, fail=%v", tc.name, alive, err, tc.alive, tc.fail)
 		}
 	}
+
+	// An unreadable file is reported as the read error itself, not as a pid
+	// that could not be parsed.
+	dd := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dd, "postmaster.pid"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var pe *os.PathError
+	if _, err := postmasterAlive(dd); !errors.As(err, &pe) {
+		t.Errorf("unreadable postmaster.pid: err = %v; want the read error", err)
+	}
+
+	// Every answer of the probe, through the seam.
+	dd = t.TempDir()
+	if err := os.WriteFile(filepath.Join(dd, "postmaster.pid"), []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := killFn
+	defer func() { killFn = saved }()
+	boom := errors.New("probe broke")
+	for _, tc := range []struct {
+		name  string
+		probe error
+		alive bool
+		err   error
+	}{
+		{"delivered", nil, true, nil},
+		{"no such process", syscall.ESRCH, false, nil},
+		{"not ours to signal", syscall.EPERM, true, nil},
+		{"anything else", boom, false, boom},
+	} {
+		killFn = func(pid int, sig syscall.Signal) error {
+			if pid != 4242 || sig != 0 {
+				t.Errorf("%s: probed pid %d with signal %d; want 4242 and 0", tc.name, pid, sig)
+			}
+			return tc.probe
+		}
+		alive, err := postmasterAlive(dd)
+		if alive != tc.alive || !errors.Is(err, tc.err) {
+			t.Errorf("%s: postmasterAlive = %v, %v; want %v, %v", tc.name, alive, err, tc.alive, tc.err)
+		}
+	}
 }
 
 func TestWalTLI(t *testing.T) {
@@ -316,8 +369,8 @@ func TestQuarantine(t *testing.T) {
 	if err := os.WriteFile(dd+".weft-quarantine", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := quarantine(dd, []string{seg2}, warn); err == nil {
-		t.Error("quarantine into a file succeeded")
+	if err := quarantine(dd, []string{seg2}, warn); err == nil || !strings.HasPrefix(err.Error(), "quarantine: ") {
+		t.Errorf("quarantine into a file: err = %v; want the directory creation error", err)
 	}
 	if _, err := os.Stat(filepath.Join(dd, "pg_wal", seg2)); err != nil {
 		t.Errorf("the segment moved although the destination failed: %v", err)
@@ -622,6 +675,30 @@ func TestCommitLineage(t *testing.T) {
 	}
 	if _, ok := listOf(t, dd).Pending(); !ok {
 		t.Error("the pending entry was dropped although standby.signal failed")
+	}
+
+	// standby.signal failing alone, the list being writable: the failure is its
+	// own, and the pending entry stays.
+	c, dd, tok = bindNode(t, false, false, nil)
+	savedSync := syncFileFn
+	syncBoom := errors.New("sync broke")
+	syncFileFn = func(f *os.File) error { return syncBoom }
+	err := c.CommitLineage(ctx, BindResult{Kind: BindCancelled, Token: tok})
+	syncFileFn = savedSync
+	if !errors.Is(err, syncBoom) {
+		t.Errorf("standby.signal sync failure: err = %v; want %v", err, syncBoom)
+	}
+	if _, ok := listOf(t, dd).Pending(); !ok {
+		t.Error("the pending entry was dropped although standby.signal failed to sync")
+	}
+
+	// A damaged list is the Load error, not an absent pending entry.
+	c, dd, tok = bindNode(t, false, false, nil)
+	if err := os.WriteFile(lin.Path(dd), []byte("not a lineage list\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CommitLineage(ctx, BindResult{Kind: BindBound, Token: tok, TLI: 2}); err == nil || errors.Is(err, ErrLineageUncertain) {
+		t.Errorf("damaged list: err = %v; want the load error", err)
 	}
 
 	// Cancelling where the list cannot be saved (standby.signal already there).
