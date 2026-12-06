@@ -125,7 +125,7 @@ func TestTimeline_CachedValueDroppedOnRestoreUnderRunningAgent(t *testing.T) {
 		{"checkpoint went back: dropped", ctlAnswer(ctlSysID, 50, 2, 2, 2), 0},
 	} {
 		c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), tc.ctl,
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(),
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(),
 			WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 		c.lastTLI = 5
 		c.seenFacts = &controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2}

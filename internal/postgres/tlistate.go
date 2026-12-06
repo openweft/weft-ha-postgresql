@@ -159,6 +159,21 @@ type historyEntry struct {
 	Switch uint64 // where the child left it
 }
 
+// parseLSN reads "H/L", each half hex, padded or not, each within 32 bits. A
+// half with a non-hex character, an empty half or a value over 32 bits is refused.
+func parseLSN(s string) (uint64, error) {
+	h, l, _ := strings.Cut(s, "/") // a missing half is "", which ParseUint refuses
+	hi, err := strconv.ParseUint(h, 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid LSN %q: %w", s, err)
+	}
+	lo, err := strconv.ParseUint(l, 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid LSN %q: %w", s, err)
+	}
+	return hi<<32 | lo, nil
+}
+
 // historyMaxBytes bounds what is read of a history file: one short line per
 // ancestor.
 const historyMaxBytes = 1 << 20
@@ -177,11 +192,14 @@ func parseHistory(data []byte, child uint32) ([]historyEntry, error) {
 		if line == "" || line[0] == '#' {
 			continue
 		}
-		var tli, hi, lo uint32
-		// Scanf's "\t" matches any run of white space, as sscanf's does.
-		if n, _ := fmt.Sscanf(line, "%d\t%x/%x", &tli, &hi, &lo); n != 3 {
+		// Two empty tokens are appended: a short line then fails the parses below.
+		fields := append(strings.Fields(line), "", "")
+		t64, terr := strconv.ParseUint(fields[0], 10, 32)
+		sw, lerr := parseLSN(fields[1])
+		if terr != nil || lerr != nil {
 			return nil, fmt.Errorf("syntax error in history file: %q", line)
 		}
+		tli, hi, lo := uint32(t64), uint32(sw>>32), uint32(sw)
 		if len(out) > 0 && tli <= last {
 			return nil, fmt.Errorf("invalid data in history file: timeline IDs must be in increasing sequence (%q)", line)
 		}
@@ -509,15 +527,19 @@ func (c *LocalController) recoverTimeline(ctx context.Context, pool rowQuerier) 
 	c.mu.Unlock()
 	tli, reason, refusal := c.recordedTimeline(ctx, pool, facts, cached)
 	if refusal == nil {
+		// The view only refuses, and only an accepted value is put to it.
+		if err := c.crossCheckReplayed(ctx, pool, tli); err != nil {
+			reason := "replayed-sibling"
+			if errors.Is(err, errCrossCheckUnread) {
+				reason = "replayed-unreadable"
+			}
+			c.noteRefusal(reason, err)
+			return 0, nil
+		}
 		return tli, nil
 	}
+	// No second source announces a value: R never stands in for a lost record.
 	c.noteRefusal(reason, refusal)
-	// Second exact source, used ONLY because the recorded value is absent or
-	// refused. Nothing derived from pg_control or pg_wal can stand in for it.
-	if exact, ok := c.replayedTimeline(ctx, pool, facts); ok {
-		c.persistTimeline(ctx, pool, exact)
-		return exact, nil
-	}
 	return 0, nil
 }
 
@@ -563,22 +585,151 @@ func (c *LocalController) recordedTimeline(ctx context.Context, pool rowQuerier,
 
 // replayedTimeline reads pg_stat_recovery.last_replayed_tli, the timeline of the
 // last record the startup process replayed, where the server has the view
-// (to_regclass answers NULL where it does not: it is in PostgreSQL 20devel, not
-// in 17). It is exact, but still checked against the lower bounds. ok is false
-// when the view is absent, empty, unreadable or contradicted.
-func (c *LocalController) replayedTimeline(ctx context.Context, pool rowQuerier, facts controlFacts) (uint32, bool) {
+// (to_regclass answers NULL where it does not: the view exists on 19, not on 16
+// or 17). It is used only to refuse (crossCheckReplayed). ok is false, with a nil
+// error, only when the view is absent or has no row or a NULL (or zero) value:
+// the only "no cross-check" answers. A query or parse failure is an error, never
+// an empty answer (spec W1d: a failed read is not an empty result).
+func (c *LocalController) replayedTimeline(ctx context.Context, pool rowQuerier) (uint32, bool, error) {
 	var ans string
-	if err := pool.QueryRow(ctx, `SELECT COALESCE(to_regclass('pg_catalog.pg_stat_recovery')::text, '')`).Scan(&ans); err != nil || ans == "" {
-		return 0, false
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(to_regclass('pg_catalog.pg_stat_recovery')::text, '')`).Scan(&ans); err != nil {
+		return 0, false, fmt.Errorf("probe pg_stat_recovery: %w", err)
+	}
+	if ans == "" {
+		return 0, false, nil
 	}
 	var row string
-	scanErr := pool.QueryRow(ctx, `SELECT COALESCE((SELECT last_replayed_tli::text FROM pg_catalog.pg_stat_recovery), '')`).Scan(&row)
-	v, parseErr := strconv.ParseUint(row, 10, 32)
-	if scanErr != nil || parseErr != nil || facts.lowerBound(uint32(v)) != nil {
-		return 0, false
+	if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT last_replayed_tli::text FROM pg_catalog.pg_stat_recovery LIMIT 1), '')`).Scan(&row); err != nil {
+		return 0, false, fmt.Errorf("read pg_stat_recovery.last_replayed_tli: %w", err)
 	}
-	c.log.Info("announcing the timeline from pg_stat_recovery.last_replayed_tli: the persisted one is absent or refused", "timeline", v)
-	return uint32(v), true
+	if row == "" {
+		return 0, false, nil
+	}
+	v, err := strconv.ParseUint(row, 10, 32)
+	if err != nil {
+		return 0, false, fmt.Errorf("pg_stat_recovery.last_replayed_tli %q: %w", row, err)
+	}
+	if v == 0 {
+		return 0, false, nil
+	}
+	return uint32(v), true, nil
+}
+
+// listHistories lists the timelines that have a .history file in pg_wal. It is
+// a variable so a test can script the two listings of the race below.
+var listHistories = func(ctx context.Context, pool rowQuerier) ([]uint32, error) {
+	var row string
+	err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(substr(name, 1, 8), ' '), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{8}[.]history$'`).Scan(&row)
+	if err != nil {
+		return nil, fmt.Errorf("list pg_wal histories: %w", err)
+	}
+	var out []uint32
+	for _, f := range strings.Fields(row) {
+		v, perr := strconv.ParseUint(f, 16, 32)
+		if perr != nil {
+			return nil, fmt.Errorf("history file name %q: %w", f, perr)
+		}
+		out = append(out, uint32(v))
+	}
+	return out, nil
+}
+
+// highestAbove is h*: the highest history timeline above t, else t.
+func highestAbove(hs []uint32, t uint32) uint32 {
+	h := t
+	for _, v := range hs {
+		if v > h {
+			h = v
+		}
+	}
+	return h
+}
+
+// errCrossCheckUnread marks a cross-check that could not read what it needs
+// once R was known: a refusal, not a skip.
+var errCrossCheckUnread = errors.New("replayed-timeline cross-check unreadable")
+
+// crossCheckReplayed is the refuse-only use of pg_stat_recovery.last_replayed_tli
+// (R). T is the accepted recorded timeline; h* is the highest history above T in
+// pg_wal, else T; the lineage is the parents named in h*'s history plus h*. R is
+// read BEFORE pg_wal is listed; if it is then outside the lineage and above h*,
+// the listing is redone once, since the startup process may have switched after
+// the first listing. Only an R still outside refuses. R is never announced and
+// never persisted. Only an absent view, no row or a NULL R means no cross-check.
+// Once R is read, any failure to list pg_wal, to read or to parse a history is an
+// error: the member is not fresh (spec W1d, a failed read is never taken for an
+// empty result), and the caller counts and logs the refusal. It runs only where
+// the record is the answer, the no-receiver recovery path: a streaming receiver
+// announces its own received_tli, which is exact, so the view has nothing to add.
+func (c *LocalController) crossCheckReplayed(ctx context.Context, pool rowQuerier, t uint32) error {
+	r, ok, err := c.replayedTimeline(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("%w: last_replayed_tli, timeline %d: %w", errCrossCheckUnread, t, err)
+	}
+	if !ok {
+		return nil
+	}
+	unread := func(what string, h uint32, err error) error {
+		return fmt.Errorf("%w (last_replayed_tli %d, timeline %d, recorded %d): %s: %w", errCrossCheckUnread, r, h, t, what, err)
+	}
+	hs, err := listHistories(ctx, pool)
+	if err != nil {
+		return unread("pg_wal cannot be listed", t, err)
+	}
+	h := highestAbove(hs, t)
+	in, err := c.inLineage(ctx, pool, h, r)
+	if err != nil {
+		return unread("history unreadable", h, err)
+	}
+	if in {
+		return nil
+	}
+	if r > h {
+		hs, err = listHistories(ctx, pool)
+		if err != nil {
+			return unread("pg_wal cannot be listed the second time", h, err)
+		}
+		h = highestAbove(hs, t)
+		in, err = c.inLineage(ctx, pool, h, r)
+		if err != nil {
+			return unread("history unreadable the second time", h, err)
+		}
+		if in {
+			return nil
+		}
+	}
+	return fmt.Errorf("pg_stat_recovery.last_replayed_tli is %d, outside the lineage of timeline %d (recorded %d): the member replayed a sibling timeline", r, h, t)
+}
+
+// inLineage reports whether r is h or a parent named in h's history file.
+func (c *LocalController) inLineage(ctx context.Context, pool rowQuerier, h, r uint32) (bool, error) {
+	if r == h {
+		return true, nil
+	}
+	if h == 1 {
+		return false, nil
+	}
+	dd, err := dataDir(ctx, pool)
+	if err != nil {
+		return false, err
+	}
+	data, err := os.ReadFile(filepath.Join(dd, "pg_wal", fmt.Sprintf("%08X.history", h)))
+	if err != nil {
+		return false, err
+	}
+	if len(data) > historyMaxBytes {
+		return false, fmt.Errorf("history of timeline %d is larger than %d bytes", h, historyMaxBytes)
+	}
+	entries, err := parseHistory(data, h)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.TLI == r {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // noteRefusal counts a refusal of the recorded timeline and logs it, with its

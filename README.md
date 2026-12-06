@@ -159,11 +159,11 @@ so a hostile member name cannot alter the list.
   before it is announced) every period. With no receiver (a full-cluster cold
   start) the exact sources are, in order: the timeline this agent persisted in
   `<data_directory>.weft-timeline.json` (Go option `WithTimelineFile` overrides
-  the path; written atomically and fsynced), then
-  `pg_stat_recovery.last_replayed_tli` where the server has that view (absent
-  in PostgreSQL 17, so that source is covered by mock tests only and the
-  release that introduces it is unverified), then an operator override
-  (`weft-ha-postgresql timeline-override`, logged). The file is bound to
+  the path; written atomically and fsynced), then an operator override
+  (`weft-ha-postgresql timeline-override`, logged). PostgreSQL 19's
+  `pg_stat_recovery.last_replayed_tli` is never an announcing source: it only
+  refuses a recorded timeline whose lineage it falls outside of (verified on
+  the PG19 CI lane). Verified majors: 16, 17, 19. The file is bound to
   `pg_control`'s `system_identifier` and checkpoint location and is refused if
   the cluster differs, the checkpoint went back, or the value is below the
   checkpoint timeline, `min_recovery_end_timeline` or the highest timeline
@@ -295,7 +295,9 @@ so a hostile member name cannot alter the list.
 - **Limits, by design.** Losing the primary plus any sync member blocks
   automatic failover until that member returns (Patroni `replication_modes.rst`
   line 109). Same-DC standbys are never candidates. A lone primary that lost its
-  lease while `members` is non-empty cannot re-promote itself.
+  lease while `members` is non-empty cannot re-promote itself. `pg_control` is
+  read through `pg_controldata` of the matching major; weft parses no
+  `pg_control` bytes.
 - **What RPO 0 covers.** Only transactions that commit at `synchronous_commit`
   `on` or `remote_apply`. The leader sets the server-wide value to `on` next to
   `synchronous_standby_names` and, before it records a position or shrinks the

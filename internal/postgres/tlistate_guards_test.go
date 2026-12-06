@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -227,11 +228,48 @@ func TestTimeline_NeverAnnouncesALowerTimelineThanItsOwn(t *testing.T) {
 	}
 }
 
-// pg_stat_recovery.last_replayed_tli is the second exact source: used only when
-// the recorded value is absent or refused, checked against the lower bounds, and
-// recorded for the next start. Where the server lacks the view (17) it is not
-// used and the member stays not fresh.
-func TestTimeline_ReplayedTimelineIsTheSecondSource(t *testing.T) {
+// pg_stat_recovery.last_replayed_tli (R) only REFUSES: it is never announced and
+// never persisted. A member whose record is absent or refused stays not fresh
+// even when the view answers (B-F4).
+func TestTimeline_ReplayedTimelineNeverAnnounces(t *testing.T) {
+	view := func(v string) []mockQuery {
+		return []mockQuery{
+			{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"},
+			{match: "last_replayed_tli", colName: "t", colOID: 25, value: v},
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		file func(p string)
+	}{
+		{"file absent, view answers 3", nil},
+		{"file refused, view answers 3", func(p string) { _ = writeTLIFile(p, rec("1", 90, 9)) }},
+	} {
+		p := filepath.Join(t.TempDir(), "tli.json")
+		if tc.file != nil {
+			tc.file(p)
+		}
+		qs := append([]mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 2, 0, 0), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}}, view("3")...)
+		c := NewLocalController(startMockPostgres(t, qs), slogDiscard(), WithTimelineFile(p))
+		got, err := c.Timeline(newCtx(t))
+		c.Close()
+		if err != nil || got != 0 {
+			t.Errorf("%s: timeline = %d, %v; want 0 (the view never announces)", tc.name, got, err)
+		}
+		if tc.file == nil {
+			if _, err := readTLIFile(p); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: the view's value was persisted: %v", tc.name, err)
+			}
+		}
+	}
+}
+
+// crossCheckReplayed: the lineage of h*, the race between the view read and the
+// pg_wal listing, and every "no cross-check" case.
+func TestCrossCheckReplayed(t *testing.T) {
+	const hist3 = "1\t0/100\tno reason\n2\t0/200\tno reason\n" // lineage of 3: 1, 2, 3
+	const hist3sib = "1\t0/100\tno reason\n"                   // lineage of 3: 1, 3 (2 is a sibling)
+	const hist2 = "1\t0/100\tno reason\n"                      // lineage of 2: 1, 2
 	view := func(v string) []mockQuery {
 		return []mockQuery{
 			{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"},
@@ -240,39 +278,169 @@ func TestTimeline_ReplayedTimelineIsTheSecondSource(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name  string
-		ctl   mockQuery
-		extra []mockQuery
-		file  func(p string)
-		want  uint32
+		t     uint32
+		view  []mockQuery
+		lists [][]uint32 // successive listings; the last repeats
+		files map[uint32]string
+		want  bool // refused
+		// failList is the 1-based listing that errors; noDD makes data_directory
+		// fail while a relative pg_wal holds the files, so an ignored error would
+		// read them.
+		failList int
+		noDD     bool
 	}{
-		{"file absent, view answers 3", ctlAnswer(ctlSysID, 100, 2, 0, 0), view("3"), nil, 3},
-		{"file refused, view answers 3", ctlAnswer(ctlSysID, 100, 2, 0, 0), view("3"), func(p string) { _ = writeTLIFile(p, rec("1", 90, 9)) }, 3},
-		{"valid file wins, the view is not asked", ctlAnswer(ctlSysID, 100, 2, 0, 0), view("5"), func(p string) { _ = writeTLIFile(p, rec(ctlSysID, 90, 4)) }, 4},
-		{"view answer below pg_control's bound", ctlAnswer(ctlSysID, 100, 4, 0, 0), view("3"), nil, 0},
-		{"view answers nothing", ctlAnswer(ctlSysID, 100, 2, 0, 0), view(""), nil, 0},
-		{"view answers garbage", ctlAnswer(ctlSysID, 100, 2, 0, 0), view("x"), nil, 0},
-		{"server without the view (to_regclass NULL)", ctlAnswer(ctlSysID, 100, 2, 0, 0),
-			[]mockQuery{{match: "to_regclass", colName: "r", colOID: 25, value: ""},
-				{match: "last_replayed_tli", colName: "t", colOID: 25, value: "3"}}, nil, 0},
-		{"view unreadable", ctlAnswer(ctlSysID, 100, 2, 0, 0),
-			[]mockQuery{{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"}, {match: "last_replayed_tli", queryErr: "boom"}}, nil, 0},
+		{"no history above T, R = T", 2, view("2"), [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 0, false},
+		{"timeline 1 alone, R = 1", 1, view("1"), [][]uint32{{}}, nil, false, 0, false},
+		{"timeline 1 alone, R above it and still unknown", 1, view("3"), [][]uint32{{}, {}}, nil, true, 0, false},
+		{"R an ancestor of T", 2, view("1"), [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 0, false},
+		{"R a descendant in the lineage", 2, view("3"), [][]uint32{{2, 3}}, map[uint32]string{3: hist3}, false, 0, false},
+		{"R an ancestor under h*", 3, view("2"), [][]uint32{{2, 3}}, map[uint32]string{3: hist3}, false, 0, false},
+		{"R a sibling of the lineage", 2, view("2"), [][]uint32{{2, 3}}, map[uint32]string{3: hist3sib}, true, 0, false},
+		{"R above h* and still unknown after the second listing", 2, view("4"), [][]uint32{{2}, {2}}, map[uint32]string{2: hist2}, true, 0, false},
+		{"race: R = h*+1, the second listing has it", 2, view("3"), [][]uint32{{2}, {2, 3}}, map[uint32]string{2: hist2, 3: hist3}, false, 0, false},
+		{"view absent", 2, []mockQuery{{match: "to_regclass", colName: "r", colOID: 25, value: ""}}, [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 0, false},
+		{"no row or NULL R", 2, view(""), [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 0, false},
+		{"R zero", 2, view("0"), [][]uint32{{2}}, map[uint32]string{2: hist2}, false, 0, false},
+		// From here R is known and a read fails: not fresh, never a skipped check
+		// (a failed read is not an empty result).
+		{"R garbage", 2, view("x"), [][]uint32{{2}}, map[uint32]string{2: hist2}, true, 0, false},
+		{"view unreadable", 2, []mockQuery{{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"}, {match: "last_replayed_tli", queryErr: "boom"}}, [][]uint32{{2}}, map[uint32]string{2: hist2}, true, 0, false},
+		{"view probe unreadable", 2, []mockQuery{{match: "to_regclass", queryErr: "boom"}}, [][]uint32{{2}}, map[uint32]string{2: hist2}, true, 0, false},
+		{"history of h* unreadable", 2, view("9"), [][]uint32{{2}}, nil, true, 0, false},
+		{"history of h* malformed", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: "garbage\n"}, true, 0, false},
+		{"R below h*, history of h* malformed", 2, view("1"), [][]uint32{{2, 3}}, map[uint32]string{3: "garbage\n"}, true, 0, false},
+		{"R below h*, history of h* unreadable", 2, view("1"), [][]uint32{{2, 3}}, nil, true, 0, false},
+		{"sibling R, history of h* transiently unreadable", 2, view("2"), [][]uint32{{2, 3}}, nil, true, 0, false},
+		{"history of h* over the size bound", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: "BIG"}, true, 0, false},
+		{"first listing fails", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: hist2}, true, 1, false},
+		{"second listing fails", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: hist2}, true, 2, false},
+		{"second listing names a timeline whose history is missing", 2, view("9"), [][]uint32{{2}, {2, 3}}, map[uint32]string{2: hist2}, true, 0, false},
+		{"data_directory unreadable", 2, view("9"), [][]uint32{{2}}, map[uint32]string{2: hist2}, true, 0, true},
 	} {
-		p := filepath.Join(t.TempDir(), "tli.json")
-		if tc.file != nil {
-			tc.file(p)
+		dd := filepath.Join(t.TempDir(), "data")
+		if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
+			t.Fatal(err)
 		}
-		qs := append([]mockQuery{walGate("t"), tc.ctl, {match: "received_tli", colName: "tli", colOID: 25, value: "n"}}, tc.extra...)
-		c := NewLocalController(startMockPostgres(t, qs), slogDiscard(), WithTimelineFile(p))
-		got, err := c.Timeline(newCtx(t))
-		c.Close()
-		if err != nil || got != tc.want {
-			t.Errorf("%s: timeline = %d, %v; want %d", tc.name, got, err, tc.want)
-		}
-		if tc.want != 0 && tc.file == nil {
-			if r, err := readTLIFile(p); err != nil || r.Timeline != tc.want {
-				t.Errorf("%s: the exact value was not recorded: %+v, %v", tc.name, r, err)
+		for m, body := range tc.files {
+			if body == "BIG" {
+				body = "# " + strings.Repeat("x", historyMaxBytes) + "\n" + hist2
+			}
+			if err := os.WriteFile(filepath.Join(dd, "pg_wal", fmt.Sprintf("%08X.history", m)), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
+		ddq := mockQuery{match: "data_directory", colName: "d", colOID: 25, value: dd}
+		if tc.noDD {
+			ddq = mockQuery{match: "data_directory", queryErr: "boom"}
+			t.Chdir(dd)
+		}
+		qs := append([]mockQuery{ddq}, tc.view...)
+		c := NewLocalController(startMockPostgres(t, qs), slogDiscard())
+		pool, err := c.connect(newCtx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		old := listHistories
+		listHistories = func(context.Context, rowQuerier) ([]uint32, error) {
+			i := calls
+			if i >= len(tc.lists) {
+				i = len(tc.lists) - 1
+			}
+			calls++
+			if calls == tc.failList {
+				return nil, errors.New("boom")
+			}
+			return tc.lists[i], nil
+		}
+		err = c.crossCheckReplayed(newCtx(t), pool, tc.t)
+		listHistories = old
+		c.Close()
+		if (err != nil) != tc.want {
+			t.Errorf("%s: err = %v, want refusal %v", tc.name, err, tc.want)
+		}
+		// A refusal is either a sibling (R outside the lineage) or a read that
+		// failed; both refuse, but only the second is errCrossCheckUnread. A guard
+		// that swallowed a read error would still refuse as a sibling, so the kind
+		// is asserted too.
+		sibling := map[string]bool{
+			"timeline 1 alone, R above it and still unknown":        true,
+			"R a sibling of the lineage":                            true,
+			"R above h* and still unknown after the second listing": true,
+		}
+		if wantUnread := tc.want && !sibling[tc.name]; err != nil && errors.Is(err, errCrossCheckUnread) != wantUnread {
+			t.Errorf("%s: unreadable = %v, want %v: %v", tc.name, !wantUnread, wantUnread, err)
+		}
+		if err != nil {
+			for _, w := range []string{"last_replayed_tli", "timeline"} {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("%s: alert %q does not name %q", tc.name, err, w)
+				}
+			}
+		}
+	}
+}
+
+// A sibling R refuses the recorded timeline end to end: the member is not fresh.
+func TestTimeline_SiblingReplayedTimelineRefuses(t *testing.T) {
+	dd := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dd, "pg_wal", "00000003.history"), []byte("1\t0/100\tx\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := listHistories
+	listHistories = func(context.Context, rowQuerier) ([]uint32, error) { return []uint32{3}, nil }
+	defer func() { listHistories = old }()
+	p := filepath.Join(t.TempDir(), "tli.json")
+	if err := writeTLIFile(p, rec(ctlSysID, 90, 3)); err != nil {
+		t.Fatal(err)
+	}
+	qs := []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0), {match: "received_tli", colName: "tli", colOID: 25, value: "n"},
+		{match: "data_directory", colName: "d", colOID: 25, value: dd},
+		{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"},
+		{match: "last_replayed_tli", colName: "t", colOID: 25, value: "2"}}
+	c := NewLocalController(startMockPostgres(t, qs), slogDiscard(), WithTimelineFile(p))
+	got, err := c.Timeline(newCtx(t))
+	c.Close()
+	if err != nil || got != 0 {
+		t.Errorf("timeline = %d, %v; want 0 (R=2 is a sibling of 1,3)", got, err)
+	}
+}
+
+// viewAbsent answers the pg_stat_recovery probe as a 16 or 17 server does, for
+// the no-receiver tests that reach the cross-check: an unanswered probe is a
+// failed read, which refuses.
+var viewAbsent = mockQuery{match: "to_regclass", colName: "r", colOID: 25, value: ""}
+
+// R known but the history of h* unreadable: the member is NOT fresh, with a
+// distinct refusal reason in the log, never a skipped check.
+func TestTimeline_UnreadableCrossCheckRefuses(t *testing.T) {
+	dd := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := listHistories
+	listHistories = func(context.Context, rowQuerier) ([]uint32, error) { return []uint32{3}, nil }
+	defer func() { listHistories = old }()
+	p := filepath.Join(t.TempDir(), "tli.json")
+	if err := writeTLIFile(p, rec(ctlSysID, 90, 3)); err != nil {
+		t.Fatal(err)
+	}
+	qs := []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0), {match: "received_tli", colName: "tli", colOID: 25, value: "n"},
+		{match: "data_directory", colName: "d", colOID: 25, value: dd},
+		{match: "to_regclass", colName: "r", colOID: 25, value: "pg_stat_recovery"},
+		{match: "last_replayed_tli", colName: "t", colOID: 25, value: "2"}}
+	var buf lockedBuf
+	c := NewLocalController(startMockPostgres(t, qs), slog.New(slog.NewTextHandler(&buf, nil)), WithTimelineFile(p))
+	got, err := c.Timeline(newCtx(t))
+	c.Close()
+	if err != nil || got != 0 {
+		t.Errorf("timeline = %d, %v; want 0 (00000003.history is missing, R=2 cannot be placed)", got, err)
+	}
+	if s := buf.String(); !strings.Contains(s, "replayed-unreadable") || !strings.Contains(s, "level=WARN") {
+		t.Errorf("the refusal was not logged at WARN with its reason:\n%s", s)
 	}
 }
 
@@ -309,7 +477,7 @@ func TestOverrideTimeline(t *testing.T) {
 	// The node that lost its file now announces the asserted timeline.
 	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 2, 2, 0),
 		{match: "data_directory", colName: "d", colOID: 25, value: dd},
-		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard())
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard())
 	t.Cleanup(c.Close)
 	if got, err := c.Timeline(newCtx(t)); err != nil || got != 3 {
 		t.Fatalf("after the override: timeline = %d, %v; want 3", got, err)
@@ -555,7 +723,7 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 			{match: "weft-server-major", colName: "g", colOID: 25, value: "170000"},
 			walGate("t"), ctlAnswer(ctlSysID, 100, 2, 2, 3),
 			{match: "data_directory", colName: "d", colOID: 25, value: dd},
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(), WithTimelineFile(p))
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(), WithTimelineFile(p))
 		got, err := c.Timeline(newCtx(t))
 		c.Close()
 		if err != nil || got != tc.want {
@@ -592,5 +760,32 @@ func TestTimeline_SegmentOnNextTimelineWithoutHistoryIsNotFresh(t *testing.T) {
 	}
 	if !strings.Contains(controlQuery, `[.]history`) || !strings.Contains(controlQuery, `{24}`) {
 		t.Error("the pg_wal scan must name segments as well as .history files")
+	}
+}
+
+// listHistories reads the history timelines from pg_wal, in hex, and refuses an
+// unreadable answer or a name that is not a timeline.
+func TestListHistories(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		q    mockQuery
+		want []uint32
+		bad  bool
+	}{
+		{"none", mockQuery{match: "pg_ls_waldir", colName: "h", colOID: 25, value: ""}, nil, false},
+		{"two", mockQuery{match: "pg_ls_waldir", colName: "h", colOID: 25, value: "00000002 0000000A"}, []uint32{2, 10}, false},
+		{"not hex", mockQuery{match: "pg_ls_waldir", colName: "h", colOID: 25, value: "0000000Z"}, nil, true},
+		{"query error", mockQuery{match: "pg_ls_waldir", queryErr: "boom"}, nil, true},
+	} {
+		c := NewLocalController(startMockPostgres(t, []mockQuery{tc.q}), slogDiscard())
+		pool, err := c.connect(newCtx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := listHistories(newCtx(t), pool)
+		c.Close()
+		if (err != nil) != tc.bad || fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: %v, %v; want %v, error %v", tc.name, got, err, tc.want, tc.bad)
+		}
 	}
 }

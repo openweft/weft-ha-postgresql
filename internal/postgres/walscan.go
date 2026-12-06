@@ -79,7 +79,12 @@ const (
 	xlogPageMagic16 = 0xD113 // PostgreSQL 16, read from real pg_wal files (PG16 lane)
 	xlpFirstContrec = 0x0001
 	xlpLongHeader   = 0x0002
+	xlogPageMagic19 = 0xD122 // PostgreSQL 19, read from REL_19_STABLE 46bdf07 (xlog_internal.h:35)
+	// xlpAllFlags is the xlp_info mask of 16 and 17 (XLP_BKP_REMOVABLE 0x0008
+	// included); xlpAllFlags19 is XLP_ALL_FLAGS of 19, where that flag is gone
+	// (xlog_internal.h:75-81 at 46bdf07). See walGeom.allFlags.
 	xlpAllFlags     = 0x000F
+	xlpAllFlags19   = 0x0007
 	walShortHdrSize = 24 // MAXALIGN(20)
 	walLongHdrSize  = 40 // MAXALIGN(40)
 	walRecHdrSize   = 24 // SizeOfXLogRecord
@@ -93,7 +98,7 @@ const (
 // read (errWalMajor): the member is not fresh and an alert is raised before any
 // file is scanned. Reading an unknown magic as "an invalid page" would make rules
 // 0, 1 and 2 see "no valid WAL past S" and admit (fail-open).
-var majorMagic = map[uint64]uint16{16: xlogPageMagic16, 17: xlogPageMagic}
+var majorMagic = map[uint64]uint16{16: xlogPageMagic16, 17: xlogPageMagic, 19: xlogPageMagic19}
 
 // magicOfVersionNum returns the page magic of the major of a server_version_num
 // (PostgreSQL 10 and later: major * 10000 + minor), false for a major that is not
@@ -114,7 +119,7 @@ var (
 	errWalPage     = errors.New("invalid WAL page header")
 	errWalNotRec   = errors.New("not a record header")
 	errWalGeometry = errors.New("unusable WAL geometry")
-	errWalMajor    = errors.New("server major version whose WAL page magic is not verified (16 and 17 are)")
+	errWalMajor    = errors.New("server major version whose WAL page magic is not verified (16, 17 and 19 are)")
 	errWalBound    = errors.New("record walk bound exceeded")
 	// errWalCont: a VALID page header after a record's end carries data of its
 	// own (a continuation), which no chain of records explains.
@@ -134,7 +139,17 @@ type walGeom struct {
 func (g walGeom) valid() bool {
 	pow2 := func(v uint64) bool { return v != 0 && v&(v-1) == 0 }
 	return pow2(g.Seg) && pow2(g.Blk) && g.Seg >= 1<<20 && g.Seg <= 1<<30 && g.Blk >= 1<<10 && g.Blk <= 1<<16 && g.Seg%g.Blk == 0 &&
-		(g.Magic == xlogPageMagic || g.Magic == xlogPageMagic16)
+		(g.Magic == xlogPageMagic || g.Magic == xlogPageMagic16 || g.Magic == xlogPageMagic19)
+}
+
+// allFlags is the xlp_info mask of the major whose page magic g carries: 0x0007
+// on 19 (XLP_BKP_REMOVABLE is gone), 0x000F on 16 and 17. A flag above the mask
+// makes the page invalid, so 0x0008 is refused on 19 and accepted on 17.
+func (g walGeom) allFlags() uint16 {
+	if g.Magic == xlogPageMagic19 {
+		return xlpAllFlags19
+	}
+	return xlpAllFlags
 }
 
 func align8(x uint64) uint64 { return (x + 7) &^ 7 }
@@ -166,7 +181,7 @@ func parsePageHeader(b []byte, r tliRange, addr uint64, g walGeom, first bool) (
 	}
 	le := binary.LittleEndian
 	info := le.Uint16(b[2:])
-	if le.Uint16(b[0:]) != g.Magic || info&^xlpAllFlags != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
+	if le.Uint16(b[0:]) != g.Magic || info&^g.allFlags() != 0 || !r.has(le.Uint32(b[4:])) || le.Uint64(b[8:]) != addr {
 		return pageHdr{}, false
 	}
 	h := pageHdr{info: info, tli: le.Uint32(b[4:]), remLen: le.Uint32(b[16:]), size: walShortHdrSize}

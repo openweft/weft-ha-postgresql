@@ -447,15 +447,17 @@ func WaitPrivileges(ctx context.Context, check func(context.Context) error, inte
 //     timeline seen by this process, else the PERSISTED one (tlistate.go: a file
 //     beside the data directory, bound to the cluster's system identifier and a
 //     checkpoint location, refused on any mismatch or when pg_control or pg_wal
-//     prove it too low); else, only where the server has it,
-//     pg_stat_recovery.last_replayed_tli (PostgreSQL 20devel, monitoring.sgml:
-//     2112, 2172; absent in 17, probed with to_regclass); else 0, and 0 BLOCKS
+//     prove it too low); else 0, and 0 BLOCKS
 //     the election until the member is heard from or an operator runs
-//     OverrideTimeline. SQL exposes no other exact REPLAY timeline in the
-//     versions we target: pg_last_wal_replay_lsn() drops the TLI
+//     OverrideTimeline. On PostgreSQL 19 the view
+//     pg_stat_recovery.last_replayed_tli exists, but it is the REPLAY timeline,
+//     which under-states when received WAL on the next timeline is not yet
+//     replayed: it is used ONLY to refuse (crossCheckReplayed), never announced
+//     and never persisted. SQL exposes no other exact timeline of the WAL held in
+//     the versions we target: pg_last_wal_replay_lsn() drops the TLI
 //     (xlogfuncs.c:391), pg_control_recovery() returns only
 //     min_recovery_end_timeline (pg_proc.dat:12458-12462), and the checkpoint
-//     timeline can be older than the replayed one, so neither is ever announced.
+//     timeline can be older than the replayed one, so none is ever announced.
 //
 // A timeline is persisted whenever it is announced from a receiver or as a
 // primary, so a full-cluster cold start (no receiver anywhere) still has one.

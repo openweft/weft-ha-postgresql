@@ -30,7 +30,7 @@ import (
 //     not parsed here. Checks, in this order: the layout comes from PG_VERSION;
 //     the "pg_control version number" is read; its byte order (a swapped number
 //     is a byte-order refusal, never a version one); its exact value, the major's
-//     (controlVersion: 1300 for 16, 1700 for 17), else refused (no layout is
+//     (controlVersion: 1300 for 16, 1700 for 17, 1905 for 19), else refused (no layout is
 //     tried until one fits) - all judged on the FIRST read and never retried; then
 //     the CRC. A CRC failure is only a WARNING on stderr (PG17) or stdout (PG16), exit 0: only that
 //     step is retried (a torn read; see controlReadRetries), then refused. A
@@ -187,12 +187,18 @@ func parseControlData(out []byte) (seg, blk uint64, err error) {
 }
 
 // controlVersion maps a verified major to its PG_CONTROL_VERSION (1300 on 16,
-// 1700 on 17: the ControlFileData layout moves between them). The layout is the
+// 1700 on 17, 1905 on 19: the ControlFileData layout moves between them). The layout is the
 // one pg_controldata of that major prints, so the version it reports must be the
 // major's; a mismatch (a pg_controldata of another major, or a pg_control of
 // another major than PG_VERSION says) is refused, never re-read under another
 // layout.
-var controlVersion = map[uint64]uint64{16: 1300, 17: 1700}
+//
+// 19 is 1905 (PG_CONTROL_VERSION, pg_control.h at REL_19_STABLE 46bdf07): its
+// ControlFileData gained logicalDecodingEnabled and slru_pages_per_segment, and
+// the block and segment sizes and the CRC moved (pg_control.h:213-214, :247). The
+// three layouts are therefore three version-keyed checks over pg_controldata's
+// output, never a hand parse of the binary file.
+var controlVersion = map[uint64]uint64{16: 1300, 17: 1700, 19: 1905}
 
 // errControlVersion marks a pg_control_version that is not the major's.
 var errControlVersion = errors.New("pg_control version number does not match PG_VERSION")
@@ -204,8 +210,13 @@ var errControlByteOrder = errors.New("pg_control has the other byte order")
 // mismatch": a version number whose low 16 bits are zero and whose high bits are
 // not is a small version read with its bytes reversed (1300 = 0x0514 reads as
 // 0x14050000). It is checked BEFORE the exact version, so the alert names the
-// right cause. Opened: pg_controldata.c in PostgreSQL 16/17 is cited from memory,
-// not re-opened here; the CI lanes read real files.
+// right cause. Opened: pg_controldata.c of REL_19_STABLE 46bdf07 (the version
+// warning and the CRC warning are an if / else if: on a version mismatch the CRC
+// is never reported, :170-182, so the version is judged FIRST here and a missing
+// CRC warning is never read as a good CRC). The 16 and 17 sources were not opened;
+// what is known of them was measured on the CI lanes with the real binaries
+// (TestPG_RealControlFilesOfThreeMajors, testdata/pgcontrol): pg_controldata 16
+// prints the CRC warning on stdout (see readControlGeometry), 17 on stderr.
 func byteSwapped(v uint64) bool {
 	return v%65536 == 0 && v/65536 != 0
 }

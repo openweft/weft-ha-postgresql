@@ -151,7 +151,7 @@ func TestTimeline_PersistedFileBindingAndRefusals(t *testing.T) {
 			tc.file(p)
 		}
 		c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), tc.ctl,
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(), WithTimelineFile(p))
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(), WithTimelineFile(p))
 		before := 0.0
 		if tc.reason != "" {
 			before = refusals(t, tc.reason)
