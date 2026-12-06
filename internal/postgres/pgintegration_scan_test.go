@@ -282,6 +282,10 @@ func TestPG_RealControlFileGeometryAndCorruption(t *testing.T) {
 		}
 		return dd
 	}
+	// The REAL pg_controldata --version, not TestMain's stub.
+	oldVersion := runControlVersion
+	runControlVersion = realRunControlVersion
+	t.Cleanup(func() { runControlVersion = oldVersion })
 	reads := 0
 	real := runControlData
 	runControlData = func(ctx context.Context, dd string) ([]byte, []byte, error) {
