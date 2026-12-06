@@ -35,6 +35,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   leader's published list; `Continue` is used only by the seed (no
   non-promoting leadership path exists); a pending entry on a node that is up
   in recovery waits and is not cancelled until Postgres is down.
+  PostgreSQL 19 is refused: v0.8.0 fails closed on PG19 members until v0.9.0.
+  PG19 has a new pg_control layout (PG_CONTROL_VERSION 1905), so rule 3 reads
+  every PG19 member as "cannot read"; nothing for PG19 is implemented here.
 
 ### Fixed
 

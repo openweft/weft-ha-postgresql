@@ -28,6 +28,13 @@ type lineageFake struct {
 	recorded  int
 	committed int
 	adoptErr  error
+
+	failNth   int   // the nth Lineage call (1-based) fails with nthErr and still returns its list
+	nthErr    error // the error of that call
+	calls     int   // Lineage calls so far
+	holesErr  error // Holes fails with it and still returns holes
+	curErr    error // CurrentSwitch fails with it and still returns cur
+	commitErr error // CommitLineage fails with it
 }
 
 type curSwitch struct {
@@ -36,6 +43,15 @@ type curSwitch struct {
 }
 
 func (f *fakePG) Lineage(ctx context.Context) (lineage.List, error) {
+	f.ln.calls++
+	if f.ln.failNth != 0 && f.ln.calls == f.ln.failNth {
+		out, _ := f.lineageList(ctx)
+		return out, f.ln.nthErr
+	}
+	return f.lineageList(ctx)
+}
+
+func (f *fakePG) lineageList(ctx context.Context) (lineage.List, error) {
 	if f.ln.listErr != nil {
 		return nil, f.ln.listErr
 	}
@@ -102,13 +118,18 @@ func (f *fakePG) CommitLineage(ctx context.Context, res postgres.BindResult) err
 		f.ln.list = f.ln.list.Cancel()
 		f.ln.cancel = false // one cancelled promotion, not every later one
 	}
+	if f.ln.commitErr != nil {
+		return f.ln.commitErr
+	}
 	return err
 }
 
-func (f *fakePG) Holes(ctx context.Context) ([]postgres.Hole, error) { return f.ln.holes, nil }
+func (f *fakePG) Holes(ctx context.Context) ([]postgres.Hole, error) {
+	return f.ln.holes, f.ln.holesErr
+}
 
 func (f *fakePG) CurrentSwitch(ctx context.Context) (t, parent uint32, sw uint64, err error) {
-	return f.ln.cur.t, f.ln.cur.parent, f.ln.cur.sw, nil
+	return f.ln.cur.t, f.ln.cur.parent, f.ln.cur.sw, f.ln.curErr
 }
 
 func (f *fakePG) AdoptToken(ctx context.Context, t uint32, tok lineage.Token) error {
@@ -143,6 +164,11 @@ type lineageDCSFake struct {
 	seeded    []lineage.Entry
 	published int
 	snap      dcs.Snapshot
+
+	cancelErr   error // CancelPromotion fails with it
+	readErr     error // ReadLineage fails with it
+	continueErr error // Continue fails with it
+	seedErr     error // Seed fails with it
 }
 
 func (f *fakeDCS) BeginPromotion(ctx context.Context, self dcs.Member, parent uint32, p uint64) (lineage.Token, error) {
@@ -169,15 +195,21 @@ func (f *fakeDCS) BindPromotion(ctx context.Context, tok lineage.Token, t, paren
 
 func (f *fakeDCS) CancelPromotion(ctx context.Context, tok lineage.Token) error {
 	f.ld.cancelled++
-	return nil
+	return f.ld.cancelErr
 }
 
 func (f *fakeDCS) Continue(ctx context.Context, self dcs.Member, t uint32, tok *lineage.Token) (uint64, error) {
 	f.ld.continues++
+	if f.ld.continueErr != nil {
+		return 7, f.ld.continueErr
+	}
 	return 7, nil
 }
 
 func (f *fakeDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32, sw uint64) error {
+	if f.ld.seedErr != nil {
+		return f.ld.seedErr
+	}
 	f.ld.seeded = append(f.ld.seeded, lineage.Entry{TLI: t, Parent: parent, P: sw, Token: tok})
 	return nil
 }
@@ -189,7 +221,9 @@ func (f *fakeDCS) PublishLineage(ctx context.Context, self dcs.Member) error {
 	return nil
 }
 
-func (f *fakeDCS) ReadLineage(ctx context.Context) (dcs.Snapshot, error) { return f.ld.snap, nil }
+func (f *fakeDCS) ReadLineage(ctx context.Context) (dcs.Snapshot, error) {
+	return f.ld.snap, f.ld.readErr
+}
 
 func tokFor(t *testing.T, member string, epoch uint64) lineage.Token {
 	t.Helper()

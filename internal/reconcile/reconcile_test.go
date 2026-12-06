@@ -46,6 +46,7 @@ type fakePG struct {
 	timelineErr     error    // Timeline fails with it
 	notStreaming    []string // standbys with no pg_stat_replication row in 'streaming'
 	streamErr       error    // StreamingAmong fails with it
+	streamKeeps     bool     // ... and still returns the whole answer
 	privErr         error    // PromotePrivilege refuses with it
 	privCalls       int      // PromotePrivilege calls
 	stopCalls       int      // StopStreaming calls
@@ -75,14 +76,17 @@ func (f *fakePG) Timeline(ctx context.Context) (uint32, error) {
 // StreamingAmong returns the names not listed in notStreaming.
 func (f *fakePG) StreamingAmong(ctx context.Context, names []string) ([]string, error) {
 	f.streamCalls++
-	if f.streamErr != nil {
-		return nil, f.streamErr
-	}
 	var out []string
 	for _, n := range names {
 		if !contains(f.notStreaming, n) {
 			out = append(out, n)
 		}
+	}
+	if f.streamErr != nil {
+		if f.streamKeeps {
+			return out, f.streamErr // the answer is whole, the error is still reported
+		}
+		return nil, f.streamErr
 	}
 	return out, nil
 }
@@ -187,18 +191,22 @@ type fakeDCS struct {
 	rawTimelines bool                                          // Members keeps Timeline 0 instead of stamping 1 on it
 	script       func(call int, out []dcs.Member) []dcs.Member // rewrites Members' answer (call is 1-based)
 
-	sync     *dcs.SyncState
-	syncRev  int64
-	syncErr  error
-	writeErr error
-	writes   int
-	events   *[]string
+	sync      *dcs.SyncState
+	syncRev   int64
+	syncErr   error
+	syncKeeps bool // ReadSync fails with syncErr and still returns the key
+	writeErr  error
+	writes    int
+	events    *[]string
 
 	ld lineageDCSFake // lineage tokens (lineage_test.go)
 }
 
 func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, error) {
 	if f.syncErr != nil {
+		if f.syncKeeps && f.sync != nil {
+			return *f.sync, f.syncRev, true, f.syncErr // the key is whole, the error is still reported
+		}
 		return dcs.SyncState{}, 0, false, f.syncErr
 	}
 	if f.sync == nil {
