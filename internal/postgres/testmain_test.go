@@ -11,6 +11,10 @@ import (
 
 // realRunControlVersion is the production runControlVersion, which TestMain
 // replaces for the other tests.
+// sourceDir is the package directory, where testdata lives, before TestMain
+// moves the process away from it.
+var sourceDir string
+
 var realRunControlVersion func(context.Context, string) ([]byte, error)
 
 // TestMain runs the package's tests from an empty temporary directory. The
@@ -18,6 +22,11 @@ var realRunControlVersion func(context.Context, string) ([]byte, error)
 // mock answers a relative or empty one would otherwise write
 // .weft-timeline.json into the source tree (9615c1e committed one such file).
 func TestMain(m *testing.M) {
+	var werr error
+	if sourceDir, werr = os.Getwd(); werr != nil {
+		fmt.Fprintln(os.Stderr, "TestMain:", werr)
+		os.Exit(1)
+	}
 	dir, err := os.MkdirTemp("", "weft-postgres-test-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain:", err)

@@ -295,7 +295,9 @@ so a hostile member name cannot alter the list.
 - **Limits, by design.** Losing the primary plus any sync member blocks
   automatic failover until that member returns (Patroni `replication_modes.rst`
   line 109). Same-DC standbys are never candidates. A lone primary that lost its
-  lease while `members` is non-empty cannot re-promote itself.
+  lease while `members` is non-empty cannot re-promote itself. `pg_control` is
+  read through `pg_controldata` of the matching major; weft parses no
+  `pg_control` bytes.
 - **What RPO 0 covers.** Only transactions that commit at `synchronous_commit`
   `on` or `remote_apply`. The leader sets the server-wide value to `on` next to
   `synchronous_standby_names` and, before it records a position or shrinks the

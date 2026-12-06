@@ -17,8 +17,8 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   version alert; a byte-swapped 1905 is the byte-order alert). History-file
   LSNs are parsed strictly (padded or not; a non-hex half or a value over 32
   bits is refused). A PG19 `pgintegration` lane is added beside 16 and 17.
-  Spec: SUPERVISOR.md at `eadbe54`, lines 2783-2790 and 2806. To be rebased on
-  v0.8.0, whose lineage-token work makes it refuse PG19 members.
+  Spec: SUPERVISOR.md at `12462b76c4fc8447fd23b286d0c987fb2e21445b`, lines 2783-2790 and 2806. v0.8.0 refuses
+  PG19 members; this release supports PostgreSQL 19.
 
 ### Changed
 
@@ -26,7 +26,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   never announces a timeline and is never persisted. A recorded timeline T is
   refused when the view's R lies outside the lineage of the highest `pg_wal`
   history timeline h* (re-listing `pg_wal` once when R > h*, a race with a
-  promotion); an absent view, NULL, or an unreadable listing is no cross-check.
+  promotion); an absent view, no row or a NULL value is no cross-check, but a
+  view, listing or history that cannot be read once R is known is a refusal
+  (`replayed-unreadable`), never a skip.
   The fallback that announced it is removed.
 
 ### Fixed
