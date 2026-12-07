@@ -474,7 +474,9 @@ func TestLineage_FollowerAdoptsTheLeadersTokenForItsHole(t *testing.T) {
 		hasLeader: true,
 		members:   []dcs.Member{{Name: "node1"}, {Name: "node2"}},
 	}
-	if err := newLineageR(pg, store, "node2").step(context.Background()); err != nil {
+	r := newLineageR(pg, store, "node2")
+	r.prevLeader, r.prevTLI = "node1", 2 // followed node1 across the switch
+	if err := r.step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
 	}
 	if got, ok := pg.ln.list.Get(3); !ok || got != tok {

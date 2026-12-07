@@ -34,6 +34,8 @@ type Reconciler struct {
 
 	promoteWait  time.Duration    // bound on a pending promotion with Postgres still in recovery
 	pendingSince time.Time        // first tick of the current wait; zero when not waiting
+	prevLeader   string           // leader this node followed at the previous follower tick; "" otherwise
+	prevTLI      uint32           // the local timeline at that tick
 	now          func() time.Time // test seam
 }
 
@@ -215,6 +217,7 @@ func (r *Reconciler) observe(ctx context.Context) (Snapshot, error) {
 // synchronous_standby_names against the live member list so a new replica
 // joining is included in the sync set within one tick.
 func (r *Reconciler) stepAsLeader(ctx context.Context, snap Snapshot) error {
+	r.prevLeader, r.prevTLI = "", 0 // not a follower tick: no live stream to vouch for a hole
 	// Defence in depth : a node shouldn't be in the leader path if Postgres
 	// is in recovery. Demote ourselves rather than serve a misleading API.
 	if snap.LocalRole == postgres.RoleReplica {
@@ -416,6 +419,16 @@ func (r *Reconciler) stepAsFollower(ctx context.Context, snap Snapshot) error {
 	metrics.SyncCommitOverrides.Set(0)
 	// A fork of the leader's lineage refuses the stream: no Demote, no upstream.
 	if err := r.followLineage(ctx, snap); err != nil {
+		if snap.LocalRole == postgres.RolePrimary {
+			// The refusal must not leave a primary that does not lead running
+			// (the demote below would be skipped, and following the leader is
+			// what the refusal forbids): it is fenced.
+			name := snap.Self.Name
+			r.log.Error("split-brain with a lineage refusal: local Postgres is primary, the leader is elsewhere and its lineage is not proven — fencing this node", "node", name)
+			if ferr := r.fencer.Fence(ctx, name); ferr != nil {
+				err = errors.Join(err, fmt.Errorf("fence a primary under a lineage refusal: %w", ferr))
+			}
+		}
 		return err
 	}
 	switch snap.LocalRole {
@@ -446,6 +459,7 @@ func (r *Reconciler) stepAsFollower(ctx context.Context, snap Snapshot) error {
 // Each safety check that fails leaves us as a replica. Two ticks later we
 // re-evaluate ; the cluster converges.
 func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
+	r.prevLeader, r.prevTLI = "", 0 // not a follower tick: no live stream to vouch for a hole
 	// Not the leader: the override count is not audited on this path and must
 	// not keep reporting the last leader pass.
 	metrics.SyncCommitOverrides.Set(0)

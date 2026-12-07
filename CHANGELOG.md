@@ -28,6 +28,22 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `pg_promote` is not an error: `bindNode`'s outcome (a) (history file present,
   bound) or (b) (segment without history, cancelled) decides, and tests run the
   false answer and the decision together.
+- Round 3 of the review of the W1e change (spec `SUPERVISOR.md:2849-2873 @
+  12462b76c4fc8447fd23b286d0c987fb2e21445b`):
+  a restarted leader takes over its own member's election key in place, so the
+  upgrade seed runs across a restart and on timeline 2 or more; a hole is adopted
+  from the leader's list only after a follower tick behind the same leader on an
+  earlier timeline, otherwise the store must prove it; a lineage refusal stops
+  the walreceiver and fences a node whose Postgres is still primary; a seed retry
+  adopts the store's own bound record instead of writing a second one; a failed
+  cancellation of a pending record is remembered and retried; `--data-dir` is
+  required; `promote` is refused under a `restore_command` before any record.
+  Known limits, not fixed: a candidate that loses the election after its
+  transaction committed has burned an epoch (a bounded liveness cost, one per lost
+  attempt); the promote-wait bound restarts with the process (`pendingSince` is in
+  memory); two live processes of one member steal the election key from each
+  other; a primary whose lease expired before a restart on timeline 2 or more has
+  no leader key and does not campaign (a human cold start).
   Limits: a hand promotion must set the adoption-off marker; a sibling fork
   pre-dating the upgrade is not detected by the seed; `restore_command` must
   stay empty; the `unfence` pre-hook lives in the supervisor repository and is

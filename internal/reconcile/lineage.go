@@ -111,10 +111,14 @@ func (r *Reconciler) bindPending(ctx context.Context) (waiting bool, err error) 
 		if err := r.store.BindPromotion(ctx, res.Token, res.TLI, res.Parent, res.Switch); err != nil {
 			return false, fmt.Errorf("bind the promotion in the store: %w", err)
 		}
-		if err := r.pg.CommitLineage(ctx, res); err != nil {
+		// The fence decision precedes the local commit: a failed leader read or
+		// fence leaves the pending entry in place, so the next tick resolves it
+		// again from the files and retries the fence (after the commit nothing
+		// would ever look at it again).
+		if err := r.fenceUnledPrimary(ctx); err != nil {
 			return false, err
 		}
-		return false, r.fenceUnledPrimary(ctx)
+		return false, r.pg.CommitLineage(ctx, res)
 	case postgres.BindCancelled:
 		if err := r.store.CancelPromotion(ctx, res.Token); err != nil {
 			return false, fmt.Errorf("cancel the promotion in the store: %w", err)
@@ -238,42 +242,63 @@ func (r *Reconciler) lineageProven(ctx context.Context, snap Snapshot) error {
 // must not differ from the own on any shared id (a fork refuses the stream), and
 // the tokens of the own uncovered timelines are taken from it.
 func (r *Reconciler) followLineage(ctx context.Context, snap Snapshot) error {
+	prevLeader, prevTLI := r.prevLeader, r.prevTLI
+	r.prevLeader, r.prevTLI = snap.Leader.Name, snap.Self.Timeline
 	lead, err := parseList(snap.Leader.Lineage)
 	if err != nil {
-		if serr := r.pg.StopStreaming(ctx); serr != nil {
-			err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
-		}
-		return r.refuseLineage("unproven", "the leader's published list is unreadable: not streaming", err)
+		return r.refuseStreaming(ctx, "unproven", "the leader's published list is unreadable: not streaming", err)
 	}
 	if len(lead) == 0 {
 		return nil
 	}
 	own, err := r.pg.Lineage(ctx)
 	if err != nil {
-		return r.refuseLineage("damaged", "the local list is unreadable: not streaming", err)
+		return r.refuseStreaming(ctx, "damaged", "the local list is unreadable: not streaming", err)
 	}
 	if err := lineage.Compare(own, lead); err != nil {
-		// The refusal is enforced, not only reported: the walreceiver is stopped.
-		if serr := r.pg.StopStreaming(ctx); serr != nil {
-			err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
-		}
-		return r.refuseLineage("fork", "the leader holds another token for a timeline id: not streaming", err)
+		return r.refuseStreaming(ctx, "fork", "the leader holds another token for a timeline id: not streaming", err)
 	}
 	holes, err := r.pg.Holes(ctx)
 	if err != nil {
-		if serr := r.pg.StopStreaming(ctx); serr != nil {
-			err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
-		}
-		return r.refuseLineage("unproven", "cannot list the uncovered timelines: not streaming", err)
+		return r.refuseStreaming(ctx, "unproven", "cannot list the uncovered timelines: not streaming", err)
 	}
+	var sn dcs.Snapshot
+	read := false
 	for _, h := range holes {
-		if tok, ok := lead.Get(h.TLI); ok {
-			if err := r.pg.AdoptToken(ctx, h.TLI, tok); err != nil {
-				return r.refuseLineage("fork", fmt.Sprintf("timeline %d: the leader's token is refused", h.TLI), err)
+		tok, ok := lead.Get(h.TLI)
+		if !ok {
+			continue
+		}
+		// A live adoption is proof only when this node followed this very leader
+		// across the switch (it was on an earlier timeline at the previous tick).
+		// Any other adoption (a restart, a new leader) is proven by the store.
+		live := prevLeader != "" && prevLeader == snap.Leader.Name && prevTLI != 0 && prevTLI < h.TLI
+		if !live {
+			if !read {
+				if sn, err = r.store.ReadLineage(ctx); err != nil {
+					return r.refuseStreaming(ctx, "unproven", fmt.Sprintf("timeline %d: cannot read the store records: not streaming", h.TLI), err)
+				}
+				read = true
+				r.checkRecords(sn)
 			}
+			if tok, err = sn.AdoptTimeline(h.TLI, h.Parent, h.Switch, maxEpoch(own, lead)); err != nil {
+				return r.refuseStreaming(ctx, "unproven", fmt.Sprintf("timeline %d cannot be proven from the store: not streaming", h.TLI), err)
+			}
+		}
+		if err := r.pg.AdoptToken(ctx, h.TLI, tok); err != nil {
+			return r.refuseStreaming(ctx, "fork", fmt.Sprintf("timeline %d: the token is refused: not streaming", h.TLI), err)
 		}
 	}
 	return nil
+}
+
+// refuseStreaming is a lineage refusal that is enforced: the walreceiver is
+// stopped, so a refused stream does not keep running.
+func (r *Reconciler) refuseStreaming(ctx context.Context, reason, msg string, err error) error {
+	if serr := r.pg.StopStreaming(ctx); serr != nil {
+		err = errors.Join(err, fmt.Errorf("stop streaming: %w", serr))
+	}
+	return r.refuseLineage(reason, msg, err)
 }
 
 // leaderLineage keeps the leader's lineage in step: the upgrade seed while its
@@ -312,6 +337,22 @@ func (r *Reconciler) seed(ctx context.Context, snap Snapshot, t uint32) {
 	got, err := r.pg.StreamingAmong(ctx, k)
 	if err != nil || len(got) != len(k) {
 		r.log.Info("lineage: seed waits until every sync member streams from the leader", "members", k, "streaming", got, "err", err)
+		return
+	}
+	// A previous seed may have written the store and failed on the node: its
+	// token is taken back, never seeded a second time (two bound records for one
+	// timeline block every later adoption of it).
+	sn, err := r.store.ReadLineage(ctx)
+	if err != nil {
+		r.log.Warn("lineage: seed: cannot read the store records", "err", err)
+		return
+	}
+	if tok, ok := sn.BoundBy(snap.Self.Name, t); ok {
+		if err := r.pg.AdoptToken(ctx, t, tok); err != nil {
+			r.log.Warn("lineage: seed: the local list refused the token of the store", "err", err)
+			return
+		}
+		r.log.Info("lineage: seeded from the store's own record", "timeline", t, "token", tok.String())
 		return
 	}
 	epoch, err := r.store.Continue(ctx, snap.Self, t, nil)

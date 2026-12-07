@@ -150,6 +150,10 @@ type EtcdDCS struct {
 	client   *clientv3.Client
 	session  *concurrency.Session
 	election *concurrency.Election
+	// orphans are pending records whose cancellation failed (the store was
+	// unreachable): retried at every announcement, so a record no node owns does
+	// not stay pending and block the adoption of its parent timeline.
+	orphans []lineage.Token
 }
 
 // NewEtcdDCS returns a DCS backed by the given etcd endpoints for one cluster.
@@ -324,6 +328,7 @@ func (d *EtcdDCS) Observe(ctx context.Context) (<-chan Member, error) {
 // the session expires (e.g. the node is fenced), so Members() naturally
 // surfaces only live members.
 func (d *EtcdDCS) AnnounceMember(ctx context.Context, self Member) error {
+	d.retryOrphans(ctx)
 	sess, _, err := d.connect(ctx)
 	if err != nil {
 		return err

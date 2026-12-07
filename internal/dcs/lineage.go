@@ -175,6 +175,28 @@ func (s Snapshot) AdoptTimeline(tli, t0 uint32, l uint64, maxListEpoch uint64) (
 	return s.adopt(tli, t0, l, maxListEpoch)
 }
 
+// BoundBy is the token of the bound record of timeline tli that member wrote
+// itself (a seed whose local write failed leaves one): the member takes it back
+// instead of seeding a second time, which would give the timeline two bound
+// records and block every later adoption of it. More than one such record is not
+// a token to take.
+func (s Snapshot) BoundBy(member string, tli uint32) (lineage.Token, bool) {
+	var found lineage.Token
+	n := 0
+	for _, r := range s.Records {
+		if r.Kind != KindBound || r.TLI != tli {
+			continue
+		}
+		tok, err := lineage.ParseToken(r.Token)
+		if err != nil || tok.Member != member {
+			continue
+		}
+		found = tok
+		n++
+	}
+	return found, n == 1
+}
+
 func (s Snapshot) adopt(tli, t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
 	block := func(f string, a ...any) (lineage.Token, error) {
 		return lineage.Token{}, fmt.Errorf("%w: %s", ErrAdoptionBlocked, fmt.Sprintf(f, a...))
@@ -335,12 +357,14 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		return 0, err
 	}
 	val := encodeJSON(self)
-	key := fmt.Sprintf("%s/%x", d.electionPrefix(), leaseOf(sess))
+	ownKey := fmt.Sprintf("%s/%x", d.electionPrefix(), leaseOf(sess))
 	for range 5 {
+		key := ownKey
 		resp, err := d.client.Txn(ctx).Then(
 			clientv3.OpGet(d.counterKey()),
 			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(1)),
-			clientv3.OpGet(key),
+			clientv3.OpGet(ownKey),
+			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
 		if err != nil {
 			return 0, fmt.Errorf("read lineage counter: %w", err)
@@ -354,6 +378,14 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		keyRev := int64(0)
 		if len(held) == 1 {
 			keyRev = held[0].CreateRevision
+		} else if first := txnKvs(resp, 3); len(first) == 1 && sameMember(first[0].Value, self) {
+			// A restarted process: the oldest key belongs to this member under
+			// the lease of its previous process, which is still running out. The
+			// leadership is taken over in place (the same key, now on the new
+			// lease, keeps its creation revision), so the upgrade seed can run:
+			// creating a second key would lose the rank to the old one and burn an
+			// epoch at every attempt.
+			key, keyRev = string(first[0].Key), first[0].CreateRevision
 		}
 		cmps := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", keyRev)}
 		if kvs := txnKvs(resp, 0); len(kvs) == 1 {
@@ -391,6 +423,12 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpPut(d.counterKey(), strconv.FormatUint(epoch, 10)))
 		tx, err := d.client.Txn(ctx).If(append(cmps, extra...)...).Then(ops...).Commit()
 		if err != nil {
+			if keyRev == 0 {
+				// A transaction that fails on the wire may have been applied: the
+				// key it creates would hold a leadership this process does not
+				// know. Closing the session revokes the lease and the key with it.
+				d.dropSession(sess)
+			}
 			return 0, fmt.Errorf("leadership transaction: %w", err)
 		}
 		if !txnOK(tx) {
@@ -404,8 +442,16 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		first, err := d.client.Get(ctx, d.electionPrefix()+"/", clientv3.WithFirstCreate()...)
 		if err != nil {
 			// The transaction committed: the epoch is returned with the error so
-			// a caller that wrote a record in it can cancel it, and the key is
-			// not left behind to be taken for a won election.
+			// a caller that wrote a record in it can cancel it.
+			if keyRev != 0 {
+				// The node held this key before the transaction: one failed
+				// read is not a loss, and deleting the key would force a
+				// failover (and take the member row with the session). The
+				// next attempt reads the rank again.
+				return epoch, fmt.Errorf("check election rank: %w", err)
+			}
+			// A key this transaction created is not left behind to be taken
+			// for a won election.
 			if _, derr := d.client.Delete(ctx, key); derr != nil {
 				d.log.Error("could not delete the election key after an unreadable rank", "key", key, "err", derr)
 			}
@@ -422,6 +468,12 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		return epoch, nil
 	}
 	return 0, ErrLineageConflict
+}
+
+// sameMember reports whether an election key's value names the same member.
+func sameMember(value []byte, self Member) bool {
+	var m Member
+	return json.Unmarshal(value, &m) == nil && m.Name != "" && m.Name == self.Name
 }
 
 // dropSession forgets the election of a leadership that was not won and closes
@@ -445,6 +497,7 @@ func (d *EtcdDCS) dropSession(sess *concurrency.Session) {
 // election is then found held by another node, the key is deleted and the
 // record cancelled. Nothing is promoted yet.
 func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32, p uint64) (lineage.Token, error) {
+	d.retryOrphans(ctx)
 	var tok lineage.Token
 	epoch, err := d.becomeLeader(ctx, self, func(e uint64, _ *Record, _ int64) ([]clientv3.Op, []clientv3.Cmp, error) {
 		var err error
@@ -454,10 +507,13 @@ func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32
 		b := encodeJSON(Record{Kind: KindPending, From: e, To: e, Token: tok.String(), Parent: parent, P: p})
 		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
 	})
-	if err != nil && epoch != 0 {
-		// The leadership transaction committed, so the pending record exists:
-		// every error after it (a lost election, an unreadable rank) cancels it.
-		if cerr := d.CancelPromotion(ctx, tok); cerr != nil {
+	if err != nil && (epoch != 0 || tok.Epoch != 0) {
+		// The leadership transaction committed (epoch != 0), or may have: a
+		// transaction that fails on the wire can have been applied. The pending
+		// record then exists, and every error after it (a lost election, an
+		// unreadable rank) cancels it. A record that is not there (the
+		// transaction did not commit) is nothing to cancel.
+		if cerr := d.CancelPromotion(ctx, tok); cerr != nil && !(epoch == 0 && errors.Is(cerr, ErrBadRecord)) {
 			return lineage.Token{}, errors.Join(err, cerr)
 		}
 		return lineage.Token{}, err
@@ -550,14 +606,49 @@ func recordAt(resp *clientv3.GetResponse, epoch uint64) (Record, int64, error) {
 	return Record{}, 0, fmt.Errorf("%w: no record for epoch %d", ErrBadRecord, epoch)
 }
 
-// CancelPromotion cancels a pending record: outcome (b).
+// CancelPromotion cancels a pending record: outcome (b). A cancellation that
+// fails because the store could not be read or written is remembered and retried
+// (at every announcement and promotion), so the record does not stay pending for
+// good.
 func (d *EtcdDCS) CancelPromotion(ctx context.Context, tok lineage.Token) error {
 	if tok.Epoch == 0 {
 		return nil
 	}
+	err := d.cancel(ctx, tok)
+	if retryable(err) {
+		d.mu.Lock()
+		d.orphans = append(d.orphans, tok)
+		d.mu.Unlock()
+	}
+	return err
+}
+
+func (d *EtcdDCS) cancel(ctx context.Context, tok lineage.Token) error {
 	return d.transition(ctx, tok, func(cur Record) Record {
 		return Record{Kind: KindCancelled, From: cur.From, To: cur.To, Token: cur.Token, Parent: cur.Parent}
 	})
+}
+
+// retryable is true for a failure of the store itself. A record that is gone,
+// holds another token or is no longer pending is settled, not to retry.
+func retryable(err error) bool {
+	return err != nil && !errors.Is(err, ErrBadRecord) && !errors.Is(err, ErrLineageConflict)
+}
+
+// retryOrphans retries the cancellations that failed.
+func (d *EtcdDCS) retryOrphans(ctx context.Context) {
+	d.mu.Lock()
+	todo := d.orphans
+	d.orphans = nil
+	d.mu.Unlock()
+	for _, tok := range todo {
+		if err := d.cancel(ctx, tok); retryable(err) {
+			d.log.Warn("cancelling an orphan pending record failed; retrying", "epoch", tok.Epoch, "err", err)
+			d.mu.Lock()
+			d.orphans = append(d.orphans, tok)
+			d.mu.Unlock()
+		}
+	}
 }
 
 // Seed is the upgrade seed: the first release with tokens, running as leader on

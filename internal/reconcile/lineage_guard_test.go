@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openweft/weft-ha-postgresql/internal/dcs"
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
@@ -238,11 +239,75 @@ func TestLineageGuard_FollowLineage(t *testing.T) {
 	})
 	t.Run("a refused token refuses the stream", func(t *testing.T) {
 		pg := &fakePG{ln: lineageFake{strict: true, holes: []postgres.Hole{hole}, adoptErr: boom}}
-		err := newLineageR(pg, &fakeDCS{}, "n2").followLineage(ctx, followSnap(t, lead))
+		r := newLineageR(pg, &fakeDCS{}, "n2")
+		r.prevLeader, r.prevTLI = "n1", 2
+		err := r.followLineage(ctx, followSnap(t, lead))
 		if !errors.Is(err, boom) {
 			t.Fatalf("followLineage = %v, want the adoption failure", err)
 		}
 		mustContain(t, "error", err.Error(), "token is refused")
+		// G3: the refusal is enforced, the walreceiver is stopped.
+		if pg.stopCalls != 1 {
+			t.Errorf("StopStreaming calls = %d, want 1", pg.stopCalls)
+		}
+	})
+	t.Run("an unreadable own list stops the stream", func(t *testing.T) {
+		pg := &fakePG{ln: lineageFake{listErr: boom}}
+		if err := newLineageR(pg, &fakeDCS{}, "n2").followLineage(ctx, followSnap(t, lead)); err == nil {
+			t.Fatal("followLineage = nil")
+		}
+		if pg.stopCalls != 1 {
+			t.Errorf("StopStreaming calls = %d, want 1 (G3)", pg.stopCalls)
+		}
+	})
+	// G1: a hole is adopted from the leader's list on the strength of the live
+	// stream only when this node followed this leader across the switch; after a
+	// restart (no previous tick) or behind another leader only the store proves it.
+	t.Run("a hole is not adopted live without a previous tick behind this leader", func(t *testing.T) {
+		for _, prev := range []struct {
+			name   string
+			leader string
+			tli    uint32
+		}{{"restart", "", 0}, {"another leader", "n9", 2}, {"same timeline", "n1", 3}} {
+			pg := &fakePG{ln: lineageFake{strict: true, holes: []postgres.Hole{hole}}}
+			r := newLineageR(pg, &fakeDCS{}, "n2")
+			r.prevLeader, r.prevTLI = prev.leader, prev.tli
+			err := r.followLineage(ctx, followSnap(t, lead))
+			if err == nil {
+				t.Fatalf("%s: followLineage = nil: adopted on an unproven live stream", prev.name)
+			}
+			mustContain(t, prev.name+" error", err.Error(), "cannot be proven from the store")
+			if _, ok := pg.ln.list.Get(3); ok {
+				t.Errorf("%s: token adopted without proof", prev.name)
+			}
+			if pg.stopCalls != 1 {
+				t.Errorf("%s: StopStreaming calls = %d, want 1", prev.name, pg.stopCalls)
+			}
+		}
+	})
+	t.Run("an unreadable store refuses an unproven hole", func(t *testing.T) {
+		pg := &fakePG{ln: lineageFake{strict: true, holes: []postgres.Hole{hole}}}
+		store := &fakeDCS{}
+		store.ld.readErr = boom
+		err := newLineageR(pg, store, "n2").followLineage(ctx, followSnap(t, lead))
+		if !errors.Is(err, boom) {
+			t.Fatalf("followLineage = %v, want the store read error", err)
+		}
+		mustContain(t, "error", err.Error(), "cannot read the store records")
+		if pg.stopCalls != 1 {
+			t.Errorf("StopStreaming calls = %d, want 1", pg.stopCalls)
+		}
+	})
+	t.Run("a hole is adopted live after following this leader across the switch", func(t *testing.T) {
+		pg := &fakePG{ln: lineageFake{strict: true, holes: []postgres.Hole{hole}}}
+		r := newLineageR(pg, &fakeDCS{}, "n2")
+		r.prevLeader, r.prevTLI = "n1", 2
+		if err := r.followLineage(ctx, followSnap(t, lead)); err != nil {
+			t.Fatalf("followLineage = %v", err)
+		}
+		if got, ok := pg.ln.list.Get(3); !ok || got != tok {
+			t.Errorf("token for 3 = %v (%v), want %v", got, ok, tok)
+		}
 	})
 }
 
@@ -285,6 +350,96 @@ func seedFixture() (*fakePG, *fakeDCS) {
 	pg.ln.cur = curSwitch{t: 3, parent: 2, sw: 500}
 	store := &fakeDCS{sync: &dcs.SyncState{Members: []string{"n1", "n2"}, Timeline: 3}}
 	return pg, store
+}
+
+// G2: a lineage refusal on a node whose Postgres is still primary fences it
+// (the demote that would follow is skipped by the refusal).
+func TestLineageGuard_RefusalFencesALocalPrimary(t *testing.T) {
+	ctx := context.Background()
+	for _, role := range []postgres.Role{postgres.RolePrimary, postgres.RoleReplica} {
+		pg := &fakePG{role: role, ln: lineageFake{strict: true, listErr: errors.New("unreadable")}}
+		fe := &fakeFencer{}
+		r := New(pg, &fakeDCS{}, fe, time.Second, quietLog())
+		snap := followSnap(t, nil)
+		snap.Leader.Lineage = "{not a list" // unreadable: the stream is refused
+		snap.LocalRole = role
+		err := r.stepAsFollower(ctx, snap)
+		if err == nil {
+			t.Fatalf("role %v: stepAsFollower = nil on a refusal", role)
+		}
+		want := 0
+		if role == postgres.RolePrimary {
+			want = 1
+		}
+		if fe.calls != want {
+			t.Errorf("role %v: fenced %d times, want %d", role, fe.calls, want)
+		}
+	}
+	// A failing fence is part of the error.
+	pg := &fakePG{role: postgres.RolePrimary, ln: lineageFake{strict: true, listErr: errors.New("unreadable")}}
+	fe := &fakeFencer{failNames: map[string]bool{"n2": true}}
+	r := New(pg, &fakeDCS{}, fe, time.Second, quietLog())
+	snap := followSnap(t, nil)
+	snap.Leader.Lineage = "{not a list"
+	snap.LocalRole = postgres.RolePrimary
+	err := r.stepAsFollower(ctx, snap)
+	if err == nil {
+		t.Fatal("stepAsFollower = nil")
+	}
+	mustContain(t, "error", err.Error(), "fence a primary under a lineage refusal")
+}
+
+// F2: a previous seed wrote the store and failed on the node; the retry takes
+// that record back instead of seeding a second bound record for the timeline.
+func TestLineageGuard_SeedRetryAdoptsTheStoresOwnRecord(t *testing.T) {
+	ctx := context.Background()
+	pg, store := seedFixture()
+	tok := tokFor(t, "n1", 5)
+	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
+		{Kind: dcs.KindBound, TLI: 3, Token: tok.String(), From: 5, To: 5},
+	}}
+	r, logs := loudR(pg, store, "n1")
+	r.seed(ctx, Snapshot{Self: dcs.Member{Name: "n1", Timeline: 3}}, 3)
+	if store.ld.continues != 0 || len(store.ld.seeded) != 0 {
+		t.Errorf("Continue %d, seeded %d: a second record was written", store.ld.continues, len(store.ld.seeded))
+	}
+	if got, ok := pg.ln.list.Get(3); !ok || got != tok {
+		t.Errorf("token for 3 = %v (%v), want %v", got, ok, tok)
+	}
+	mustContain(t, "log", logs.String(), "seeded from the store's own record")
+}
+
+func TestLineageGuard_SeedRetryStopsOnTheStoreOrTheNode(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("boom")
+	tok := tokFor(t, "n1", 5)
+	rec := dcs.Snapshot{Counter: 5, Records: []dcs.Record{
+		{Kind: dcs.KindBound, TLI: 3, Token: tok.String(), From: 5, To: 5},
+	}}
+	t.Run("an unreadable store", func(t *testing.T) {
+		pg, store := seedFixture()
+		store.ld.readErr = boom
+		r, logs := loudR(pg, store, "n1")
+		r.seed(ctx, Snapshot{Self: dcs.Member{Name: "n1", Timeline: 3}}, 3)
+		if store.ld.continues != 0 {
+			t.Errorf("Continue calls = %d: seeded without reading the store", store.ld.continues)
+		}
+		mustContain(t, "log", logs.String(), "cannot read the store records")
+	})
+	t.Run("the node refuses the store's own record", func(t *testing.T) {
+		pg, store := seedFixture()
+		store.ld.snap = rec
+		pg.ln.adoptErr = boom
+		r, logs := loudR(pg, store, "n1")
+		r.seed(ctx, Snapshot{Self: dcs.Member{Name: "n1", Timeline: 3}}, 3)
+		if store.ld.continues != 0 || len(store.ld.seeded) != 0 {
+			t.Errorf("Continue %d, seeded %d: a second record after a refused adoption", store.ld.continues, len(store.ld.seeded))
+		}
+		mustContain(t, "log", logs.String(), "refused the token of the store")
+		if strings.Contains(logs.String(), "lineage: seeded") {
+			t.Errorf("logged a completed seed: %s", logs.String())
+		}
+	})
 }
 
 func TestLineageGuard_SeedStopsAtEachFailure(t *testing.T) {

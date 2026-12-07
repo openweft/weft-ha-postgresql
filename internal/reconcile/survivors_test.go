@@ -55,15 +55,35 @@ func TestBindPending_BoundButLeaderUnreadableIsAnError(t *testing.T) {
 	}
 }
 
-func TestBindPending_CommitFailureDoesNotFence(t *testing.T) {
+// E3: the fence comes BEFORE the commit, so a failed commit is retried with the
+// primary already fenced and a failed fence never commits a record.
+func TestBindPending_CommitFailureIsRetriedAfterTheFence(t *testing.T) {
 	r, pg, _, fe := pendingBoundR(t)
 	boom := errors.New("disk full")
 	pg.ln.commitErr = boom
 	if _, err := r.bindPending(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("bindPending = %v, want the commit error", err)
 	}
-	if fe.calls != 0 {
-		t.Fatalf("fenced %d times although the commit failed", fe.calls)
+	if fe.calls != 1 {
+		t.Fatalf("fenced %d times, want 1 (fence before commit)", fe.calls)
+	}
+}
+
+func TestBindPending_FenceFailureCommitsNothingAndIsRetried(t *testing.T) {
+	r, pg, _, fe := pendingBoundR(t)
+	fe.failNames = map[string]bool{"node1": true}
+	if _, err := r.bindPending(context.Background()); err == nil {
+		t.Fatal("bindPending = nil on a fence failure")
+	}
+	if pg.ln.committed != 0 {
+		t.Fatalf("committed %d times although the fence failed", pg.ln.committed)
+	}
+	fe.failNames = nil
+	if _, err := r.bindPending(context.Background()); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if pg.ln.committed != 1 {
+		t.Fatalf("committed %d times after the retry, want 1", pg.ln.committed)
 	}
 }
 

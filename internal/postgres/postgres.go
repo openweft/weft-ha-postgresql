@@ -610,6 +610,11 @@ func (c *LocalController) PromotePrivilege(ctx context.Context) error {
 	if !c.promoteGranted(ctx, pool) {
 		return fmt.Errorf("pg_promote refused: %w", ErrPrivileges)
 	}
+	// The other refusal of Promote is also decided here, before any fence and
+	// before the store record is written: a refused promotion leaves no record.
+	if !c.restoreCommandClear(ctx, pool, "promote") {
+		return fmt.Errorf("promotion refused: %w", ErrRestoreCommand)
+	}
 	return nil
 }
 

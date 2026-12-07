@@ -73,7 +73,8 @@ type Config struct {
 	AllowAsyncFallback bool
 	// DataDir is the local Postgres data directory. It is where the lineage
 	// file (weft.lineage) lives and what the offline bind decision reads
-	// (pg_wal, *.history, postmaster.pid). Empty disables the lineage files.
+	// (pg_wal, *.history, postmaster.pid). Required: with Postgres down the path
+	// cannot be asked of the server, and an offline decision would fail.
 	DataDir string
 	// LineageRecordAlert is the store record count above which the leader logs
 	// an alert (0 = the built-in default).
@@ -111,6 +112,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("api-addr must not be empty")
 	case c.MetricsAddr == "":
 		return fmt.Errorf("metrics-addr must not be empty")
+	case c.DataDir == "":
+		return fmt.Errorf("data-dir must not be empty (the lineage file and the offline promotion decision need the path while Postgres is down)")
 	default:
 		return nil
 	}

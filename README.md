@@ -133,7 +133,8 @@ valid; with a longer interval, raise the TTL with it.
 
 ### Lineage tokens
 
-With `--data-dir` set, each promotion carries a token (`member/epoch/random`)
+`--data-dir` is required (Postgres cannot be asked for its path while it is
+down). Each promotion carries a token (`member/epoch/random`)
 written as pending to `<data-dir>/weft.lineage` before `pg_promote` and bound to
 the new timeline afterwards, in the store and on the node (spec:
 `SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`,
