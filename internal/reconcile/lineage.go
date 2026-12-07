@@ -181,6 +181,92 @@ func maxEpoch(lists ...lineage.List) uint64 {
 	return m
 }
 
+// memberLists reads every other member's published list and compares it with
+// own: an unreadable list or another token for a shared id refuses.
+func (r *Reconciler) memberLists(snap Snapshot, own lineage.List) ([]lineage.List, error) {
+	lists := []lineage.List{own}
+	for _, m := range snap.Members {
+		if m.Name == snap.Self.Name {
+			continue
+		}
+		l, err := parseList(m.Lineage)
+		if err != nil {
+			return nil, r.refuseLineage("unproven", "a member's published list is unreadable: not campaigning on a comparison that cannot be made ("+m.Name+")", err)
+		}
+		if err := lineage.Compare(own, l); err != nil {
+			return nil, r.refuseLineage("fork", "a member holds another token for a timeline id: not campaigning", err)
+		}
+		lists = append(lists, l)
+	}
+	return lists, nil
+}
+
+// primaryWithoutLeader is the cold start of a primary on a timeline above 1: no
+// leader key (the lease expired before the restart), so nobody leads and no
+// standby may campaign on a timeline it cannot prove. The primary campaigns
+// through the same leadership transaction as the upgrade seed, and only when the
+// store cannot contradict its lineage:
+//
+//   - no lineage record exists yet: the upgrade seed (Continue, then Seed);
+//   - its own token is bound and the store vouches for it (or holds no record):
+//     Continue on (t, token);
+//   - the store names another token for the timeline (a fork), or holds records
+//     that prove nothing: it refuses, and the refusal is alerted.
+func (r *Reconciler) primaryWithoutLeader(ctx context.Context, snap Snapshot) error {
+	t := snap.Self.Timeline
+	if t <= 1 {
+		return nil // a cluster that never forked: nothing to prove, nothing to seed
+	}
+	if snap.LineageErr != nil {
+		return r.refuseLineage("damaged", "the local list is unreadable: not campaigning", snap.LineageErr)
+	}
+	own, err := r.pg.Lineage(ctx)
+	if err != nil {
+		return r.refuseLineage("damaged", "the local list is unreadable: not campaigning", err)
+	}
+	if _, ok := own.Pending(); ok {
+		return r.refuseLineage("pending", "the previous promotion is unresolved: not campaigning", errors.New("pending entry"))
+	}
+	if _, err := r.memberLists(snap, own); err != nil {
+		return err
+	}
+	sn, err := r.store.ReadLineage(ctx)
+	if err != nil {
+		return r.refuseLineage("unproven", "cannot read the store records: a primary without a leader does not campaign", err)
+	}
+	r.checkRecords(sn)
+	tok, covered := own.Get(t)
+	switch {
+	case !covered && len(sn.Records) == 0:
+		r.seed(ctx, snap, t)
+		return nil
+	case !covered:
+		if _, ok := sn.BoundBy(snap.Self.Name, t); ok {
+			r.seed(ctx, snap, t) // takes the store's own record back; leads on the next tick
+			return nil
+		}
+		return r.lineageProven(ctx, snap) // adopts from the store or refuses; leads on the next tick
+	}
+	if len(sn.Records) > 0 {
+		proven, forks := sn.Proves(t, tok)
+		switch {
+		case forks:
+			return r.refuseLineage("fork", fmt.Sprintf("the store names another token for timeline %d: a primary without a leader does not campaign", t), errors.New("fork"))
+		case !proven:
+			return r.refuseLineage("unproven", fmt.Sprintf("the store does not vouch for the token of timeline %d: a primary without a leader does not campaign", t), errors.New("no proof"))
+		}
+	}
+	if _, err := r.store.Continue(ctx, snap.Self, t, &tok); err != nil {
+		if errors.Is(err, dcs.ErrNotWon) {
+			r.log.Info("lineage: another member leads: not taking the leadership back")
+			return nil
+		}
+		return fmt.Errorf("take the leadership back: %w", err)
+	}
+	r.log.Info("lineage: a primary without a leader key took the leadership back", "timeline", t)
+	return nil
+}
+
 // lineageProven is the gate of a candidate, before anything is fenced: the list
 // is readable, no promotion is unresolved, it does not fork any member's list,
 // and it proves the local timeline (adopting from the store when it does not).
@@ -195,19 +281,9 @@ func (r *Reconciler) lineageProven(ctx context.Context, snap Snapshot) error {
 	if _, ok := own.Pending(); ok {
 		return r.refuseLineage("pending", "the previous promotion is unresolved: not campaigning", errors.New("pending entry"))
 	}
-	lists := []lineage.List{own}
-	for _, m := range snap.Members {
-		if m.Name == snap.Self.Name {
-			continue
-		}
-		l, err := parseList(m.Lineage)
-		if err != nil {
-			return r.refuseLineage("unproven", "a member's published list is unreadable: not campaigning on a comparison that cannot be made ("+m.Name+")", err)
-		}
-		if err := lineage.Compare(own, l); err != nil {
-			return r.refuseLineage("fork", "a member holds another token for a timeline id: not campaigning", err)
-		}
-		lists = append(lists, l)
+	lists, err := r.memberLists(snap, own)
+	if err != nil {
+		return err
 	}
 	t := snap.Self.Timeline
 	if own.Covers(t) {

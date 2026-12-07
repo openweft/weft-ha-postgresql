@@ -197,6 +197,25 @@ func (s Snapshot) BoundBy(member string, tli uint32) (lineage.Token, bool) {
 	return found, n == 1
 }
 
+// Proves reports whether the store vouches for tok as the token of timeline tli:
+// a bound record of that timeline, or a continuation on it, carries exactly tok.
+// forks is true when a bound record of tli names ANOTHER token: the local
+// lineage then contradicts the store.
+func (s Snapshot) Proves(tli uint32, tok lineage.Token) (proven, forks bool) {
+	want := tok.String()
+	for _, r := range s.Records {
+		if r.TLI != tli || (r.Kind != KindBound && r.Kind != KindContinued) || r.Token == "" {
+			continue
+		}
+		if r.Token == want {
+			proven = true
+		} else if r.Kind == KindBound {
+			forks = true
+		}
+	}
+	return proven, forks
+}
+
 func (s Snapshot) adopt(tli, t0 uint32, l uint64, maxListEpoch uint64) (lineage.Token, error) {
 	block := func(f string, a ...any) (lineage.Token, error) {
 		return lineage.Token{}, fmt.Errorf("%w: %s", ErrAdoptionBlocked, fmt.Sprintf(f, a...))

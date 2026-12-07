@@ -154,16 +154,17 @@ func (f *fakePG) AdoptLineage(ctx context.Context, leader lineage.List) (lineage
 
 // lineageDCSFake is the lineage half of fakeDCS.
 type lineageDCSFake struct {
-	notWon    bool
-	beginErr  error
-	begun     int
-	bound     []lineage.Entry
-	cancelled int
-	bindErr   error
-	continues int
-	seeded    []lineage.Entry
-	published int
-	snap      dcs.Snapshot
+	notWon      bool
+	beginErr    error
+	begun       int
+	bound       []lineage.Entry
+	cancelled   int
+	bindErr     error
+	continues   int
+	continueTok *lineage.Token
+	seeded      []lineage.Entry
+	published   int
+	snap        dcs.Snapshot
 
 	cancelErr   error // CancelPromotion fails with it
 	readErr     error // ReadLineage fails with it
@@ -200,9 +201,15 @@ func (f *fakeDCS) CancelPromotion(ctx context.Context, tok lineage.Token) error 
 
 func (f *fakeDCS) Continue(ctx context.Context, self dcs.Member, t uint32, tok *lineage.Token) (uint64, error) {
 	f.ld.continues++
+	f.ld.continueTok = tok
 	if f.ld.continueErr != nil {
 		return 7, f.ld.continueErr
 	}
+	// The election: the first to ask leads, a later one is not the oldest key.
+	if f.hasLeader && f.leader.Name != self.Name {
+		return 0, dcs.ErrNotWon
+	}
+	f.leader, f.hasLeader = self, true
 	return 7, nil
 }
 

@@ -42,8 +42,11 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   transaction committed has burned an epoch (a bounded liveness cost, one per lost
   attempt); the promote-wait bound restarts with the process (`pendingSince` is in
   memory); two live processes of one member steal the election key from each
-  other; a primary whose lease expired before a restart on timeline 2 or more has
-  no leader key and does not campaign (a human cold start).
+  other. A local primary that finds no leader key on timeline 2 or more (lease
+  expired before the restart) campaigns through the same seeded leadership
+  transaction as a takeover, only when the store holds no record or proves its own
+  token; a lineage that conflicts with the store or a member (fork) refuses and
+  alerts, and an unprovable one refuses as unproven.
   Limits: a hand promotion must set the adoption-off marker; a sibling fork
   pre-dating the upgrade is not detected by the seed; `restore_command` must
   stay empty; the `unfence` pre-hook lives in the supervisor repository and is

@@ -463,9 +463,14 @@ func (r *Reconciler) stepNoLeader(ctx context.Context, snap Snapshot) error {
 	// Not the leader: the override count is not audited on this path and must
 	// not keep reporting the last leader pass.
 	metrics.SyncCommitOverrides.Set(0)
+	if snap.LocalRole == postgres.RolePrimary {
+		// A primary whose lease expired (or whose cluster cold-started on a
+		// timeline above 1) holds the only copy of the history: it takes the
+		// leadership back only on a lineage the store does not contradict.
+		return r.primaryWithoutLeader(ctx, snap)
+	}
 	if snap.LocalRole != postgres.RoleReplica {
-		// We're either primary (a split-brain corner case where the lease
-		// expired but our pg never demoted) or unknown. Don't campaign.
+		// Postgres role unknown. Don't campaign.
 		return nil
 	}
 	// Before anything is read, fenced or recorded: a role that cannot EXECUTE

@@ -1,0 +1,197 @@
+package reconcile
+
+// A primary that finds no leader key (the lease expired before the restart) on a
+// timeline above 1: it campaigns through the seeded leadership transaction when
+// the store cannot contradict its lineage, and refuses when it can.
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/openweft/weft-ha-postgresql/internal/dcs"
+	"github.com/openweft/weft-ha-postgresql/internal/lineage"
+	"github.com/openweft/weft-ha-postgresql/internal/postgres"
+)
+
+func coldPrimary(t *testing.T, list lineage.List) (*fakePG, *fakeDCS) {
+	t.Helper()
+	pg := &fakePG{role: postgres.RolePrimary, timeline: 3, ln: lineageFake{strict: true, list: list}}
+	pg.ln.cur = curSwitch{t: 3, parent: 2, sw: 500}
+	store := &fakeDCS{
+		members: []dcs.Member{{Name: "n1"}, {Name: "n2"}, {Name: "n3"}},
+		sync:    &dcs.SyncState{Members: []string{"n1", "n2", "n3"}, Timeline: 3},
+	}
+	return pg, store
+}
+
+// Three nodes on timeline 3, an empty lineage store, no leader key: exactly one
+// node, the primary, becomes leader through the seed; the standbys do not
+// campaign, whatever order the ticks come in.
+func TestColdStart_ThreeNodesEmptyStoreExactlyOneLeads(t *testing.T) {
+	ctx := context.Background()
+	pg1, store := coldPrimary(t, nil)
+	r1 := newLineageR(pg1, store, "n1")
+	var standbys []*fakePG
+	for _, n := range []string{"n2", "n3"} {
+		pg := &fakePG{role: postgres.RoleReplica, timeline: 3, lsn: 100, ln: lineageFake{strict: true}}
+		standbys = append(standbys, pg)
+		// A standby ticking before the leader exists must not take the key.
+		_ = newLineageR(pg, store, n).step(ctx)
+	}
+	if store.ld.continues != 0 || store.campaigned != 0 || store.ld.begun != 0 {
+		t.Fatalf("a standby took the leadership first: continues %d, campaigned %d, begun %d", store.ld.continues, store.campaigned, store.ld.begun)
+	}
+	if err := r1.step(ctx); err != nil {
+		t.Fatalf("primary step: %v", err)
+	}
+	if !store.hasLeader || store.leader.Name != "n1" {
+		t.Fatalf("leader = %q (%v), want n1", store.leader.Name, store.hasLeader)
+	}
+	if store.ld.continues != 1 || len(store.ld.seeded) != 1 {
+		t.Fatalf("continues %d, seeded %d, want 1 and 1", store.ld.continues, len(store.ld.seeded))
+	}
+	for i, n := range []string{"n2", "n3"} {
+		_ = newLineageR(standbys[i], store, n).step(ctx)
+		if standbys[i].promoted {
+			t.Errorf("%s promoted behind a leader", n)
+		}
+	}
+	if store.ld.continues != 1 || store.ld.begun != 0 || store.leader.Name != "n1" {
+		t.Errorf("after the standbys ticked: continues %d, begun %d, leader %s", store.ld.continues, store.ld.begun, store.leader.Name)
+	}
+	// A second primary on the same timeline loses the election.
+	pg2, _ := coldPrimary(t, nil)
+	if err := newLineageR(pg2, store, "n2").step(ctx); err != nil {
+		t.Fatalf("second primary: %v", err)
+	}
+	if store.leader.Name != "n1" {
+		t.Errorf("leader = %s after a second primary: the first leader was displaced", store.leader.Name)
+	}
+}
+
+// Its own token is bound and the store vouches for it: Continue on that token.
+func TestColdStart_PrimaryWithAProvenTokenTakesTheLeadershipBack(t *testing.T) {
+	tok := tokFor(t, "n1", 5)
+	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tok}})
+	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
+		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: tok.String()},
+	}}
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if store.ld.continues != 1 || store.ld.continueTok == nil || *store.ld.continueTok != tok {
+		t.Fatalf("continues %d, token %v: want one Continue on %v", store.ld.continues, store.ld.continueTok, tok)
+	}
+	if !store.hasLeader || store.leader.Name != "n1" {
+		t.Error("n1 does not lead")
+	}
+	if len(store.ld.seeded) != 0 {
+		t.Error("a proven token was seeded a second time")
+	}
+}
+
+// The lineage store holds no record at all: nothing contradicts the own token.
+func TestColdStart_PrimaryWithATokenAndAnEmptyStoreCampaigns(t *testing.T) {
+	tok := tokFor(t, "n1", 5)
+	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tok}})
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if store.ld.continues != 1 {
+		t.Fatalf("continues = %d, want 1", store.ld.continues)
+	}
+}
+
+// A primary whose token conflicts with the store does not campaign.
+func TestColdStart_PrimaryWhoseTokenConflictsWithTheStoreDoesNotCampaign(t *testing.T) {
+	own := tokFor(t, "n1", 5)
+	other := tokFor(t, "n2", 5)
+	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: own}})
+	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
+		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: other.String()},
+	}}
+	r, logs := loudR(pg, store, "n1")
+	err := r.step(context.Background())
+	if err == nil {
+		t.Fatal("step = nil: a forked primary campaigned or stayed silent")
+	}
+	mustContain(t, "error", err.Error(), "lineage fork")
+	mustContain(t, "log", logs.String(), "does not campaign")
+	if store.ld.continues != 0 || store.hasLeader {
+		t.Errorf("continues %d, leader %v: a forked primary took the leadership", store.ld.continues, store.hasLeader)
+	}
+}
+
+// Records that prove nothing about the own token block it as well.
+func TestColdStart_PrimaryTheStoreCannotVouchForDoesNotCampaign(t *testing.T) {
+	own := tokFor(t, "n1", 5)
+	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: own}})
+	store.ld.snap = dcs.Snapshot{Counter: 1, Records: []dcs.Record{
+		{Kind: dcs.KindContinued, From: 1, To: 1, TLI: 2},
+	}}
+	err := newLineageR(pg, store, "n1").step(context.Background())
+	if err == nil {
+		t.Fatal("step = nil")
+	}
+	mustContain(t, "error", err.Error(), "lineage unproven")
+	if store.ld.continues != 0 {
+		t.Errorf("continues = %d, want 0", store.ld.continues)
+	}
+}
+
+// A member that published another token for the same timeline id is a fork too,
+// even when the store is empty.
+func TestColdStart_PrimaryForkedFromAMemberDoesNotCampaign(t *testing.T) {
+	own := tokFor(t, "n1", 5)
+	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: own}})
+	theirs := lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tokFor(t, "n2", 6)}}
+	store.members[1].Lineage = marshalList(t, theirs)
+	err := newLineageR(pg, store, "n1").step(context.Background())
+	if err == nil {
+		t.Fatal("step = nil")
+	}
+	mustContain(t, "error", err.Error(), "lineage fork")
+	if store.ld.continues != 0 {
+		t.Errorf("continues = %d, want 0", store.ld.continues)
+	}
+}
+
+// Another member already holds the key: the primary does not displace it.
+func TestColdStart_LosingTheElectionIsNotAnError(t *testing.T) {
+	tok := tokFor(t, "n1", 5)
+	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tok}})
+	store.ld.continueErr = dcs.ErrNotWon
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	// Any other failure is reported.
+	store.ld.continueErr = errors.New("etcd down")
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err == nil {
+		t.Fatal("a failed Continue was swallowed")
+	}
+}
+
+// A damaged or pending local list never campaigns.
+func TestColdStart_PrimaryWithAnUnreadableListDoesNotCampaign(t *testing.T) {
+	pg, store := coldPrimary(t, nil)
+	pg.ln.listErr = errors.New("unreadable")
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err == nil {
+		t.Fatal("step = nil")
+	}
+	if store.ld.continues != 0 {
+		t.Errorf("continues = %d, want 0", store.ld.continues)
+	}
+}
+
+// Timeline 1: a cluster that never forked has nothing to seed or prove.
+func TestColdStart_PrimaryOnTimelineOneIsLeftAlone(t *testing.T) {
+	pg, store := coldPrimary(t, nil)
+	pg.timeline = 1
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if store.ld.continues != 0 || store.hasLeader {
+		t.Errorf("continues %d, leader %v", store.ld.continues, store.hasLeader)
+	}
+}
