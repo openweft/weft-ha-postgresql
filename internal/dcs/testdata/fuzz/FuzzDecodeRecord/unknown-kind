@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"kind\":\"zzz\",\"from\":1,\"to\":1}")

@@ -29,6 +29,7 @@ func TestAgentRefusesTTLNotAboveThreeIntervals(t *testing.T) {
 			"agent",
 			"--node-name", "n1", "--cluster-name", "c", "--dc", "dc1",
 			"--etcd", "127.0.0.1:1", "--postgres-uri", "postgres://x@127.0.0.1:1/db",
+			"--data-dir", t.TempDir(),
 			"--etcd-session-ttl", ttl, "--reconcile-interval", "5s",
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

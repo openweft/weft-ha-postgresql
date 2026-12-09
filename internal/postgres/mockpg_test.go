@@ -4,6 +4,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net"
@@ -237,10 +238,28 @@ func TestLocalController_PromoteOverWire(t *testing.T) {
 	})
 	t.Run("returns false", func(t *testing.T) {
 		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "f"}})
-		c := NewLocalController(dsn, slogDiscard())
+		var logs bytes.Buffer
+		c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&logs, nil)))
 		t.Cleanup(c.Close)
-		if err := c.Promote(newCtx(t)); err == nil {
-			t.Fatal("expected error when pg_promote returns false")
+		// SUPERVISOR.md:2830: a false return is not a verdict; the outcome is
+		// read from the data directory, so it is not an error.
+		if err := c.Promote(newCtx(t)); err != nil {
+			t.Fatalf("pg_promote returning false is not an error, got %v", err)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "returned false") {
+			t.Errorf("a false pg_promote must be logged as a WARN, log = %q", logs.String())
+		}
+	})
+	t.Run("true is not a warning", func(t *testing.T) {
+		dsn := startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", colName: "pg_promote", colOID: 16, value: "t"}})
+		var logs bytes.Buffer
+		c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&logs, nil)))
+		t.Cleanup(c.Close)
+		if err := c.Promote(newCtx(t)); err != nil {
+			t.Fatalf("Promote: %v", err)
+		}
+		if strings.Contains(logs.String(), "level=WARN") {
+			t.Errorf("a true pg_promote logged a WARN: %q", logs.String())
 		}
 	})
 }
@@ -271,6 +290,31 @@ func TestLocalController_DemoteOverWire(t *testing.T) {
 	t.Cleanup(c3.Close)
 	if err := c3.Demote(newCtx(t), "x"); err == nil {
 		t.Fatal("expected error when pg_reload_conf fails")
+	}
+}
+
+func TestLocalController_StopStreamingOverWire(t *testing.T) {
+	ok := []mockQuery{
+		{match: "primary_conninfo", colName: "x", colOID: 25, value: "ok"},
+		{match: "pg_reload_conf", colName: "pg_reload_conf", colOID: 16, value: "t"},
+	}
+	c := NewLocalController(startMockPostgres(t, ok), slogDiscard())
+	t.Cleanup(c.Close)
+	if err := c.StopStreaming(newCtx(t)); err != nil {
+		t.Fatalf("StopStreaming: %v", err)
+	}
+	c2 := NewLocalController(startMockPostgres(t, []mockQuery{{match: "primary_conninfo", queryErr: "denied"}}), slogDiscard())
+	t.Cleanup(c2.Close)
+	if err := c2.StopStreaming(newCtx(t)); err == nil || !strings.Contains(err.Error(), "reset primary_conninfo") {
+		t.Fatalf("ALTER SYSTEM failure = %v, want it named", err)
+	}
+	c3 := NewLocalController(startMockPostgres(t, []mockQuery{
+		{match: "primary_conninfo", colName: "x", colOID: 25, value: "ok"},
+		{match: "pg_reload_conf", queryErr: "reload denied"},
+	}), slogDiscard())
+	t.Cleanup(c3.Close)
+	if err := c3.StopStreaming(newCtx(t)); err == nil || !strings.Contains(err.Error(), "pg_reload_conf") {
+		t.Fatalf("reload failure = %v, want it named", err)
 	}
 }
 
@@ -330,7 +374,8 @@ func TestLocalController_FlushLSNQueryError(t *testing.T) {
 func TestLocalController_PromoteQueryError(t *testing.T) {
 	c := NewLocalController(startMockPostgres(t, []mockQuery{promotePrivAnswer("t", ""), {match: "pg_promote", queryErr: "boom"}}), slogDiscard())
 	t.Cleanup(c.Close)
-	if err := c.Promote(newCtx(t)); err == nil {
-		t.Fatal("expected error from failing pg_promote query")
+	err := c.Promote(newCtx(t))
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("a failing pg_promote must return its error, got %v", err)
 	}
 }

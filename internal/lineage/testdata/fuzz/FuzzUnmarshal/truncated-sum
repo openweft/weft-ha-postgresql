@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("weft-lineage 1\nbound 2 a/1/00000000000000000000000000000000\nsum 0")
