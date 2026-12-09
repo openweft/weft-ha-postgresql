@@ -195,3 +195,65 @@ func TestColdStart_PrimaryOnTimelineOneIsLeftAlone(t *testing.T) {
 		t.Errorf("continues %d, leader %v", store.ld.continues, store.hasLeader)
 	}
 }
+
+// primaryWithoutLeader called directly: each refusal on its own, so none is
+// hidden behind the refusal of an earlier stage of step.
+func TestColdStart_RefusalsOfThePrimaryWithoutLeader(t *testing.T) {
+	boom := errors.New("boom")
+	own := tokFor(t, "n1", 5)
+	covered := lineage.List{{TLI: 3, Parent: 2, P: 500, Token: own}}
+	tests := []struct {
+		name  string
+		list  lineage.List
+		lerr  error // Snapshot.LineageErr
+		perr  error // the second read of the list
+		rerr  error // ReadLineage
+		want  string
+		wraps error
+	}{
+		{"snapshot list error", covered, boom, nil, nil, "unreadable", boom},
+		{"list read error", covered, nil, boom, nil, "unreadable", boom},
+		{"pending entry", lineage.List{{Pending: true, Parent: 2, P: 500, Token: own}}, nil, nil, nil, "unresolved", nil},
+		{"store read error", covered, nil, nil, boom, "cannot read the store records", boom},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pg, store := coldPrimary(t, tc.list)
+			pg.ln.listErr = tc.perr
+			store.ld.readErr = tc.rerr
+			snap := Snapshot{Self: dcs.Member{Name: "n1", Timeline: 3}, LineageErr: tc.lerr}
+			snap.Members = store.members
+			err := newLineageR(pg, store, "n1").primaryWithoutLeader(context.Background(), snap)
+			if err == nil {
+				t.Fatal("primaryWithoutLeader = nil")
+			}
+			mustContain(t, "error", err.Error(), tc.want)
+			if tc.wraps != nil && !errors.Is(err, tc.wraps) {
+				t.Errorf("error %v does not wrap %v", err, tc.wraps)
+			}
+			if store.ld.continues != 0 || len(store.ld.seeded) != 0 {
+				t.Errorf("continues %d, seeded %d: it campaigned", store.ld.continues, len(store.ld.seeded))
+			}
+		})
+	}
+}
+
+// Uncovered locally, but the store holds the record this very member bound:
+// it takes that record back through the seed, it does not look for adoption.
+func TestColdStart_PrimaryTakesItsOwnStoreRecordBack(t *testing.T) {
+	tok := tokFor(t, "n1", 5)
+	pg, store := coldPrimary(t, nil)
+	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
+		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: tok.String()},
+	}}
+	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	got, ok := pg.ln.list.Get(3)
+	if !ok || got != tok {
+		t.Fatalf("local list = %+v, want timeline 3 adopted with %v", pg.ln.list, tok)
+	}
+	if store.ld.continues != 0 || len(store.ld.seeded) != 0 {
+		t.Errorf("continues %d, seeded %d: a second record was written", store.ld.continues, len(store.ld.seeded))
+	}
+}
