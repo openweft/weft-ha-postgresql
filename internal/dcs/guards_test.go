@@ -633,7 +633,13 @@ func TestContinueMerging(t *testing.T) {
 	if _, err := st.BeginPromotion(ctx, self, 2, 5); err != nil {
 		t.Fatal(err)
 	}
-	again(st, 2, nil)
+	if err := st.Resign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Continue(ctx, self, 2, nil); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("a continuation of the timeline a pending record leaves = %v, want ErrSuperseded", err)
+	}
+	again(st, 3, nil)
 	if rs := records(st); len(rs) != 2 || rs[0].Kind != KindPending || rs[1].Kind != KindContinued || rs[1].From != 2 {
 		t.Errorf("a continuation after a pending record: %+v", rs)
 	}
@@ -895,7 +901,7 @@ func TestSeedRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	rs := records(st)
-	if len(rs) != 2 || rs[0] != (Record{Kind: KindContinued, From: 1, To: 2, TLI: 2}) || rs[1] != recBound(t, tok, 2, 1, 5) {
+	if len(rs) != 2 || rs[0] != (Record{Kind: KindContinued, From: 1, To: 2, TLI: 2, Member: "n1"}) || rs[1] != recBound(t, tok, 2, 1, 5) {
 		t.Errorf("a split seed: %+v", rs)
 	}
 }

@@ -51,6 +51,9 @@ type Snapshot struct {
 	Self      dcs.Member
 	// LineageErr is set when the local lineage list could not be read.
 	LineageErr error
+	// MembersErr is set when the members could not be read: an unread list is
+	// not an empty one, and a comparison over it refuses.
+	MembersErr error
 }
 
 // New builds a Reconciler. period is how often the loop runs.
@@ -208,6 +211,8 @@ func (r *Reconciler) observe(ctx context.Context) (Snapshot, error) {
 	snap.HasLeader = has
 	if members, err := r.store.Members(ctx); err == nil {
 		snap.Members = members
+	} else {
+		snap.MembersErr = err
 	}
 	r.observeLineage(ctx, &snap)
 	return snap, nil

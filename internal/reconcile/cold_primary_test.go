@@ -20,7 +20,7 @@ func coldPrimary(t *testing.T, list lineage.List) (*fakePG, *fakeDCS) {
 	pg.ln.cur = curSwitch{t: 3, parent: 2, sw: 500}
 	store := &fakeDCS{
 		members: []dcs.Member{{Name: "n1"}, {Name: "n2"}, {Name: "n3"}},
-		sync:    &dcs.SyncState{Members: []string{"n1", "n2", "n3"}, Timeline: 3},
+		sync:    &dcs.SyncState{Members: []string{"n1", "n2", "n3"}, Timeline: 3, Leader: "n1"},
 	}
 	return pg, store
 }
@@ -74,9 +74,7 @@ func TestColdStart_ThreeNodesEmptyStoreExactlyOneLeads(t *testing.T) {
 func TestColdStart_PrimaryWithAProvenTokenTakesTheLeadershipBack(t *testing.T) {
 	tok := tokFor(t, "n1", 5)
 	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tok}})
-	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
-		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: tok.String()},
-	}}
+	store.ld.snap = provenSnap(tok)
 	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
 	}
@@ -91,15 +89,27 @@ func TestColdStart_PrimaryWithAProvenTokenTakesTheLeadershipBack(t *testing.T) {
 	}
 }
 
-// The lineage store holds no record at all: nothing contradicts the own token.
-func TestColdStart_PrimaryWithATokenAndAnEmptyStoreCampaigns(t *testing.T) {
+// provenSnap is a store that holds the token as a bound record, behind the
+// continuation that numbers the epochs before it.
+func provenSnap(tok lineage.Token) dcs.Snapshot {
+	return dcs.Snapshot{Counter: 5, Records: []dcs.Record{
+		{Kind: dcs.KindContinued, From: 1, To: 4, TLI: 2},
+		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: tok.String()},
+	}}
+}
+
+// The lineage store holds no record at all while the primary's own token names
+// epoch 5: the store was rolled back, and a rolled-back store proves nothing.
+func TestColdStart_PrimaryWithATokenAndAnEmptyStoreDoesNotCampaign(t *testing.T) {
 	tok := tokFor(t, "n1", 5)
 	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tok}})
-	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
-		t.Fatalf("step: %v", err)
+	err := newLineageR(pg, store, "n1").step(context.Background())
+	if err == nil {
+		t.Fatal("step = nil: a rolled-back store was taken as empty")
 	}
-	if store.ld.continues != 1 {
-		t.Fatalf("continues = %d, want 1", store.ld.continues)
+	mustContain(t, "error", err.Error(), "rolled back")
+	if store.ld.continues != 0 || store.hasLeader {
+		t.Errorf("continues %d, leader %v", store.ld.continues, store.hasLeader)
 	}
 }
 
@@ -108,9 +118,7 @@ func TestColdStart_PrimaryWhoseTokenConflictsWithTheStoreDoesNotCampaign(t *test
 	own := tokFor(t, "n1", 5)
 	other := tokFor(t, "n2", 5)
 	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: own}})
-	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
-		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: other.String()},
-	}}
+	store.ld.snap = provenSnap(other)
 	r, logs := loudR(pg, store, "n1")
 	err := r.step(context.Background())
 	if err == nil {
@@ -161,6 +169,7 @@ func TestColdStart_PrimaryForkedFromAMemberDoesNotCampaign(t *testing.T) {
 func TestColdStart_LosingTheElectionIsNotAnError(t *testing.T) {
 	tok := tokFor(t, "n1", 5)
 	pg, store := coldPrimary(t, lineage.List{{TLI: 3, Parent: 2, P: 500, Token: tok}})
+	store.ld.snap = provenSnap(tok)
 	store.ld.continueErr = dcs.ErrNotWon
 	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
@@ -243,9 +252,7 @@ func TestColdStart_RefusalsOfThePrimaryWithoutLeader(t *testing.T) {
 func TestColdStart_PrimaryTakesItsOwnStoreRecordBack(t *testing.T) {
 	tok := tokFor(t, "n1", 5)
 	pg, store := coldPrimary(t, nil)
-	store.ld.snap = dcs.Snapshot{Counter: 5, Records: []dcs.Record{
-		{Kind: dcs.KindBound, From: 5, To: 5, TLI: 3, Parent: 2, Switch: 500, Token: tok.String()},
-	}}
+	store.ld.snap = provenSnap(tok)
 	if err := newLineageR(pg, store, "n1").step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
 	}

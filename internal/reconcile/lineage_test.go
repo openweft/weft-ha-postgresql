@@ -498,7 +498,7 @@ func TestLineage_LeaderSeedsWhenEverySyncMemberStreams(t *testing.T) {
 		leader:    dcs.Member{Name: "node1"},
 		hasLeader: true,
 		members:   []dcs.Member{{Name: "node1"}, {Name: "node2"}},
-		sync:      &dcs.SyncState{Members: []string{"node1", "node2"}, Timeline: 3},
+		sync:      &dcs.SyncState{Members: []string{"node1", "node2"}, Timeline: 3, Leader: "node1"},
 	}
 	if err := newLineageR(pg, store, "node1").step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)

@@ -348,7 +348,7 @@ func TestLineageGuard_LeaderLineage(t *testing.T) {
 func seedFixture() (*fakePG, *fakeDCS) {
 	pg := &fakePG{role: postgres.RolePrimary, timeline: 3, ln: lineageFake{strict: true}}
 	pg.ln.cur = curSwitch{t: 3, parent: 2, sw: 500}
-	store := &fakeDCS{sync: &dcs.SyncState{Members: []string{"n1", "n2"}, Timeline: 3}}
+	store := &fakeDCS{sync: &dcs.SyncState{Members: []string{"n1", "n2"}, Timeline: 3, Leader: "n1"}}
 	return pg, store
 }
 
@@ -460,7 +460,10 @@ func TestLineageGuard_SeedStopsAtEachFailure(t *testing.T) {
 		{"no sync key", func(pg *fakePG, st *fakeDCS) { st.sync = nil }, self, 0, "", "seed waits for the sync key"},
 		{"streaming error", func(pg *fakePG, st *fakeDCS) { pg.streamErr = boom; pg.streamKeeps = true }, self, 0, "", "every sync member streams"},
 		{"continue error", func(pg *fakePG, st *fakeDCS) { st.ld.continueErr = boom }, self, 1, "", "continuing the leadership failed"},
-		{"bad token", func(pg *fakePG, st *fakeDCS) {}, dcs.Member{Name: "", Timeline: 3}, 1, "", "seed: token"},
+		{"sync key of another timeline", func(pg *fakePG, st *fakeDCS) { st.sync.Timeline = 4 }, self, 0, "", "sync key is this leader's"},
+		{"sync key of another leader", func(pg *fakePG, st *fakeDCS) { st.sync.Leader = "n2" }, self, 0, "", "sync key is this leader's"},
+		{"sync key without a leader", func(pg *fakePG, st *fakeDCS) { st.sync.Leader = "" }, self, 0, "", "sync key is this leader's"},
+		{"bad token", func(pg *fakePG, st *fakeDCS) { st.sync.Leader = "" }, dcs.Member{Name: "", Timeline: 3}, 1, "", "seed: token"},
 		{"switch read error", func(pg *fakePG, st *fakeDCS) { pg.ln.curErr = boom }, self, 1, "", "cannot read the switch point"},
 		{"switch on another timeline", func(pg *fakePG, st *fakeDCS) { pg.ln.cur.t = 4 }, self, 1, "", "cannot read the switch point"},
 		{"store refuses", func(pg *fakePG, st *fakeDCS) { st.ld.seedErr = boom }, self, 1, "", "refused by the store"},

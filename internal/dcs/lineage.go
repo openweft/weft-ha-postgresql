@@ -54,6 +54,7 @@ type Record struct {
 	Parent uint32 `json:"parent,omitempty"` // pending, bound, cancelled: T₀
 	P      uint64 `json:"p,omitempty"`      // pending: the announced end of WAL
 	Switch uint64 `json:"switch,omitempty"` // bound: P′, the switch point of t.history
+	Member string `json:"member,omitempty"` // continued: the member that wrote it
 }
 
 // Errors of the lineage store.
@@ -66,6 +67,9 @@ var (
 	// ErrAdoptionBlocked is returned by Adopt: the store cannot prove which
 	// promotion made a timeline, so a human decides.
 	ErrAdoptionBlocked = errors.New("lineage unproven: adoption from the store is blocked")
+	// ErrSuperseded means the store records a later timeline than the one a
+	// member asked to continue on: that member's timeline was left.
+	ErrSuperseded = errors.New("dcs: the lineage store records a later timeline")
 	// ErrBadRecord is a record that does not decode or break an invariant.
 	ErrBadRecord = errors.New("dcs: bad lineage record")
 )
@@ -105,6 +109,9 @@ func (r Record) validate() error {
 		if tok, err = lineage.ParseToken(r.Token); err != nil {
 			return bad("%v", err)
 		}
+	}
+	if r.Member != "" && r.Kind != KindContinued {
+		return bad("%s record names a member", r.Kind)
 	}
 	switch r.Kind {
 	case KindPending, KindBound, KindCancelled:
@@ -197,19 +204,69 @@ func (s Snapshot) BoundBy(member string, tli uint32) (lineage.Token, bool) {
 	return found, n == 1
 }
 
+// ContinuedBy reports whether the last record of the store is an untokened
+// continuation of timeline tli that member wrote itself (a seed that committed
+// Continue and failed before Seed leaves one): the member takes it back, as
+// BoundBy does for a bound record. A record written by another member, or by an
+// earlier release that did not name its writer, is not taken back.
+func (s Snapshot) ContinuedBy(member string, tli uint32) bool {
+	var last *Record
+	for i := range s.Records {
+		if last == nil || s.Records[i].From > last.From {
+			last = &s.Records[i]
+		}
+	}
+	return last != nil && last.Kind == KindContinued && last.Token == "" && last.TLI == tli && member != "" && last.Member == member
+}
+
+// Superseded reports the first record that says timeline t has been left: a
+// bound or pending record whose parent is t or later, or any record of a later
+// timeline. A primary on t must not lead on such a store.
+func (s Snapshot) Superseded(t uint32) (Record, bool) {
+	for _, r := range s.Records {
+		switch r.Kind {
+		case KindBound, KindPending:
+			if r.Parent >= t || r.TLI > t {
+				return r, true
+			}
+		case KindContinued:
+			if r.TLI > t {
+				return r, true
+			}
+		}
+	}
+	return Record{}, false
+}
+
+// Last is the record with the highest epoch that is not a cancellation.
+func (s Snapshot) Last() (Record, bool) {
+	var last Record
+	found := false
+	for _, r := range s.Records {
+		if r.Kind == KindCancelled {
+			continue
+		}
+		if !found || r.From > last.From {
+			last, found = r, true
+		}
+	}
+	return last, found
+}
+
 // Proves reports whether the store vouches for tok as the token of timeline tli:
-// a bound record of that timeline, or a continuation on it, carries exactly tok.
-// forks is true when a bound record of tli names ANOTHER token: the local
-// lineage then contradicts the store.
+// a bound record of that timeline carries exactly tok. A continued record is NOT
+// a proof: a losing candidate commits an epoch before it learns it lost, so its
+// own continued record would vouch for itself. forks is true when a bound record
+// of tli names ANOTHER token: the local lineage then contradicts the store.
 func (s Snapshot) Proves(tli uint32, tok lineage.Token) (proven, forks bool) {
 	want := tok.String()
 	for _, r := range s.Records {
-		if r.TLI != tli || (r.Kind != KindBound && r.Kind != KindContinued) || r.Token == "" {
+		if r.TLI != tli || r.Kind != KindBound || r.Token == "" {
 			continue
 		}
 		if r.Token == want {
 			proven = true
-		} else if r.Kind == KindBound {
+		} else {
 			forks = true
 		}
 	}
@@ -554,12 +611,17 @@ func (d *EtcdDCS) Continue(ctx context.Context, self Member, t uint32, tok *line
 		want = tok.String()
 	}
 	return d.becomeLeader(ctx, self, func(e uint64, last *Record, _ int64) ([]clientv3.Op, []clientv3.Cmp, error) {
-		if last != nil && last.Kind == KindContinued && last.TLI == t && last.Token == want {
+		// A later timeline in the store: this member's timeline was left, it must
+		// not lead (decided inside the transaction, on the record it compares).
+		if last != nil && (last.TLI > t || (last.Kind == KindPending && last.Parent >= t)) {
+			return nil, nil, fmt.Errorf("%w: the last record is on timeline %d, parent %d, not %d", ErrSuperseded, last.TLI, last.Parent, t)
+		}
+		if last != nil && last.Kind == KindContinued && last.TLI == t && last.Token == want && last.Member == self.Name {
 			ext := *last
 			ext.To = e
 			return []clientv3.Op{clientv3.OpPut(d.recKey(last.From), string(encodeJSON(ext)))}, nil, nil
 		}
-		b := encodeJSON(Record{Kind: KindContinued, From: e, To: e, TLI: t, Token: want})
+		b := encodeJSON(Record{Kind: KindContinued, From: e, To: e, TLI: t, Token: want, Member: self.Name})
 		return []clientv3.Op{clientv3.OpPut(d.recKey(e), string(b))}, nil, nil
 	})
 }
@@ -676,7 +738,7 @@ func (d *EtcdDCS) retryOrphans(ctx context.Context) {
 // and clears the adoption-off marker (which blocks "until the next seed"). A
 // continued range [a, e] is split: [a, e-1] stays, e becomes the seed.
 func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32, switchPoint uint64) error {
-	_, elec, err := d.connect(ctx)
+	sess, elec, err := d.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -705,6 +767,9 @@ func (d *EtcdDCS) Seed(ctx context.Context, tok lineage.Token, t, parent uint32,
 	}
 	tx, err := d.client.Txn(ctx).If(
 		clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+		// A takeover keeps the creation revision and moves the key to the new
+		// process's lease: the old process's lease no longer matches.
+		clientv3.Compare(clientv3.LeaseValue(elec.Key()), "=", int64(leaseOf(sess))),
 		clientv3.Compare(clientv3.ModRevision(d.recKey(cur.From)), "=", rev),
 	).Then(ops...).Commit()
 	if err != nil {
@@ -733,7 +798,7 @@ func (d *EtcdDCS) SetAdoptionOff(ctx context.Context, reason string) error {
 // copy for live adoption. The key stays on its lease; the write is guarded by
 // the leadership.
 func (d *EtcdDCS) PublishLineage(ctx context.Context, self Member) error {
-	_, elec, err := d.connect(ctx)
+	sess, elec, err := d.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -742,7 +807,8 @@ func (d *EtcdDCS) PublishLineage(ctx context.Context, self Member) error {
 	}
 	val := encodeJSON(self)
 	tx, err := d.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev())).
+		If(clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+			clientv3.Compare(clientv3.LeaseValue(elec.Key()), "=", int64(leaseOf(sess)))).
 		Then(clientv3.OpPut(elec.Key(), string(val), clientv3.WithIgnoreLease())).Commit()
 	if err != nil {
 		return fmt.Errorf("publish lineage: %w", err)

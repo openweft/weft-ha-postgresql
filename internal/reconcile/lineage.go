@@ -184,6 +184,9 @@ func maxEpoch(lists ...lineage.List) uint64 {
 // memberLists reads every other member's published list and compares it with
 // own: an unreadable list or another token for a shared id refuses.
 func (r *Reconciler) memberLists(snap Snapshot, own lineage.List) ([]lineage.List, error) {
+	if snap.MembersErr != nil {
+		return nil, r.refuseLineage("unproven", "the members cannot be read: not campaigning on a comparison that cannot be made", snap.MembersErr)
+	}
 	lists := []lineage.List{own}
 	for _, m := range snap.Members {
 		if m.Name == snap.Self.Name {
@@ -227,7 +230,8 @@ func (r *Reconciler) primaryWithoutLeader(ctx context.Context, snap Snapshot) er
 	if _, ok := own.Pending(); ok {
 		return r.refuseLineage("pending", "the previous promotion is unresolved: not campaigning", errors.New("pending entry"))
 	}
-	if _, err := r.memberLists(snap, own); err != nil {
+	lists, err := r.memberLists(snap, own)
+	if err != nil {
 		return err
 	}
 	sn, err := r.store.ReadLineage(ctx)
@@ -238,32 +242,77 @@ func (r *Reconciler) primaryWithoutLeader(ctx context.Context, snap Snapshot) er
 	tok, covered := own.Get(t)
 	switch {
 	case !covered && len(sn.Records) == 0:
+		if err := r.mayContinue(ctx, snap, sn, t, maxEpoch(lists...)); err != nil {
+			return err
+		}
 		r.seed(ctx, snap, t)
 		return nil
 	case !covered:
-		if _, ok := sn.BoundBy(snap.Self.Name, t); ok {
+		_, bound := sn.BoundBy(snap.Self.Name, t)
+		if bound || sn.ContinuedBy(snap.Self.Name, t) {
+			if err := r.mayContinue(ctx, snap, sn, t, maxEpoch(lists...)); err != nil {
+				return err
+			}
 			r.seed(ctx, snap, t) // takes the store's own record back; leads on the next tick
 			return nil
 		}
 		return r.lineageProven(ctx, snap) // adopts from the store or refuses; leads on the next tick
 	}
-	if len(sn.Records) > 0 {
-		proven, forks := sn.Proves(t, tok)
-		switch {
-		case forks:
-			return r.refuseLineage("fork", fmt.Sprintf("the store names another token for timeline %d: a primary without a leader does not campaign", t), errors.New("fork"))
-		case !proven:
-			return r.refuseLineage("unproven", fmt.Sprintf("the store does not vouch for the token of timeline %d: a primary without a leader does not campaign", t), errors.New("no proof"))
-		}
+	if sn.AdoptionOff {
+		return r.refuseLineage("unproven", "the adoption-off marker is set: a primary without a leader does not campaign", errors.New("adoption off"))
+	}
+	if err := r.mayContinue(ctx, snap, sn, t, maxEpoch(lists...)); err != nil {
+		return err
+	}
+	proven, forks := sn.Proves(t, tok)
+	switch {
+	case forks:
+		return r.refuseLineage("fork", fmt.Sprintf("the store names another token for timeline %d: a primary without a leader does not campaign", t), errors.New("fork"))
+	case !proven:
+		return r.refuseLineage("unproven", fmt.Sprintf("the store does not vouch for the token of timeline %d: a primary without a leader does not campaign", t), errors.New("no proof"))
+	}
+	if last, ok := sn.Last(); !ok || last.TLI != t || last.Token != tok.String() {
+		return r.refuseLineage("superseded", fmt.Sprintf("the last record of the store is not (timeline %d, this token): a primary without a leader does not campaign", t), fmt.Errorf("last record %+v", last))
 	}
 	if _, err := r.store.Continue(ctx, snap.Self, t, &tok); err != nil {
 		if errors.Is(err, dcs.ErrNotWon) {
 			r.log.Info("lineage: another member leads: not taking the leadership back")
 			return nil
 		}
+		if errors.Is(err, dcs.ErrSuperseded) {
+			return r.refuseLineage("superseded", fmt.Sprintf("the store records a later timeline than %d: not taking the leadership back", t), err)
+		}
 		return fmt.Errorf("take the leadership back: %w", err)
 	}
 	r.log.Info("lineage: a primary without a leader key took the leadership back", "timeline", t)
+	return nil
+}
+
+// mayContinue is the gate every cold-start Continue passes: the store is not
+// rolled back or torn, and no record, live member or sync key says timeline t was
+// left, so a superseded primary does not lead again (RPO 0, W1e).
+func (r *Reconciler) mayContinue(ctx context.Context, snap Snapshot, sn dcs.Snapshot, t uint32, listEpoch uint64) error {
+	if err := sn.Gap(); err != nil {
+		return r.refuseLineage("unproven", "the store records are torn: a primary without a leader does not campaign", err)
+	}
+	if listEpoch > sn.Counter {
+		return r.refuseLineage("unproven", fmt.Sprintf("a list names epoch %d above the store's counter %d: the store was rolled back, a primary without a leader does not campaign", listEpoch, sn.Counter), errors.New("store rolled back"))
+	}
+	if rec, ok := sn.Superseded(t); ok {
+		return r.refuseLineage("superseded", fmt.Sprintf("the store records a later timeline than %d: a primary without a leader does not campaign", t), fmt.Errorf("record %+v", rec))
+	}
+	for _, m := range snap.Members {
+		if m.Name != snap.Self.Name && m.Timeline > t {
+			return r.refuseLineage("superseded", fmt.Sprintf("member %s announces timeline %d above %d: a primary without a leader does not campaign", m.Name, m.Timeline, t), errors.New("later timeline"))
+		}
+	}
+	st, _, ok, err := r.store.ReadSync(ctx)
+	if err != nil {
+		return r.refuseLineage("unproven", "cannot read the sync key: a primary without a leader does not campaign", err)
+	}
+	if ok && st.Timeline > t {
+		return r.refuseLineage("superseded", fmt.Sprintf("the sync key is on timeline %d above %d: a primary without a leader does not campaign", st.Timeline, t), errors.New("later timeline"))
+	}
 	return nil
 }
 
@@ -407,6 +456,12 @@ func (r *Reconciler) seed(ctx context.Context, snap Snapshot, t uint32) {
 	st, _, ok, err := r.store.ReadSync(ctx)
 	if err != nil || !ok {
 		r.log.Info("lineage: seed waits for the sync key", "err", err)
+		return
+	}
+	// The key must be this leader's, on this timeline: an empty member list proves
+	// nothing about a key another leader or timeline wrote.
+	if st.Timeline != t || st.Leader != snap.Self.Name {
+		r.log.Info("lineage: seed waits until the sync key is this leader's on this timeline", "key timeline", st.Timeline, "key leader", st.Leader)
 		return
 	}
 	k := without(st.Members, snap.Self.Name)
