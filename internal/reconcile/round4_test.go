@@ -67,7 +67,12 @@ func TestReviewH_SupersededPrimaryMustNotCampaign(t *testing.T) {
 		{"a member on a later timeline", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.members[1].Timeline = 3 }, "timeline"},
 		{"a sync key of a later timeline", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.sync.Timeline = 3; st.sync.Leader = "n2" }, "timeline"},
 		{"an unreadable sync key", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.syncErr = boom; st.syncKeeps = true }, ""},
-		{"the store refusing at Continue", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.continueErr = dcs.ErrSuperseded }, ""},
+		{"the store refusing at Continue", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.continueErr = dcs.ErrSuperseded }, "superseded"},
+		{"a later continuation of the same timeline by another member", func(t *testing.T, pg *fakePG, st *fakeDCS) {
+			st.ld.snap.Counter = 2
+			st.ld.snap.Records = append(st.ld.snap.Records, dcs.Record{Kind: dcs.KindContinued, From: 2, To: 2, TLI: 2, Member: "n3"})
+		}, "superseded"},
+		{"torn store records", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.snap.Counter = 3 }, "unproven"},
 		{"the adoption marker", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.snap.AdoptionOff = true }, ""},
 	}
 	for _, tc := range tests {
@@ -189,5 +194,37 @@ func TestMembersReadFailureProvesNothing(t *testing.T) {
 	mustContain(t, "error", err.Error(), "unproven")
 	if store.ld.continues != 0 || store.hasLeader {
 		t.Errorf("continues %d, leader %v", store.ld.continues, store.hasLeader)
+	}
+}
+
+// A primary whose own record is in the store, with nothing covered locally, takes
+// it back only when no record says the timeline was left: the seed path passes
+// the same gate as the covered Continue.
+func TestSeedPathRefusesASupersededTimeline(t *testing.T) {
+	pg, store, _ := supersededFixture(t)
+	pg.ln.list = nil
+	t3 := tokFor(t, "n2", 2)
+	store.ld.snap.Counter = 2
+	store.ld.snap.Records = append(store.ld.snap.Records, dcs.Record{Kind: dcs.KindBound, From: 2, To: 2, TLI: 3, Parent: 2, Switch: 500, Token: t3.String()})
+	err := newLineageR(pg, store, "n1").step(context.Background())
+	if err == nil {
+		t.Fatal("step = nil: a superseded primary took its record back")
+	}
+	mustContain(t, "error", err.Error(), "superseded")
+	if store.ld.continues != 0 || len(store.ld.seeded) != 0 {
+		t.Errorf("continues %d, seeded %d", store.ld.continues, len(store.ld.seeded))
+	}
+}
+
+// A node whose role is unknown does not campaign, however alone it is.
+func TestStepNoLeader_UnknownRoleDoesNotPromote(t *testing.T) {
+	pg := &fakePG{role: postgres.RoleUnknown, lsn: 100}
+	store := &fakeDCS{members: []dcs.Member{{Name: "only"}}}
+	r := newLineageR(pg, store, "only")
+	if err := r.step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if pg.promoted || store.hasLeader {
+		t.Errorf("promoted %v, leader %v with an unknown role", pg.promoted, store.hasLeader)
 	}
 }
