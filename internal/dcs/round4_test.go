@@ -156,7 +156,17 @@ func TestContinuedByNamesItsWriter(t *testing.T) {
 }
 
 func TestRecordMemberOnlyOnContinued(t *testing.T) {
-	if err := (Record{Kind: KindBound, From: 1, To: 1, TLI: 2, Parent: 1, Token: mustTok(t, "n1", 1).String(), Member: "n1"}).validate(); err == nil {
+	ok := Record{Kind: KindBound, From: 1, To: 1, TLI: 2, Parent: 1, Switch: 100, Token: mustTok(t, "n1", 1).String()}
+	if err := ok.validate(); err != nil {
+		t.Fatalf("the control bound record is invalid: %v", err)
+	}
+	named := ok
+	named.Member = "n1"
+	if err := named.validate(); err == nil {
 		t.Error("a bound record naming a member validated")
+	}
+	cont := Record{Kind: KindContinued, From: 1, To: 1, TLI: 2, Member: "n1"}
+	if err := cont.validate(); err != nil {
+		t.Errorf("a continued record naming its writer is invalid: %v", err)
 	}
 }
