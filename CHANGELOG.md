@@ -7,6 +7,22 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed (W1e review round 4)
+
+- A primary without a leader key no longer leads a timeline the store, a live
+  member or the sync key says was left (`ErrSuperseded`, `Snapshot.Superseded`),
+  on every cold-start `Continue` path.
+- A rolled-back or torn store is not taken for an empty one; an unreadable
+  member list proves nothing.
+- `Record.Member` (continued records only): a partial seed is taken back by its
+  writer only. Older releases cannot read records carrying `member`
+  (`DisallowUnknownFields`), and legacy records without it are not taken back.
+- `Seed` and `PublishLineage` are guarded by the election key's lease, so a
+  replaced process cannot write. `Resign` is not lease-guarded (it deletes by
+  creation revision).
+- `Proves` counts bound records only: a continued record cannot vouch for a
+  loser that committed it before learning it lost.
+
 ### Added (v0.8.0, not yet released)
 
 - Lineage tokens (W1e), after `SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`
