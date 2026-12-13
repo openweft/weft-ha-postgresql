@@ -220,9 +220,11 @@ func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
 		rng := func(kvs ...*mvccpb.KeyValue) *pb.ResponseOp {
 			return &pb.ResponseOp{Response: &pb.ResponseOp_ResponseRange{ResponseRange: &pb.RangeResponse{Header: hdr, Count: math.MaxInt64, More: true, Kvs: kvs}}}
 		}
+		counter := kv(d.counterKey(), []byte("18446744073709551615"))
 		txn := &pb.TxnResponse{Header: hdr, Succeeded: true, Responses: []*pb.ResponseOp{
-			rng(recs(bound + 1)...), rng(own), rng(first)}}
+			rng(counter), rng(recs(bound + 1)...), rng(own), rng(first)}}
 		limit := d.recvLimit()
+		t.Logf("bound %d: margin ReadLineage %d, Txn %d", bound, limit-read.Size(), limit-txn.Size())
 		for name, size := range map[string]int{"ReadLineage": read.Size(), "leadership transaction": txn.Size()} {
 			if size > limit {
 				t.Errorf("bound %d: the largest legitimate %s response is %d bytes, above the cap %d", bound, name, size, limit)
