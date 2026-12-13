@@ -6,7 +6,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/openweft/weft-ha-postgresql/internal/fuzzcorpus"
 )
+
+func TestEveryFuzzTargetChecksItsCorpus(t *testing.T) {
+	bad, err := fuzzcorpus.Unguarded(".", "Require")
+	if err != nil || len(bad) != 0 {
+		t.Fatalf("fuzz targets that skip fuzzcorpus.Require: %v, %v", bad, err)
+	}
+}
 
 func tok(t *testing.T, m string, e uint64) Token {
 	t.Helper()
@@ -153,6 +162,7 @@ func TestSaveLoad(t *testing.T) {
 }
 
 func FuzzUnmarshal(f *testing.F) {
+	fuzzcorpus.Require(f, "")
 	l, _ := List(nil).WithBound(2, Token{Member: "a", Epoch: 1})
 	l, _ = l.WithPending(Token{Member: "b", Epoch: 2}, 2, 255)
 	data, _ := l.Marshal()
@@ -179,6 +189,7 @@ func FuzzUnmarshal(f *testing.F) {
 }
 
 func FuzzParseToken(f *testing.F) {
+	fuzzcorpus.Require(f, "")
 	f.Add("a/1/" + strings.Repeat("0", 32))
 	f.Fuzz(func(t *testing.T, s string) {
 		tk, err := ParseToken(s)

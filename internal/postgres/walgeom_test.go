@@ -24,8 +24,11 @@ func controlOutV(ver, seg, blk uint64) []byte {
 
 // controlVersionOf is the pg_control version a PG_VERSION major goes with.
 func controlVersionOf(major string) uint64 {
-	if strings.TrimSpace(major) == "16" {
+	switch strings.TrimSpace(major) {
+	case "16":
 		return 1300
+	case "19":
+		return 1905
 	}
 	return 1700
 }
@@ -221,6 +224,53 @@ func TestParsePageHeader_ZeroMagicIsNeverValid(t *testing.T) {
 		}
 		if (walGeom{Seg: g.Seg, Blk: g.Blk}).valid() {
 			t.Error("a geometry with magic 0 is valid")
+		}
+	}
+}
+
+// PG19's pg_controldata prints extra lines (and a wider layout); the two
+// geometry lines are found among them and the others are ignored.
+func TestParseControlData_PG19Output(t *testing.T) {
+	out := controlOutV(1905, 16<<20, 8192)
+	out = append(out, []byte("Data page checksum version:           1\nDefault char data signedness:         signed\nMock authentication nonce:            00ff\nSome future line without a number:    x/y\n")...)
+	seg, blk, err := parseControlData(out)
+	if err != nil || seg != 16<<20 || blk != 8192 {
+		t.Errorf("%d %d %v", seg, blk, err)
+	}
+}
+
+// An LSN in a history file reads the same padded or not, and a half that is
+// not hex, or does not fit 32 bits, is refused.
+func TestParseHistory_LSNFormats(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want uint64
+		ok   bool
+	}{
+		{"1\t0/30\tr", 0x30, true},
+		{"1\t0/00000030\tr", 0x30, true},
+		{"1\t00000000/0000000A\tr", 0xA, true},
+		{"1\tA/0\tr", 0xA << 32, true},
+		{"1\t0/FFFFFFFF\tr", 0xFFFFFFFF, true},
+		{"1\t0/1FFFFFFFF\tr", 0, false},
+		{"1\t100000000/0\tr", 0, false},
+		{"1\t0/3G\tr", 0, false},
+		{"1\tZ/30\tr", 0, false},
+		{"1\t0/\tr", 0, false},
+		{"1\t/30\tr", 0, false},
+		{"1\t30\tr", 0, false},
+		{"1", 0, false},
+		{"x\t0/30\tr", 0, false},
+	} {
+		es, err := parseHistory([]byte(tc.line+"\n"), 2)
+		if tc.ok {
+			if err != nil || len(es) != 1 || es[0].Switch != tc.want {
+				t.Errorf("%q: %+v, %v; want %#x", tc.line, es, err, tc.want)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%q accepted: %+v", tc.line, es)
 		}
 	}
 }

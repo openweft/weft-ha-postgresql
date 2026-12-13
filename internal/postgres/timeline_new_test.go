@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 	}
 	c.Close()
 	dsn2 := startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
-		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent})
 	c2 := NewLocalController(dsn2, slogDiscard(), WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 	t.Cleanup(c2.Close)
 	c2.lastTLI = 5
@@ -57,12 +58,20 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 // Cold start: the standby is still replaying local WAL, so even a cached
 // timeline is not vouched for; it announces 0 until its WAL has ended.
 func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
-	dsn := startMockPostgres(t, []mockQuery{walGate("f"), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
-	c := NewLocalController(dsn, slogDiscard())
+	// Everything after the gate answers well (facts, absent view, a cached value
+	// that passes every bound): only the gate itself can make this 0.
+	// The facts are coherent with the cached TLI 5 (checkpoint on 5, pg_wal at 5).
+	dsn := startMockPostgres(t, []mockQuery{walGate("f"), ctlAnswer(ctlSysID, 100, 5, 0, 5),
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent})
+	var buf lockedBuf
+	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(c.Close)
 	c.lastTLI = 5
 	if got, err := c.Timeline(newCtx(t)); err != nil || got != 0 {
 		t.Fatalf("timeline = %d, %v; want 0 while local WAL is replayed", got, err)
+	}
+	if out := buf.String(); !strings.Contains(out, "WAL gate closed") {
+		t.Fatalf("the refusal is not the closed WAL gate: log %q", out)
 	}
 }
 

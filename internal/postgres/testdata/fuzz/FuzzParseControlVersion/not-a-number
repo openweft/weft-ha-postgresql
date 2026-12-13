@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("pg_control version number: x\n")

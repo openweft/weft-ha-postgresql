@@ -134,7 +134,7 @@ func TestTimeline_UnreadableReceiverFailsClosed(t *testing.T) {
 		var buf bytes.Buffer
 		dsn, sqls := startRecordingMock(t, []mockQuery{
 			restoreAnswer("", ""), walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
-			{match: "received_tli", colName: "tli", colOID: 25, value: tc.ans}})
+			{match: "received_tli", colName: "tli", colOID: 25, value: tc.ans}, viewAbsent})
 		c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)),
 			WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 		c.lastTLI = 5

@@ -151,7 +151,7 @@ func TestTimeline_PersistedFileBindingAndRefusals(t *testing.T) {
 			tc.file(p)
 		}
 		c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), tc.ctl,
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(), WithTimelineFile(p))
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(), WithTimelineFile(p))
 		before := 0.0
 		if tc.reason != "" {
 			before = refusals(t, tc.reason)
@@ -170,12 +170,65 @@ func TestTimeline_PersistedFileBindingAndRefusals(t *testing.T) {
 // The in-memory value is subject to the same lower bounds as the file.
 func TestTimeline_CachedValueBelowPgWalIsRefused(t *testing.T) {
 	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 6),
-		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(),
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(),
 		WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 	t.Cleanup(c.Close)
 	c.lastTLI = 5
+	before := refusals(t, "cached")
 	if got, err := c.Timeline(newCtx(t)); err != nil || got != 0 {
 		t.Fatalf("timeline = %d, %v; want 0 (cached 5 is below pg_wal's 6: not fresh, and neither 1 nor 6 is announced)", got, err)
+	}
+	if refusals(t, "cached") != before+1 {
+		t.Fatal("the refusal was not counted under \"cached\"")
+	}
+}
+
+// inLineage reads the history of h under the same bound as readLineage, and each
+// failure keeps its own cause: a missing file is the OS error, a file that cannot
+// be read is a read error, an oversize file is refused by size.
+func TestInLineage_HistoryReadFailuresKeepTheirCause(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(p string) error
+		check func(err error) bool
+	}{
+		{"missing", func(string) error { return nil }, func(err error) bool { return errors.Is(err, os.ErrNotExist) }},
+		{"unreadable (a directory)", func(p string) error { return os.Mkdir(p, 0o700) },
+			func(err error) bool {
+				return err != nil && !errors.Is(err, os.ErrNotExist) && strings.Contains(err.Error(), "read history of timeline 3")
+			}},
+		{"over the size bound", func(p string) error {
+			return os.WriteFile(p, []byte("# "+strings.Repeat("x", historyMaxBytes)+"\n"), 0o600)
+		}, func(err error) bool { return err != nil && strings.Contains(err.Error(), "is larger than") }},
+	} {
+		dd := filepath.Join(t.TempDir(), "data")
+		if err := os.MkdirAll(filepath.Join(dd, "pg_wal"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.setup(filepath.Join(dd, "pg_wal", "00000003.history")); err != nil {
+			t.Fatal(err)
+		}
+		c := NewLocalController(startMockPostgres(t, []mockQuery{{match: "data_directory", colName: "d", colOID: 25, value: dd}}), slogDiscard())
+		pool, err := c.connect(newCtx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := c.inLineage(newCtx(t), pool, 3, 2)
+		c.Close()
+		if in || !tc.check(err) {
+			t.Errorf("%s: inLineage = %v, %v", tc.name, in, err)
+		}
+	}
+}
+
+// The cached value is checked against the lower bounds on its own, with no
+// server: a cached timeline below the checkpoint timeline is refused as "cached".
+func TestRecordedTimeline_CachedBelowCheckpointIsRefused(t *testing.T) {
+	c := NewLocalController("postgres://unused", slogDiscard())
+	facts := controlFacts{SystemID: "1", CheckpointLSN: 10, CheckpointTLI: 3}
+	tli, reason, err := c.recordedTimeline(newCtx(t), nil, facts, 2)
+	if err == nil || reason != "cached" || tli != 0 {
+		t.Fatalf("recordedTimeline = %d, %q, %v; want 0, \"cached\", an error", tli, reason, err)
 	}
 }
 

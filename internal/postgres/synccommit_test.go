@@ -201,6 +201,7 @@ func TestParseSetting(t *testing.T) {
 }
 
 func FuzzCountWeakOverrides(f *testing.F) {
+	corpusDir(f)
 	for _, s := range []string{"", "synchronous_commit=on", "synchronous_commit=off\nx", "=", "\n\n", "synchronous_commit=\x00"} {
 		f.Add(s)
 	}

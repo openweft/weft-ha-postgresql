@@ -7,6 +7,47 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL 19 (replaces the v0.8.0 refusal of PG19 members). WAL page magic
+  `0xD122` (page flags: `0x0008` is refused on 19, accepted on 17), `pg_control`
+  version 1905, one more verified major in the version-keyed checks over
+  `pg_controldata`'s output (weft never parses `pg_control` by hand, so the
+  three layouts are three version-keyed checks: a 17 or 16 file under
+  `PG_VERSION` 19, and the reverse, is not fresh with the version alert; a
+  byte-swapped 1905 is the byte-order alert). History-file LSNs are parsed
+  strictly (padded or not; a non-hex half or a value over 32 bits is refused).
+  A PG19 `pgintegration` lane is added beside 16 and 17.
+  PostgreSQL 18 stays refused (unknown major: an alert, no file is scanned): its
+  `pg_control` version, WAL page magic and `xlp_info` mask are not verified here
+  (no source reading is recorded, no 18 `pg_control` sample is in
+  `testdata/pgcontrol`, no 18 lane runs), so the version-keyed checks have no
+  verified value for it, and a guessed one would accept a layout nobody read.
+  Spec: SUPERVISOR.md at
+  `12462b76c4fc8447fd23b286d0c987fb2e21445b`, lines 2783-2790 and 2806.
+
+### Changed
+
+- `pg_stat_recovery.last_replayed_tli` (PostgreSQL 19) is refuse-only: it
+  never announces a timeline and is never persisted. A recorded timeline T is
+  refused when the view's R lies outside the lineage of the highest `pg_wal`
+  history timeline h* (re-listing `pg_wal` once when R > h*, a race with a
+  promotion); an absent view, no row or a NULL value is no cross-check, but a
+  view, listing or history that cannot be read once R is known is a refusal
+  (`replayed-unreadable`), never a skip.
+  The fallback that announced it is removed.
+- Tests: `TestMain` moves the package to an empty directory, so the committed
+  `testdata/fuzz` corpus was never read by plain `go test`; every fuzz target
+  now points at it, and seeds pin the LSN 32-bit bound and the history
+  ordering and child bound. The no-receiver refusal tests assert their own
+  reason (the mocks answer an absent view, so nothing earlier refuses).
+  A missing or empty `testdata/fuzz/<Target>` directory now fails the target
+  (`internal/fuzzcorpus`, which the testing package would read as empty), a
+  test enumerates every `Fuzz*` function to check it calls the guard, and
+  `FuzzScanDescendant` has a committed corpus.
+
+## [v0.8.0] — 2026-12-13
+
 ### Fixed (W1e review round 5)
 
 - `Continue`'s in-transaction check decides on every lineage record it reads
@@ -45,7 +86,7 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 - `Proves` counts bound records only: a continued record cannot vouch for a
   loser that committed it before learning it lost.
 
-### Added (v0.8.0, not yet released)
+### Added
 
 - Lineage tokens (W1e), after `SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`
   (go-supervise/supervisor). Every promotion draws a token `member/epoch/random`

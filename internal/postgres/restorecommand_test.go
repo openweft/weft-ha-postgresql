@@ -52,15 +52,22 @@ func TestTimeline_RestoreCommandGateNoReceiver(t *testing.T) {
 		{"set", "cp /archive/%f %p", ""},
 		{"unreadable", "", "boom"},
 	} {
+		var buf lockedBuf
+		// viewAbsent: without it the member would refuse LATER as
+		// replayed-unreadable and this test would pass with the gate removed.
 		c := NewLocalController(startMockPostgres(t, []mockQuery{
 			restoreAnswer(tc.value, tc.queryErr), walGate("t"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(),
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}),
+			slog.New(slog.NewTextHandler(&buf, nil)),
 			WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 		c.lastTLI = 5
 		got, err := c.Timeline(newCtx(t))
 		c.Close()
 		if err != nil || got != 0 {
 			t.Errorf("%s: timeline = %d, %v; want 0 (not fresh) despite the cached 5", tc.name, got, err)
+		}
+		if s := buf.String(); !strings.Contains(s, "level=ERROR") || !strings.Contains(s, "restore_command") {
+			t.Errorf("%s: the restore_command alert is missing, the refusal came from elsewhere:\n%s", tc.name, s)
 		}
 	}
 }
@@ -125,7 +132,7 @@ func TestTimeline_CachedValueDroppedOnRestoreUnderRunningAgent(t *testing.T) {
 		{"checkpoint went back: dropped", ctlAnswer(ctlSysID, 50, 2, 2, 2), 0},
 	} {
 		c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), tc.ctl,
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(),
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(),
 			WithTimelineFile(filepath.Join(t.TempDir(), "tli.json")))
 		c.lastTLI = 5
 		c.seenFacts = &controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2}
