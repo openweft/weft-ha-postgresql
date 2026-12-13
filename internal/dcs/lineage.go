@@ -551,6 +551,12 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			if r.To != n {
 				return 0, fmt.Errorf("%w: last record ends at %d, the counter is %d", ErrBadRecord, r.To, n)
 			}
+			// Every epoch 1..counter must lie in a record: a store without its
+			// oldest (superseding) records must not let a leader continue a
+			// superseded timeline.
+			if gerr := (Snapshot{Counter: n, Records: all}).Gap(); gerr != nil {
+				return 0, fmt.Errorf("%w: %v", ErrBadRecord, gerr)
+			}
 			last, lastRev = &r, kvs[0].ModRevision
 			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(string(kvs[0].Key)), "=", lastRev))
 		} else if n != 0 {

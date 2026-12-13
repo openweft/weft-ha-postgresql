@@ -216,6 +216,15 @@ done:
 	f.Fuzz(func(t *testing.T, n int) {})
 }
 
+// A goto that names no f: it jumps over the check to the target, so only the
+// goto rule (not the rule on naming f) refuses it.
+func FuzzGotoOverTheCheck(f *testing.F) {
+	goto done
+	fuzzcorpus.Require(f, "")
+done:
+	f.Fuzz(func(t *testing.T, n int) {})
+}
+
 // The six ways to run the target before the check that review K found: each
 // names f before the guard, and the rule is that no statement before it may.
 type holder struct{ f *testing.F }
@@ -266,7 +275,7 @@ func FuzzOtherNoArgumentMethod(f *testing.F) {
 	got, err := Unguarded(dir)
 	want := []string{"FuzzAddressArgument", "FuzzAfterFuzz", "FuzzCopyThenFuzz", "FuzzDeferred",
 		"FuzzEarlyReturnHelper", "FuzzEarlyReturnTarget",
-		"FuzzFuzzInIf", "FuzzGotoBeforeTheCheck", "FuzzHollowHelper", "FuzzInsideClosure",
+		"FuzzFuzzInIf", "FuzzGotoBeforeTheCheck", "FuzzGotoOverTheCheck", "FuzzHollowHelper", "FuzzInsideClosure",
 		"FuzzLiteralField", "FuzzMethodOfThatName", "FuzzMethodValue", "FuzzMethodValueArgument",
 		"FuzzNone", "FuzzOtherArgument", "FuzzOtherNoArgumentMethod", "FuzzParenFuzz", "FuzzRunHelper", "FuzzShadowedHelper",
 		"FuzzShadowedPackage", "FuzzUnderIf"}

@@ -154,6 +154,10 @@ func newStore(cfg config.Config, log *slog.Logger) *dcs.EtcdDCS {
 	return store
 }
 
+// onStore is a test seam: it sees the store runAgent built, so a test can hold
+// that runAgent builds it through newStore.
+var onStore = func(*dcs.EtcdDCS) {}
+
 func runAgent(ctx context.Context, cfg config.Config, period time.Duration) error {
 	// Logger fans out to stderr (always) AND NATS WARN+ERROR records
 	// at weft.ha.postgres.<node>.log so weft-doctor can pick up
@@ -172,6 +176,7 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 	defer pg.Close()
 
 	store := newStore(cfg, log)
+	onStore(store)
 	defer func() { _ = store.Close() }()
 
 	// Wire the fencer. Configuration matrix :

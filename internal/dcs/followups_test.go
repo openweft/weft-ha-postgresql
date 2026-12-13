@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
@@ -352,6 +353,43 @@ func TestAStoreWithoutItsOldestRecordsIsRefused(t *testing.T) {
 	}
 	if _, err := s.Adopt(2, 1, 0); err == nil {
 		t.Fatal("Adopt accepted a store whose oldest records were deleted")
+	}
+}
+
+// A leader must not continue a timeline whose superseding records were deleted:
+// five continued records on timeline 2, records 1 and 2 gone, counter 5.
+func TestContinueRefusesAStoreWithoutItsOldestRecords(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "fu-torn-leader", nil)
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, 5)
+	if _, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil); err != nil {
+		t.Fatalf("Continue on an intact store = %v", err)
+	}
+	for i := uint64(1); i <= 2; i++ {
+		if _, err := st.client.Delete(ctx, st.recKey(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Continue(ctx, Member{Name: "n2"}, 2, nil); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("Continue on a store without records 1 and 2 = %v, want ErrBadRecord", err)
+	}
+}
+
+// The adoption gap check holds by itself: the one record that names the parent
+// at the switch point matches, but record 1 is missing, so only Gap refuses.
+func TestAdoptRefusesAGapEvenWhenOneRecordMatches(t *testing.T) {
+	b := mustTok(t, "b", 2)
+	s := Snapshot{Counter: 2, Records: []Record{recBound(t, b, 2, 1, 100)}}
+	if _, err := s.Adopt(1, 100, 0); !errors.Is(err, ErrAdoptionBlocked) || !strings.Contains(err.Error(), "missing or overlapped") {
+		t.Fatalf("Adopt over a store without epoch 1 = %v, want a gap refusal", err)
+	}
+	whole := Snapshot{Counter: 2, Records: []Record{recPending(mustTok(t, "a", 1), 1, 1), recBound(t, b, 2, 1, 100)}}
+	if got, err := whole.Adopt(1, 100, 0); err != nil || got != b {
+		t.Fatalf("Adopt over the whole store = %v, %v", got, err)
 	}
 }
 

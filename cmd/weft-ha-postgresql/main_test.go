@@ -82,6 +82,31 @@ func TestAgentWiresTheLineageRecordAlert(t *testing.T) {
 	}
 }
 
+// runAgent builds its store through newStore, so the operator's alert reaches
+// it: the seam sees the store before the (deliberately invalid) fencer config
+// stops the agent.
+func TestRunAgentBuildsItsStoreThroughNewStore(t *testing.T) {
+	var got *dcs.EtcdDCS
+	old := onStore
+	onStore = func(s *dcs.EtcdDCS) { got = s }
+	defer func() { onStore = old }()
+	cfg := config.Config{
+		NodeName: "n1", ClusterName: "c", EtcdEndpoints: []string{"127.0.0.1:1"},
+		PostgresConnURI: "postgres://x@127.0.0.1:1/db", DataDir: t.TempDir(),
+		LineageRecordAlert: 3 * dcs.MaxLeadershipRecords,
+		WeftEndpoint:       "127.0.0.1:1", // no TLS flag: runAgent refuses right after the store
+	}
+	if err := runAgent(context.Background(), cfg, time.Second); err == nil {
+		t.Fatal("runAgent started with an unauthenticated fencer")
+	}
+	if got == nil {
+		t.Fatal("runAgent never reached the store seam")
+	}
+	if want := 12 * dcs.MaxLeadershipRecords; got.RecordBound() != want {
+		t.Fatalf("runAgent's store bound = %d, want %d: it did not come from newStore", got.RecordBound(), want)
+	}
+}
+
 // The shipped defaults must pass their own timing check: v0.6.0 raised the
 // bound to 3 x the interval while the default TTL stayed at 15 s (= 3 x 5 s), so
 // an agent started with no timing flags refused to start.
