@@ -198,8 +198,14 @@ func TestTooLargeMatchesOnlyTheReceiveSizeRefusal(t *testing.T) {
 // largest etcd stores.
 func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
 	hdr := &pb.ResponseHeader{ClusterId: math.MaxUint64, MemberId: math.MaxUint64, Revision: math.MaxInt64, RaftTerm: math.MaxUint64}
-	for _, bound := range []int{MaxLeadershipRecords, 200000} {
-		d := &EtcdDCS{cluster: strings.Repeat("c", 200), maxRecords: bound}
+	// The cluster name is in every key and nothing bounds it, so the cap is held
+	// at a short and at a very long one. The long name takes a small bound: its
+	// keys are held in memory once per record.
+	for _, c := range []struct{ name, bound int }{
+		{200, MaxLeadershipRecords}, {200, 200000}, {20000, 1000}, {200000, 2},
+	} {
+		bound := c.bound
+		d := &EtcdDCS{cluster: strings.Repeat("c", c.name), maxRecords: bound}
 		record := make([]byte, MaxRecordBytes)
 		huge := make([]byte, maxStoredValue)
 		kv := func(key string, val []byte) *mvccpb.KeyValue {
@@ -224,14 +230,21 @@ func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
 		txn := &pb.TxnResponse{Header: hdr, Succeeded: true, Responses: []*pb.ResponseOp{
 			rng(counter), rng(recs(bound + 1)...), rng(own), rng(first)}}
 		limit := d.recvLimit()
-		t.Logf("bound %d: margin ReadLineage %d, Txn %d", bound, limit-read.Size(), limit-txn.Size())
+		t.Logf("name %d, bound %d: margin ReadLineage %d, Txn %d", c.name, bound, limit-read.Size(), limit-txn.Size())
 		for name, size := range map[string]int{"ReadLineage": read.Size(), "leadership transaction": txn.Size()} {
 			if size > limit {
-				t.Errorf("bound %d: the largest legitimate %s response is %d bytes, above the cap %d", bound, name, size, limit)
+				t.Errorf("name %d, bound %d: the largest legitimate %s response is %d bytes, above the cap %d", c.name, bound, name, size, limit)
 			}
 			if size < limit/2 {
-				t.Errorf("bound %d: the cap %d is more than twice the largest %s response (%d): it protects nothing", bound, limit, name, size)
+				t.Errorf("name %d, bound %d: the cap %d is more than twice the largest %s response (%d): it protects nothing", c.name, bound, limit, name, size)
 			}
+		}
+		// The slack must be tight, or a fixed cushion would hide a missing key term:
+		// the leadership transaction's margin is the unused width of its length
+		// fields (a few bytes), whatever the name. Smaller than any key term, the
+		// 17 bytes of an election key's lease suffix (34 for the two) included.
+		if m := limit - txn.Size(); m > 20 {
+			t.Errorf("name %d, bound %d: the leadership transaction margin %d is above 20 bytes: a term of the cap is hidden", c.name, bound, m)
 		}
 	}
 }

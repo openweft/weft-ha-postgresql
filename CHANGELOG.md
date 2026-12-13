@@ -9,6 +9,15 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Security
 
+- The receive-cap slack follows the cluster name (#34). It was a fixed 4 KiB,
+  while the counter key and the election keys grow with `--cluster-name`, so
+  the leadership transaction margin went negative past about 1200 characters.
+  The slack is now derived from the actual key lengths plus a 323-byte allowance
+  for the response headers, and the margin stays at 14-16 bytes at any name
+  length. No upper bound on the name is imposed: it is used only in etcd key
+  paths, and etcd limits only the request size (`--max-request-bytes`, 1.5 MiB).
+  The test runs with names of 200, 20000 and 200000 characters and also fails if
+  the margin exceeds 20 bytes.
 - The receive cap of the lineage reads is tight (#32). It budgets two values of
   1.5 MiB, not three (ReadLineage carries one, the marker; the leadership
   transaction two, the election lineages), computes the framing of a record
