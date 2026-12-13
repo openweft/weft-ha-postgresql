@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/openweft/weft-ha-postgresql/internal/config"
+	"github.com/openweft/weft-ha-postgresql/internal/dcs"
 	"github.com/openweft/weft-ha-postgresql/internal/postgres"
 )
 
@@ -44,6 +46,64 @@ func TestAgentRefusesTTLNotAboveThreeIntervals(t *testing.T) {
 			t.Errorf("ttl %s: the agent started instead of refusing the timing", ttl)
 		}
 		cancel()
+	}
+}
+
+// The agent hands --lineage-record-alert to the store (the bound follows it) and
+// refuses a value the bound cannot follow before starting anything.
+func TestAgentWiresTheLineageRecordAlert(t *testing.T) {
+	cfg := config.Config{LineageRecordAlert: 3 * dcs.MaxLeadershipRecords}
+	if got, want := newStore(cfg, slog.Default()).RecordBound(), 12*dcs.MaxLeadershipRecords; got != want {
+		t.Fatalf("store bound with alert %d = %d, want %d", cfg.LineageRecordAlert, got, want)
+	}
+	for _, alert := range []string{"-1", strconv.Itoa(dcs.MaxRecordAlert + 1), strconv.Itoa(math.MaxInt)} {
+		root := rootCmd()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs([]string{
+			"agent",
+			"--node-name", "n1", "--cluster-name", "c", "--dc", "dc1",
+			"--etcd", "127.0.0.1:1", "--postgres-uri", "postgres://x@127.0.0.1:1/db",
+			"--data-dir", t.TempDir(), "--lineage-record-alert", alert,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		done := make(chan error, 1)
+		go func() { done <- root.ExecuteContext(ctx) }()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "lineage-record-alert") {
+				t.Errorf("alert %s: err = %v, want a refusal naming lineage-record-alert", alert, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("alert %s: the agent started instead of refusing the alert", alert)
+		}
+		cancel()
+	}
+}
+
+// runAgent builds its store through newStore, so the operator's alert reaches
+// it: the seam sees the store before the (deliberately invalid) fencer config
+// stops the agent.
+func TestRunAgentBuildsItsStoreThroughNewStore(t *testing.T) {
+	var got *dcs.EtcdDCS
+	old := onStore
+	onStore = func(s *dcs.EtcdDCS) { got = s }
+	defer func() { onStore = old }()
+	cfg := config.Config{
+		NodeName: "n1", ClusterName: "c", EtcdEndpoints: []string{"127.0.0.1:1"},
+		PostgresConnURI: "postgres://x@127.0.0.1:1/db", DataDir: t.TempDir(),
+		LineageRecordAlert: 3 * dcs.MaxLeadershipRecords,
+		WeftEndpoint:       "127.0.0.1:1", // no TLS flag: runAgent refuses right after the store
+	}
+	if err := runAgent(context.Background(), cfg, time.Second); err == nil {
+		t.Fatal("runAgent started with an unauthenticated fencer")
+	}
+	if got == nil {
+		t.Fatal("runAgent never reached the store seam")
+	}
+	if want := 12 * dcs.MaxLeadershipRecords; got.RecordBound() != want {
+		t.Fatalf("runAgent's store bound = %d, want %d: it did not come from newStore", got.RecordBound(), want)
 	}
 }
 

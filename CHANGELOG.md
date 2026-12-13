@@ -46,6 +46,52 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   test enumerates every `Fuzz*` function to check it calls the guard, and
   `FuzzScanDescendant` has a committed corpus.
 
+### Fixed (follow-ups of #25 and #26)
+
+- A pending or cancelled lineage record that names a timeline is refused as a
+  bad record (`Record.validate`, TLI must be 0): `Continue(n1, t)` no longer
+  accepts a store whose cancelled record says TLI > t.
+- The leadership transaction reads at most the record bound, newest first; a
+  larger store is refused with `ErrLineageTooLarge` and nothing is written,
+  instead of reading every record in the transaction. The bound is derived from
+  the configured `--lineage-record-alert`: max(`dcs.MaxLeadershipRecords`, four
+  times the alert), capped at `dcs.MaxRecordBound` (16777216) so that bound + k
+  never wraps to a negative etcd limit (which etcd reads as unlimited); the flag
+  is range-checked at start (0, or 1 to `dcs.MaxRecordAlert`) and the agent
+  wires it to the store (`newStore`, tested). `ReadLineage` (used by the
+  reconcile paths) is bounded the same way and refuses a larger store with
+  `ErrLineageTooLarge`; a read truncated at the limit is caught by `resp.More`.
+  Tests count the keys the store returns (bound + 1 for the transaction, bound +
+  2 for `ReadLineage`: counter, marker and the records).
+- README: the "delete the oldest `rec/` keys" recovery is removed: it tears the
+  store (`Snapshot.Gap`, adoption and `Continue` refuse it). The recovery is a
+  restart with a higher `--lineage-record-alert`, covered by a test; a store
+  without its oldest records is refused, covered by a test. Past the bound the
+  standbys also stop streaming.
+- Wording corrected: the earlier note that an operator "was told long before"
+  the bound holds only at the default alert. Records are never compacted, so a
+  store past the bound refuses leadership permanently; the alert fires at the
+  alert count, which an operator may have raised, and no tool prunes the store.
+  The recovery is a restart with a higher alert (see the README). Known gap, not fixed here:
+  `MaxRecordBytes` is checked after a response arrives and the etcd client's
+  default receive limit is about 2 GiB, so a store of huge records is still read
+  whole by the client before it is refused.
+- Tests: the fuzz-corpus guard is checked on the syntax tree (one rule: a
+  top-level `Require(f, ...)` call, with no earlier statement that returns,
+  jumps or names the `*testing.F` other than a bare `f.Helper()`; decoys
+  refused, six more added), found by
+  walking the module instead of a per-package list, and a
+  `testdata/fuzz/<Name>` directory with no target is reported; the cold-start
+  refusal test asserts that the WAL gate stopped the recovery, not only the
+  value; `FuzzScanDescendant` asserts a property and its duplicate empty corpus
+  entry is gone; `lowerBound` has a test of its timeline-0 case; the superseded
+  rows of `round4_test.go` assert the refusal kind of the gate they target.
+- Tests: `fuzzcorpus.Unguarded` also refuses a `f.Fuzz` inside an `if` before
+  the check, a helper that calls `f.Fuzz` or returns before its check, and a
+  helper defined in more than one file or under a build constraint; the
+  module-wide test asserts the postgres, lineage and dcs packages each hold
+  targets; `Require` has a test of its failure and its message.
+
 ## [v0.8.0] — 2026-12-13
 
 ### Fixed (W1e review round 5)
@@ -116,7 +162,8 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   the walreceiver and fences a node whose Postgres is still primary; a seed retry
   adopts the store's own bound record instead of writing a second one; a failed
   cancellation of a pending record is kept in memory only, retried by the next
-  `BeginPromotion` and lost on restart, and is not retried after it loses its
+  `BeginPromotion` and by every `AnnounceMember` (`dcs/dcs.go:347`) and lost on
+  restart, and is not retried after it loses its
   compare-and-swap; `--data-dir` is
   required; `promote` is refused under a `restore_command` before any record.
   Known limits, not fixed: a candidate that loses the election after its

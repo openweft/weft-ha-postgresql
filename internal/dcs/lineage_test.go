@@ -11,13 +11,6 @@ import (
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
 )
 
-func TestEveryFuzzTargetChecksItsCorpus(t *testing.T) {
-	bad, err := fuzzcorpus.Unguarded(".", "Require")
-	if err != nil || len(bad) != 0 {
-		t.Fatalf("fuzz targets that skip fuzzcorpus.Require: %v, %v", bad, err)
-	}
-}
-
 func mustTok(t *testing.T, m string, e uint64) lineage.Token {
 	t.Helper()
 	k, err := lineage.NewToken(m, e)

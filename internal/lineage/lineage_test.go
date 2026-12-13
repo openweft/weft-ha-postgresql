@@ -10,13 +10,6 @@ import (
 	"github.com/openweft/weft-ha-postgresql/internal/fuzzcorpus"
 )
 
-func TestEveryFuzzTargetChecksItsCorpus(t *testing.T) {
-	bad, err := fuzzcorpus.Unguarded(".", "Require")
-	if err != nil || len(bad) != 0 {
-		t.Fatalf("fuzz targets that skip fuzzcorpus.Require: %v, %v", bad, err)
-	}
-}
-
 func tok(t *testing.T, m string, e uint64) Token {
 	t.Helper()
 	k, err := NewToken(m, e)

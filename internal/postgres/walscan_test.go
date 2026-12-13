@@ -698,6 +698,18 @@ func FuzzScanDescendant(f *testing.F) {
 		if err := os.WriteFile(filepath.Join(dir, walFileName(4, segno, testGeom.Seg)), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, _ = scanParentWAL(dir, 2, []uint32{3, 4}, 3*testGeom.Seg+1+off%(testGeom.Seg-1), testGeom)
+		holds, err := scanParentWAL(dir, 2, []uint32{3, 4}, 3*testGeom.Seg+1+off%(testGeom.Seg-1), testGeom)
+		if err != nil && holds {
+			t.Fatalf("holds with an error: %v", err)
+		}
+		// A file past the switch segment is judged by its first page alone: the
+		// scan may claim the member's WAL only if that page is a valid first page
+		// of a descendant timeline (3 or 4) at this very address.
+		if holds && !atS {
+			h, ok := parsePageHeader(data, tliRange{3, 4}, segno*testGeom.Seg, testGeom, true)
+			if !ok || (h.tli != 3 && h.tli != 4) {
+				t.Fatalf("holds on a file whose first page is not a descendant's: %+v, %v", h, ok)
+			}
+		}
 	})
 }

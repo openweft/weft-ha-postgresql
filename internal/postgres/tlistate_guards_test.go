@@ -655,6 +655,19 @@ func TestParseHistory(t *testing.T) {
 // A member is admitted on T only while the files of pg_wal hold no valid WAL
 // past the switch point the higher timeline's history records for T; with WAL
 // there, with a scan that cannot decide, or with nothing known, it is refused.
+func TestLowerBound_TimelineZeroIsRefusedWhenEveryFactIsZero(t *testing.T) {
+	// parseControlFacts accepts 0 for all three lower bounds, so no other case
+	// of lowerBound can refuse timeline 0 here: only its own case does.
+	f := controlFacts{SystemID: ctlSysID}
+	err := f.lowerBound(0)
+	if err == nil || !strings.Contains(err.Error(), "timeline 0") {
+		t.Fatalf("lowerBound(0) with all-zero facts = %v; want a refusal naming timeline 0", err)
+	}
+	if err := f.lowerBound(1); err != nil {
+		t.Errorf("lowerBound(1) with all-zero facts = %v; want nil", err)
+	}
+}
+
 func TestLowerBound_AncestorTimelineAdmission(t *testing.T) {
 	mk := func(sw map[uint32]uint64) controlFacts {
 		return controlFacts{SystemID: ctlSysID, CheckpointLSN: 100, CheckpointTLI: 2, WaldirMaxTLI: 3, Lineage: lineage{Switch: sw, scan: noWAL}}

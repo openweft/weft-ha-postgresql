@@ -43,6 +43,44 @@ const MaxRecordBytes = 4096
 // shows a promotion loop long before the store's quota matters.
 const DefaultRecordAlert = 10000
 
+// MaxLeadershipRecords is the floor of the bound on the records the leadership
+// transaction and ReadLineage read: four times the default alert. The bound in
+// force is the larger of this floor and four times the configured alert
+// (SetRecordAlert), so it is always above the alert. A store above it is refused
+// with ErrLineageTooLarge instead of read whole. Records are never compacted: a
+// store past the bound loses leadership until the agents restart with a higher
+// --lineage-record-alert (see the README); the records are never deleted.
+const MaxLeadershipRecords = 4 * DefaultRecordAlert
+
+// MaxRecordAlert is the largest alert the agent accepts, and MaxRecordBound the
+// largest bound: every bound+k used as an etcd limit stays far below the int64
+// range, where a wrapped limit (<= 0) would mean "unlimited".
+const (
+	MaxRecordAlert = 1 << 22
+	MaxRecordBound = 4 * MaxRecordAlert
+)
+
+// ValidateRecordAlert refuses an alert the bound cannot follow: negative, or
+// above MaxRecordAlert. 0 keeps the default.
+func ValidateRecordAlert(n int) error {
+	if n < 0 || n > MaxRecordAlert {
+		return fmt.Errorf("lineage-record-alert %d is out of range: 0 (the default) or 1..%d", n, MaxRecordAlert)
+	}
+	return nil
+}
+
+// boundFor is the record bound for an alert: max(floor, 4*alert), capped at
+// MaxRecordBound. alert <= 0 means the default.
+func boundFor(alert, floor int) int {
+	if alert <= 0 {
+		alert = DefaultRecordAlert
+	}
+	if alert > MaxRecordAlert {
+		return MaxRecordBound
+	}
+	return min(max(floor, 4*alert), MaxRecordBound)
+}
+
 // Record is one lineage record. A pending, bound or cancelled record covers one
 // epoch (From == To == Token.Epoch); a continued record covers a range.
 type Record struct {
@@ -70,6 +108,9 @@ var (
 	// ErrSuperseded means the store records a later timeline than the one a
 	// member asked to continue on: that member's timeline was left.
 	ErrSuperseded = errors.New("dcs: the lineage store records a later timeline")
+	// ErrLineageTooLarge means the store holds more records than a leadership
+	// transaction reads: nothing is written and no leadership is taken.
+	ErrLineageTooLarge = errors.New("dcs: the lineage store holds more records than a leadership transaction reads")
 	// ErrBadRecord is a record that does not decode or break an invariant.
 	ErrBadRecord = errors.New("dcs: bad lineage record")
 )
@@ -123,6 +164,11 @@ func (r Record) validate() error {
 		}
 		if r.Kind == KindBound && (r.TLI <= r.Parent || r.Switch == 0) {
 			return bad("bound record: timeline %d, parent %d, switch %d", r.TLI, r.Parent, r.Switch)
+		}
+		// A pending record has no timeline yet and a cancellation writes none: one
+		// that names a timeline would read as a later timeline to Superseded.
+		if r.Kind != KindBound && r.TLI != 0 {
+			return bad("%s record names timeline %d", r.Kind, r.TLI)
 		}
 	case KindContinued:
 		if r.TLI == 0 || r.Parent != 0 || r.P != 0 || r.Switch != 0 {
@@ -395,9 +441,15 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	if _, _, err := d.connect(ctx); err != nil {
 		return Snapshot{}, err
 	}
-	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix())
+	// The counter and the marker sort before the records: the bound plus those two
+	// keys is all a store within the bound holds. Anything more is reported by
+	// More, which is what refuses a truncated read, not the margin arithmetic.
+	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
+	}
+	if resp.More {
+		return Snapshot{}, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
 	}
 	var s Snapshot
 	for _, kv := range kvsOf(resp) {
@@ -415,6 +467,9 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 			}
 			if k != d.recKey(r.From) {
 				return Snapshot{}, fmt.Errorf("%s: %w: stored under the wrong epoch", k, ErrBadRecord)
+			}
+			if len(s.Records) >= d.recordLimit() {
+				return Snapshot{}, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
 			}
 			s.Records = append(s.Records, r)
 		}
@@ -438,7 +493,9 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		key := ownKey
 		resp, err := d.client.Txn(ctx).Then(
 			clientv3.OpGet(d.counterKey()),
-			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend)),
+			// One record beyond the bound proves the store exceeds it: the read never
+			// returns more than limit+1 records, however many the store holds.
+			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(d.fetchLimit(1))),
 			clientv3.OpGet(ownKey),
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
@@ -479,6 +536,9 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		// cancellation, which the last record alone does not show.
 		var all []Record
 		kvs := txnKvs(resp, 1)
+		if len(kvs) > d.recordLimit() {
+			return 0, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
+		}
 		for _, kv := range kvs {
 			r, err := DecodeRecord(kv.Value)
 			if err != nil {
@@ -490,6 +550,12 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			r := all[0]
 			if r.To != n {
 				return 0, fmt.Errorf("%w: last record ends at %d, the counter is %d", ErrBadRecord, r.To, n)
+			}
+			// Every epoch 1..counter must lie in a record: a store without its
+			// oldest (superseding) records must not let a leader continue a
+			// superseded timeline.
+			if gerr := (Snapshot{Counter: n, Records: all}).Gap(); gerr != nil {
+				return 0, fmt.Errorf("%w: %v", ErrBadRecord, gerr)
 			}
 			last, lastRev = &r, kvs[0].ModRevision
 			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(string(kvs[0].Key)), "=", lastRev))
@@ -554,6 +620,31 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 	}
 	return 0, ErrLineageConflict
 }
+
+// recordLimit is the most records a leadership transaction reads.
+func (d *EtcdDCS) recordLimit() int {
+	if d.maxRecords > 0 {
+		return d.maxRecords
+	}
+	floor := MaxLeadershipRecords
+	if d.floor > 0 {
+		floor = d.floor
+	}
+	return boundFor(d.alert, floor)
+}
+
+// fetchLimit is the etcd limit of a read that must see the bound plus extra
+// keys. etcd reads a limit <= 0 as unlimited, so it must stay positive: the
+// bound is capped at MaxRecordBound for that.
+func (d *EtcdDCS) fetchLimit(extra int) int64 { return int64(d.recordLimit()) + int64(extra) }
+
+// RecordBound is the record bound in force.
+func (d *EtcdDCS) RecordBound() int { return d.recordLimit() }
+
+// SetRecordAlert tells the store the alert threshold the operator configured
+// (0 keeps the default), from which the record bound derives. Call it before
+// the store is used.
+func (d *EtcdDCS) SetRecordAlert(n int) { d.alert = n }
 
 // sameMember reports whether an election key's value names the same member.
 func sameMember(value []byte, self Member) bool {

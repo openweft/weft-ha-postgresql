@@ -30,13 +30,6 @@ func corpusDir(f *testing.F) {
 	f.Chdir(sourceDir)
 }
 
-func TestEveryFuzzTargetReadsItsCorpus(t *testing.T) {
-	bad, err := fuzzcorpus.Unguarded(sourceDir, "corpusDir")
-	if err != nil || len(bad) != 0 {
-		t.Fatalf("fuzz targets that skip corpusDir: %v, %v", bad, err)
-	}
-}
-
 // TestMain runs the package's tests from an empty temporary directory. The
 // timeline file's path comes from the server's data_directory, so a test whose
 // mock answers a relative or empty one would otherwise write

@@ -225,6 +225,14 @@ func TestReadWalGeometry_BinaryMajorIsJudgedFirst(t *testing.T) {
 	}
 }
 
+func TestBinaryMajor_EmptyOutputIsRefused(t *testing.T) {
+	for _, out := range []string{"", " \n\t"} {
+		if m, err := binaryMajor([]byte(out)); !errors.Is(err, errControlData) {
+			t.Errorf("binaryMajor(%q) = %d, %v; want errControlData", out, m, err)
+		}
+	}
+}
+
 func TestReadWalGeometry_ControlVersionLineRefusals(t *testing.T) {
 	dd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dd, "PG_VERSION"), []byte("17\n"), 0o600); err != nil {
