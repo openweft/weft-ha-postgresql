@@ -7,7 +7,101 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed (W1e review round 5)
+
+- `Continue`'s in-transaction check decides on every lineage record it reads
+  (`Snapshot.Superseded`), not on the last one: a cancelled record (TLI 0) behind
+  a bound child of the timeline no longer lets a superseded primary lead.
+- `Resign` and `WriteSync` are guarded by the election key's lease (with its
+  creation revision): after a takeover the replaced process neither deletes the
+  new holder's leader key nor writes the sync key.
+- Tests: `TestReviewH_SupersededPrimaryMustNotCampaign` has rows where the
+  `Last()` gate does not fire, so `mayContinue`'s `Superseded` gate is tested on
+  its own.
+- Known limit, not fixed (liveness, fail-closed): a pending record that is never
+  resolved blocks the primary of its parent timeline until a human steps in. Two
+  ways to get one: a crash between `BeginPromotion` and `RecordPending`
+  (`reconcile.go:568-576`), and a failed cancellation lost on restart
+  (`dcs/lineage.go`, orphans are in memory only). `Superseded` reads a pending
+  record as leaving its parent (`dcs/lineage.go:228-230`), and a candidate that
+  never returns is "missing" to `keyedGate` (`reconcile.go:693-695`). An
+  orphaned pending record of an OLDER parent does not refuse `Continue`, but the
+  cold-start gate (`reconcile/lineage.go:274`, last non-cancelled record must be
+  the own token) still refuses on it: it is kept, because such a record may be a
+  promotion in flight that forks the timeline, and refusing is the safe answer.
+
+### Fixed (W1e review round 4)
+
+- A primary without a leader key no longer leads a timeline the store, a live
+  member or the sync key says was left (`ErrSuperseded`, `Snapshot.Superseded`),
+  on every cold-start `Continue` path.
+- A rolled-back or torn store is not taken for an empty one; an unreadable
+  member list proves nothing.
+- `Record.Member` (continued records only): a partial seed is taken back by its
+  writer only. Older releases cannot read records carrying `member`
+  (`DisallowUnknownFields`), and legacy records without it are not taken back.
+- `Seed` and `PublishLineage` are guarded by the election key's lease, so a
+  replaced process cannot write.
+- `Proves` counts bound records only: a continued record cannot vouch for a
+  loser that committed it before learning it lost.
+
+### Added (v0.8.0, not yet released)
+
+- Lineage tokens (W1e), after `SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`
+  (go-supervise/supervisor). Every promotion draws a token `member/epoch/random`
+  from the store (`BeginPromotion`, refused with `ErrNotWon` unless the caller
+  still wins), records it as pending in `weft.lineage` in the data directory
+  BEFORE `pg_promote`, then binds it to the new timeline in the store and the
+  node. A node that cannot prove its timeline is on a known lineage refuses to
+  campaign or to stream; a fork among members is refused, never merged. The
+  bind decision after a crash is an offline function over the data directory
+  (`pg_wal`, `*.history`, `postmaster.pid`); a segment of an unproven timeline is
+  quarantined, never deleted. New flags: `--data-dir`, `--lineage-record-alert`.
+  New metrics: `lineage_refusals_total{reason}`, `lineage_records`.
+  A standby that finds the leader's token differs from its own for a timeline
+  id stops the walreceiver (`ALTER SYSTEM RESET primary_conninfo` and a reload),
+  so the fork is refused in effect, not only in the log. A pending promotion
+  that stays in recovery past `DefaultPromoteWait` (2 minutes) fences the node;
+  the next tick decides from the data directory with Postgres down. A false
+  `pg_promote` is not an error: `bindNode`'s outcome (a) (history file present,
+  bound) or (b) (segment without history, cancelled) decides, and tests run the
+  false answer and the decision together.
+- Round 3 of the review of the W1e change (spec `SUPERVISOR.md:2849-2873 @
+  12462b76c4fc8447fd23b286d0c987fb2e21445b`):
+  a restarted leader takes over its own member's election key in place, so the
+  upgrade seed runs across a restart and on timeline 2 or more; a hole is adopted
+  from the leader's list only after a follower tick behind the same leader on an
+  earlier timeline, otherwise the store must prove it; a lineage refusal stops
+  the walreceiver and fences a node whose Postgres is still primary; a seed retry
+  adopts the store's own bound record instead of writing a second one; a failed
+  cancellation of a pending record is kept in memory only, retried by the next
+  `BeginPromotion` and lost on restart, and is not retried after it loses its
+  compare-and-swap; `--data-dir` is
+  required; `promote` is refused under a `restore_command` before any record.
+  Known limits, not fixed: a candidate that loses the election after its
+  transaction committed has burned an epoch (a bounded liveness cost, one per lost
+  attempt); the promote-wait bound restarts with the process (`pendingSince` is in
+  memory); two live processes of one member steal the election key from each
+  other. A local primary that finds no leader key on timeline 2 or more (lease
+  expired before the restart) campaigns through the same seeded leadership
+  transaction as a takeover, only when the store holds no record or proves its own
+  token; a lineage that conflicts with the store or a member (fork) refuses and
+  alerts, and an unprovable one refuses as unproven.
+  Limits: a hand promotion must set the adoption-off marker; a sibling fork
+  pre-dating the upgrade is not detected by the seed; `restore_command` must
+  stay empty; the `unfence` pre-hook lives in the supervisor repository and is
+  not implemented here; live adoption is a per-tick compare and merge of the
+  leader's published list; `Continue` is used only by the seed (no
+  non-promoting leadership path exists); a pending entry on a node that is up
+  in recovery waits and is not cancelled until Postgres is down.
+  PostgreSQL 19 is refused: v0.8.0 fails closed on PG19 members until v0.9.0.
+  PG19 has a new pg_control layout (PG_CONTROL_VERSION 1905), so rule 3 reads
+  every PG19 member as "cannot read"; nothing for PG19 is implemented here.
+
 ### Fixed
+
+- `Promote` no longer returns an error when `pg_promote` returns false (the
+  server may still be promoting): it logs a WARNING and the lineage bind decides.
 
 - `restore_command` gate. A standby with a non-empty effective `restore_command`
   (read from the running server before each announcement and before

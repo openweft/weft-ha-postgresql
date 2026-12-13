@@ -182,3 +182,25 @@ func TestColdStart_FreshnessNeedsNoSQL(t *testing.T) {
 		t.Error("a timeline outside the history was admitted")
 	}
 }
+
+// F5: the check made before phase 1 also refuses a set restore_command, so a
+// refused promotion never reaches the store (no pending record to cancel).
+func TestPromotePrivilege_RefusesARestoreCommandBeforeAnyRecord(t *testing.T) {
+	for _, tc := range []struct{ name, value, queryErr string }{
+		{"set", "cp /archive/%f %p", ""},
+		{"unreadable", "", "boom"},
+	} {
+		dsn, sqls := startRecordingMock(t, []mockQuery{promotePrivAnswer("t", ""), restoreAnswer(tc.value, tc.queryErr)})
+		c := NewLocalController(dsn, slogDiscard())
+		err := c.PromotePrivilege(newCtx(t))
+		c.Close()
+		if !errors.Is(err, ErrRestoreCommand) {
+			t.Errorf("%s: err = %v; want ErrRestoreCommand", tc.name, err)
+		}
+		for _, s := range sqls.all() {
+			if strings.Contains(s, "pg_promote(wait") {
+				t.Errorf("%s: pg_promote was called", tc.name)
+			}
+		}
+	}
+}

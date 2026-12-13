@@ -46,8 +46,14 @@ type fakePG struct {
 	timelineErr     error    // Timeline fails with it
 	notStreaming    []string // standbys with no pg_stat_replication row in 'streaming'
 	streamErr       error    // StreamingAmong fails with it
+	streamKeeps     bool     // ... and still returns the whole answer
 	privErr         error    // PromotePrivilege refuses with it
 	privCalls       int      // PromotePrivilege calls
+	stopCalls       int      // StopStreaming calls
+	stopErr         error    // StopStreaming fails with it
+	promoteErr      error    // Promote fails with it
+
+	ln lineageFake // lineage tokens (lineage_test.go)
 }
 
 func (f *fakePG) AllowAsyncFallback() bool { return f.allowAsync }
@@ -71,14 +77,17 @@ func (f *fakePG) Timeline(ctx context.Context) (uint32, error) {
 // StreamingAmong returns the names not listed in notStreaming.
 func (f *fakePG) StreamingAmong(ctx context.Context, names []string) ([]string, error) {
 	f.streamCalls++
-	if f.streamErr != nil {
-		return nil, f.streamErr
-	}
 	var out []string
 	for _, n := range names {
 		if !contains(f.notStreaming, n) {
 			out = append(out, n)
 		}
+	}
+	if f.streamErr != nil {
+		if f.streamKeeps {
+			return out, f.streamErr // the answer is whole, the error is still reported
+		}
+		return nil, f.streamErr
 	}
 	return out, nil
 }
@@ -118,6 +127,9 @@ func (f *fakePG) PromotePrivilege(ctx context.Context) error {
 }
 func (f *fakePG) Promote(ctx context.Context) error {
 	record(f.events, "pg:promote")
+	if f.promoteErr != nil {
+		return f.promoteErr
+	}
 	f.promoted = true
 	f.role = postgres.RolePrimary
 	return nil
@@ -125,6 +137,10 @@ func (f *fakePG) Promote(ctx context.Context) error {
 func (f *fakePG) Demote(ctx context.Context, upstream string) error {
 	f.demotedTo = upstream
 	return nil
+}
+func (f *fakePG) StopStreaming(ctx context.Context) error {
+	f.stopCalls++
+	return f.stopErr
 }
 func (f *fakePG) ConfigureSyncStandbys(ctx context.Context, standbys []string) error {
 	f.configured++
@@ -175,20 +191,27 @@ type fakeDCS struct {
 	frozen     map[string]bool // members whose announcement never advances
 	membersErr map[int]error   // Members call number (1-based) -> error
 	membersN   int
+	leaderErr  error // Leader fails with it (not ErrNoLeader)
 
 	rawTimelines bool                                          // Members keeps Timeline 0 instead of stamping 1 on it
 	script       func(call int, out []dcs.Member) []dcs.Member // rewrites Members' answer (call is 1-based)
 
-	sync     *dcs.SyncState
-	syncRev  int64
-	syncErr  error
-	writeErr error
-	writes   int
-	events   *[]string
+	sync      *dcs.SyncState
+	syncRev   int64
+	syncErr   error
+	syncKeeps bool // ReadSync fails with syncErr and still returns the key
+	writeErr  error
+	writes    int
+	events    *[]string
+
+	ld lineageDCSFake // lineage tokens (lineage_test.go)
 }
 
 func (f *fakeDCS) ReadSync(ctx context.Context) (dcs.SyncState, int64, bool, error) {
 	if f.syncErr != nil {
+		if f.syncKeeps && f.sync != nil {
+			return *f.sync, f.syncRev, true, f.syncErr // the key is whole, the error is still reported
+		}
 		return dcs.SyncState{}, 0, false, f.syncErr
 	}
 	if f.sync == nil {
@@ -243,6 +266,9 @@ func (f *fakeDCS) Resign(ctx context.Context) error {
 	return nil
 }
 func (f *fakeDCS) Leader(ctx context.Context) (dcs.Member, bool, error) {
+	if f.leaderErr != nil {
+		return dcs.Member{}, false, f.leaderErr
+	}
 	if !f.hasLeader {
 		return dcs.Member{}, false, dcs.ErrNoLeader
 	}

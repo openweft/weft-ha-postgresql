@@ -137,6 +137,8 @@ func agentCmd() *cobra.Command {
 	f.IntVar(&cfg.EtcdSessionTTLSec, "etcd-session-ttl", 20, "etcd lease TTL in seconds (failover floor)")
 	f.DurationVar(&cfg.FenceTimeout, "fence-timeout", 30*time.Second, "wait-for-stopped timeout during fencing")
 	f.BoolVar(&cfg.AllowAsyncFallback, "allow-async-fallback", false, "when no off-DC standby exists, write an empty synchronous_standby_names (asynchronous, RPO 0 NOT guaranteed) instead of blocking commits")
+	f.StringVar(&cfg.DataDir, "data-dir", "", "local Postgres data directory (lineage tokens: weft.lineage, offline timeline bind)")
+	f.IntVar(&cfg.LineageRecordAlert, "lineage-record-alert", 0, "alert when the lineage records in the store exceed this count (0 = default)")
 	f.DurationVar(&period, "reconcile-interval", 5*time.Second, "reconcile loop interval")
 	return cmd
 }
@@ -154,7 +156,8 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 	defer stop()
 
 	pg := postgres.NewLocalController(cfg.PostgresConnURI, log,
-		postgres.WithAllowAsyncFallback(cfg.AllowAsyncFallback))
+		postgres.WithAllowAsyncFallback(cfg.AllowAsyncFallback),
+		postgres.WithDataDir(cfg.DataDir))
 	defer pg.Close()
 
 	store := dcs.NewEtcdDCS(cfg.EtcdEndpoints, cfg.ClusterName, cfg.EtcdSessionTTLSec, log)
@@ -212,6 +215,7 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 			"api", cfg.APIAddr, "metrics", cfg.MetricsAddr)
 
 		r := reconcile.New(pg, store, fencer, period, log)
+		r.SetRecordAlert(cfg.LineageRecordAlert)
 		// selfFn rebuilds the Member identity every tick so a hot-edit of
 		// the conn URI (e.g. password rotation) takes effect on the next
 		// reconcile without restarting the daemon.

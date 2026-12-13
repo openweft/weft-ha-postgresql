@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/openweft/weft-ha-postgresql/internal/lineage"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
 )
@@ -43,6 +44,10 @@ type Member struct {
 	// announced together with LSN: positions on different timelines are not
 	// comparable, so failover compares (Timeline, LSN). Zero means unknown.
 	Timeline uint32 `json:"timeline,omitempty"`
+	// Lineage is the member's BOUND lineage list in its text form
+	// (lineage.List.Marshal without the pending entry): the leader publishes it
+	// on its leader key, a copy for live adoption (W1e). Empty on timeline 1.
+	Lineage string `json:"lineage,omitempty"`
 	// Version is the etcd ModRevision of the member's record, filled by Members
 	// and never written. The store revision only grows (the per-key version
 	// restarts at 1 when a lease expiry deletes and re-creates the key), so a
@@ -106,6 +111,27 @@ type DCS interface {
 	// WriteSync replaces the sync state if its revision is still prevRev
 	// (0 = create only if absent); otherwise it returns ErrSyncConflict.
 	WriteSync(ctx context.Context, st SyncState, prevRev int64) error
+	// Lineage tokens (W1e), SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3.
+
+	// BeginPromotion makes the caller leader and, in the same transaction,
+	// writes the pending record (τ, parent, P): phase 1. ErrNotWon when another
+	// node holds the election (the record is then cancelled).
+	BeginPromotion(ctx context.Context, self Member, parent uint32, p uint64) (lineage.Token, error)
+	// BindPromotion adds (t, switch point) to the record: phase 2. Idempotent.
+	BindPromotion(ctx context.Context, tok lineage.Token, t, parent uint32, switchPoint uint64) error
+	// CancelPromotion cancels a pending record (outcome b). Idempotent.
+	CancelPromotion(ctx context.Context, tok lineage.Token) error
+	// Continue is the leadership of a member that does not promote.
+	// It returns the epoch of the leadership.
+	Continue(ctx context.Context, self Member, t uint32, tok *lineage.Token) (uint64, error)
+	// Seed writes the upgrade seed over the leader's own continued record.
+	Seed(ctx context.Context, tok lineage.Token, t, parent uint32, switchPoint uint64) error
+	// SetAdoptionOff writes the marker a human sets after a restore.
+	SetAdoptionOff(ctx context.Context, reason string) error
+	// PublishLineage republishes the leader key with self.Lineage.
+	PublishLineage(ctx context.Context, self Member) error
+	// ReadLineage reads the counter, the records and the marker.
+	ReadLineage(ctx context.Context) (Snapshot, error)
 	// Close releases the etcd client + concurrency.Session (drops the lease).
 	Close() error
 }
@@ -124,6 +150,10 @@ type EtcdDCS struct {
 	client   *clientv3.Client
 	session  *concurrency.Session
 	election *concurrency.Election
+	// orphans are pending records whose cancellation failed (the store was
+	// unreachable): retried at every announcement, so a record no node owns does
+	// not stay pending and block the adoption of its parent timeline.
+	orphans []lineage.Token
 }
 
 // NewEtcdDCS returns a DCS backed by the given etcd endpoints for one cluster.
@@ -219,10 +249,26 @@ func (d *EtcdDCS) Campaign(ctx context.Context, self Member) error {
 // holding leadership is a no-op.
 func (d *EtcdDCS) Resign(ctx context.Context) error {
 	d.mu.Lock()
-	elec := d.election
+	elec, sess, cli := d.election, d.session, d.client
 	d.mu.Unlock()
-	if elec == nil {
+	if elec == nil || sess == nil {
 		return nil
+	}
+	if key := elec.Key(); key != "" {
+		// The key is deleted only while it is still this process's: a takeover
+		// keeps the creation revision and moves the key to the new process's
+		// lease, so the old process's Resign must not remove it.
+		tx, err := cli.Txn(ctx).If(
+			clientv3.Compare(clientv3.CreateRevision(key), "=", elec.Rev()),
+			clientv3.Compare(clientv3.LeaseValue(key), "=", int64(leaseOf(sess))),
+		).Then(clientv3.OpDelete(key)).Commit()
+		if err != nil {
+			return fmt.Errorf("resign: %w", err)
+		}
+		if !tx.Succeeded {
+			d.log.Info("resign skipped: the leader key is no longer this process's")
+			return nil
+		}
 	}
 	if err := elec.Resign(ctx); err != nil {
 		return fmt.Errorf("resign: %w", err)
@@ -298,6 +344,7 @@ func (d *EtcdDCS) Observe(ctx context.Context) (<-chan Member, error) {
 // the session expires (e.g. the node is fenced), so Members() naturally
 // surfaces only live members.
 func (d *EtcdDCS) AnnounceMember(ctx context.Context, self Member) error {
+	d.retryOrphans(ctx)
 	sess, _, err := d.connect(ctx)
 	if err != nil {
 		return err
@@ -370,7 +417,7 @@ func (d *EtcdDCS) ReadSync(ctx context.Context) (SyncState, int64, bool, error) 
 // never campaigned (or whose session was rebuilt, which has an empty key)
 // gets ErrNotLeader.
 func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) error {
-	_, elec, err := d.connect(ctx)
+	sess, elec, err := d.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -385,6 +432,8 @@ func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) er
 	resp, err := d.client.Txn(ctx).
 		If(
 			clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+			// A takeover keeps the creation revision on the new process's lease.
+			clientv3.Compare(clientv3.LeaseValue(elec.Key()), "=", int64(leaseOf(sess))),
 			clientv3.Compare(clientv3.ModRevision(key), "=", prevRev),
 		).
 		Then(clientv3.OpPut(key, string(val))).
@@ -396,7 +445,7 @@ func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) er
 	if !resp.Succeeded {
 		// The Else branch read the election key: gone or recreated means we
 		// are no longer the leader; otherwise the sync key moved.
-		if g := resp.Responses[0].GetResponseRange(); g == nil || len(g.Kvs) == 0 || g.Kvs[0].CreateRevision != elec.Rev() {
+		if g := resp.Responses[0].GetResponseRange(); g == nil || len(g.Kvs) == 0 || g.Kvs[0].CreateRevision != elec.Rev() || g.Kvs[0].Lease != int64(leaseOf(sess)) {
 			return ErrNotLeader
 		}
 		return ErrSyncConflict
