@@ -283,6 +283,23 @@ func TestReadLineageRefusesATruncatedReadByMore(t *testing.T) {
 	}
 }
 
+// Without the adoption-off marker, counter and bound+1 records are bound+2 keys:
+// the read is not truncated (no More) and only the record count refuses it.
+func TestReadLineageRefusesOneRecordOverTheBoundWithoutAMarker(t *testing.T) {
+	const bound = 4
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "fu-nomarker", nil)
+	st.maxRecords = bound
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, bound+1)
+	if s, err := st.ReadLineage(ctx); !errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("ReadLineage of %d records, bound %d = %d records, %v; want ErrLineageTooLarge", bound+1, bound, len(s.Records), err)
+	}
+}
+
 // The recovery the README names: a store the bound refuses is accepted again
 // once the agents restart with a higher alert. Nothing is deleted.
 func TestAHigherAlertAcceptsTheStoreTheBoundRefused(t *testing.T) {
