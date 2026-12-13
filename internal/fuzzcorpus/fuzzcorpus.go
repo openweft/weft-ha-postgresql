@@ -114,8 +114,9 @@ func unguarded(pkgs map[string]*ast.Package) []string {
 					continue
 				}
 				param := fuzzParam(fd)
-				gi := guardIndex(fd.Body.List, param, qual, helpers)
-				if param == "" || gi < 0 || gi > fuzzIndex(fd.Body.List, param) {
+				// guardIndex refuses a guard that follows any use of the target's
+				// own f (an f.Fuzz included), so no ordering test is left to make.
+				if param == "" || guardIndex(fd.Body.List, param, qual, helpers) < 0 {
 					out = append(out, fd.Name.Name)
 				}
 			}
@@ -258,27 +259,6 @@ func fuzzParam(fd *ast.FuncDecl) string {
 		return ""
 	}
 	return ps[0].Names[0].Name
-}
-
-// fuzzIndex is the index of the top-level `param.Fuzz(...)` statement, or the
-// length of the list when there is none.
-func fuzzIndex(stmts []ast.Stmt, param string) int {
-	for i, s := range stmts {
-		es, ok := s.(*ast.ExprStmt)
-		if !ok {
-			continue
-		}
-		call, ok := es.X.(*ast.CallExpr)
-		if !ok {
-			continue
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Fuzz" {
-			if id, ok := sel.X.(*ast.Ident); ok && id.Name == param {
-				return i
-			}
-		}
-	}
-	return len(stmts)
 }
 
 // guardIndex is the index of the first top-level statement that is a call of
