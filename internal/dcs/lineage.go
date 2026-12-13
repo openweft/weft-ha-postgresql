@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"sort"
 	"strconv"
@@ -26,6 +27,8 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Record kinds.
@@ -446,7 +449,7 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	// More, which is what refuses a truncated read, not the margin arithmetic.
 	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
+		return Snapshot{}, fmt.Errorf("read lineage: %w", tooLarge(err))
 	}
 	if resp.More {
 		return Snapshot{}, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
@@ -500,7 +503,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
 		if err != nil {
-			return 0, fmt.Errorf("read lineage counter: %w", err)
+			return 0, fmt.Errorf("read lineage counter: %w", tooLarge(err))
 		}
 		var n uint64
 		// A node that already leads (the upgrade seed continues a leadership it
@@ -637,6 +640,35 @@ func (d *EtcdDCS) recordLimit() int {
 // keys. etcd reads a limit <= 0 as unlimited, so it must stay positive: the
 // bound is capped at MaxRecordBound for that.
 func (d *EtcdDCS) fetchLimit(extra int) int64 { return int64(d.recordLimit()) + int64(extra) }
+
+// recvOverhead is the room a response keeps beyond its records: the counter,
+// the adoption-off marker (its reason is free text), election keys.
+const recvOverhead = 256 << 10
+
+// recvLimit is the largest response the etcd client accepts, in bytes: the most
+// keys a lineage read fetches (the bound plus its proof keys) times the most a
+// key can weigh (a record of MaxRecordBytes, its key, and the per-key metadata),
+// plus recvOverhead. The count bound alone does not bound bytes: etcd's client
+// default is 2 GiB, so a few huge records would be read whole before
+// DecodeRecord refused them. gRPC refuses an over-limit message from its
+// length prefix, before reading the body. The limit is fixed when the client is
+// dialled, so SetRecordAlert must come first; it is clamped to MaxInt32.
+func (d *EtcdDCS) recvLimit() int {
+	perKey := int64(MaxRecordBytes) + int64(len(d.recPrefix())) + 20 + 96
+	total := (int64(d.recordLimit())+3)*perKey + recvOverhead
+	if total > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int(total)
+}
+
+// tooLarge reports an etcd response refused by the byte cap as ErrLineageTooLarge.
+func tooLarge(err error) error {
+	if status.Code(err) == codes.ResourceExhausted {
+		return fmt.Errorf("%w: a response above the byte cap: %v", ErrLineageTooLarge, err)
+	}
+	return err
+}
 
 // RecordBound is the record bound in force.
 func (d *EtcdDCS) RecordBound() int { return d.recordLimit() }

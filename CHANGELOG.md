@@ -7,6 +7,19 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Security
+
+- Lineage store reads are bounded in bytes, not only in record count (#29).
+  The etcd client is dialled with `MaxCallRecvMsgSize` = (bound + 3 keys) x
+  (`MaxRecordBytes` + key + metadata) + 256 KiB, clamped to `math.MaxInt32`;
+  gRPC refuses a larger response from its length prefix, and `ReadLineage` and
+  the leadership transaction report it as `ErrLineageTooLarge`. Before, a few
+  huge records were read whole (the client default is about 2 GiB) before
+  `DecodeRecord` refused them. A single capped response, not paged reads, so
+  the `Gap()` and `resp.More` checks still see one consistent snapshot. At the
+  largest alerts the clamp equals etcd's own default (no protection there); the
+  cap is fixed at dial time, so `SetRecordAlert` must precede the first use.
+
 ### Added
 
 - PostgreSQL 19 (replaces the v0.8.0 refusal of PG19 members). WAL page magic
