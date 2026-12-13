@@ -448,10 +448,10 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	// keys is all a store within the bound holds. Anything more is reported by
 	// More, which is what refuses a truncated read, not the margin arithmetic.
 	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
+	if over := tooLarge(err); over != nil {
+		return Snapshot{}, over
+	}
 	if err != nil {
-		if over := tooLarge(err); over != nil {
-			return Snapshot{}, over
-		}
 		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
 	}
 	if resp.More {
@@ -505,10 +505,10 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpGet(ownKey),
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
+		if over := tooLarge(err); over != nil {
+			return 0, over
+		}
 		if err != nil {
-			if over := tooLarge(err); over != nil {
-				return 0, over
-			}
 			return 0, fmt.Errorf("read lineage counter: %w", err)
 		}
 		var n uint64
