@@ -82,6 +82,7 @@ func corpusDir(f *testing.F) {
 
 func FuzzDirect(f *testing.F) {
 	<-ready
+	other.Fuzz(nil) // another receiver's Fuzz is not this target's Fuzz
 	fuzzcorpus.Require(f, "")
 	<-ready
 	f.Add(1)
