@@ -449,7 +449,10 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	// More, which is what refuses a truncated read, not the margin arithmetic.
 	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("read lineage: %w", tooLarge(err))
+		if over := tooLarge(err); over != nil {
+			return Snapshot{}, over
+		}
+		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
 	}
 	if resp.More {
 		return Snapshot{}, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
@@ -503,7 +506,10 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
 		if err != nil {
-			return 0, fmt.Errorf("read lineage counter: %w", tooLarge(err))
+			if over := tooLarge(err); over != nil {
+				return 0, over
+			}
+			return 0, fmt.Errorf("read lineage counter: %w", err)
 		}
 		var n uint64
 		// A node that already leads (the upgrade seed continues a leadership it
@@ -662,12 +668,13 @@ func (d *EtcdDCS) recvLimit() int {
 	return int(total)
 }
 
-// tooLarge reports an etcd response refused by the byte cap as ErrLineageTooLarge.
+// tooLarge reports an etcd response refused by the byte cap as
+// ErrLineageTooLarge, and any other error as nil.
 func tooLarge(err error) error {
 	if status.Code(err) == codes.ResourceExhausted {
 		return fmt.Errorf("%w: a response above the byte cap: %v", ErrLineageTooLarge, err)
 	}
-	return err
+	return nil
 }
 
 // RecordBound is the record bound in force.

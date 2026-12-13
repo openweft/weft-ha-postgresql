@@ -156,7 +156,7 @@ func TestRecvLimitGrowsWithTheBoundAndClamps(t *testing.T) {
 	if got := huge.recvLimit(); got != math.MaxInt32 {
 		t.Fatalf("recvLimit(bound MaxInt32) = %d, want the clamp %d", got, math.MaxInt32)
 	}
-	if err := tooLarge(errors.New("boom")); err.Error() != "boom" {
-		t.Fatalf("tooLarge changed an unrelated error: %v", err)
+	if err := tooLarge(errors.New("boom")); err != nil {
+		t.Fatalf("tooLarge took an unrelated error for a byte refusal: %v", err)
 	}
 }
