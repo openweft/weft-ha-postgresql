@@ -660,11 +660,18 @@ const (
 	// first created, each a Member JSON); the budget is the larger, since no
 	// response carries both.
 	recvValues = 2
-	// recvSlack covers what the per-key budget does not: the response headers
-	// (four ranges in the leadership transaction), the counts, the counter, and the
-	// framing and key of the election values. About 1.2 KB at most, measured by
-	// TestRecvLimitCoversTheLargestLegitimateResponses.
-	recvSlack = 4 << 10
+	// respHeader is a ResponseHeader at its widest: cluster, member and term as
+	// 10-byte varints, the revision as 9, four tag bytes, in a length field.
+	respHeader = 1 + 1 + (4 + 3*10 + 9)
+	// rangeFixed is what a range response holds besides its keys: the header, the
+	// count (a tag and a 9-byte varint) and the more flag.
+	rangeFixed = respHeader + (1 + 9) + 2
+	// recvHeaders covers the fixed part of a response that no key or value
+	// accounts for, in the leadership transaction, the larger of the two: its
+	// header, its flag, and four ranges, each in an operation wrapper whose two
+	// length fields take up to 5 bytes each (a response is under 2 GiB). The keys,
+	// which grow with the cluster name, are not here: recvSlack adds them.
+	recvHeaders = respHeader + 2 + 4*(2*(1+5)+rangeFixed)
 	// kvOverhead is the fixed protobuf size of one key-value besides its key and
 	// value: the four int64 fields (create revision, mod revision, version, lease),
 	// each a tag byte and a varint of at most 9 bytes, revisions being non-negative.
@@ -684,6 +691,32 @@ func varintLen(n int) int {
 // its length and its content.
 func lenField(n int) int { return 1 + varintLen(n) + n }
 
+// counterValueBytes is the longest counter value: a uint64 in decimal.
+const counterValueBytes = 20
+
+// maxElectionKey is the longest election key: the prefix, a slash and a lease ID
+// in hexadecimal, 16 digits at most.
+func (d *EtcdDCS) maxElectionKey() string { return d.electionPrefix() + "/ffffffffffffffff" }
+
+// valueFrame is the protobuf size of one key-value of the given key and value
+// length, as a field of a range response.
+func valueFrame(keyLen, valueLen int) int {
+	return lenField(lenField(keyLen) + lenField(valueLen) + kvOverhead)
+}
+
+// recvSlack is what a response holds besides the records and the values that
+// recvValues counts: the fixed headers, the counter, and the key and framing of
+// the election values (the leadership transaction reads two) or of the marker
+// (ReadLineage reads one), whichever is larger. The keys all begin with the
+// cluster name, which nothing bounds, so they are measured here and not left to
+// a constant: a long name once made the margin negative.
+func (d *EtcdDCS) recvSlack() int {
+	counter := valueFrame(len(d.counterKey()), counterValueBytes)
+	election := valueFrame(len(d.maxElectionKey()), maxStoredValue) - maxStoredValue
+	marker := valueFrame(len(d.offKey()), maxStoredValue) - maxStoredValue
+	return recvHeaders + counter + max(2*election, marker)
+}
+
 // recvLimit is the largest response the etcd client accepts, in bytes: the
 // bound plus the proof keys the reads fetch (the leadership transaction reads
 // bound+1 records and two election keys, ReadLineage bound+2 keys), each record
@@ -698,7 +731,7 @@ func lenField(n int) int { return 1 + varintLen(n) + n }
 func (d *EtcdDCS) recvLimit() int {
 	keyLen := len(d.recKey(math.MaxUint64))
 	perKey := int64(lenField(lenField(keyLen) + lenField(MaxRecordBytes) + kvOverhead))
-	total := (int64(d.recordLimit())+1)*perKey + recvValues*maxStoredValue + recvSlack
+	total := (int64(d.recordLimit())+1)*perKey + recvValues*maxStoredValue + int64(d.recvSlack())
 	if total > math.MaxInt32 {
 		return math.MaxInt32
 	}
