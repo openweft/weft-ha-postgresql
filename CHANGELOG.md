@@ -11,9 +11,15 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 - Lineage store reads are bounded in bytes, not only in record count (#29).
   The etcd client is dialled with `MaxCallRecvMsgSize` = (bound + 3 keys) x
-  (`MaxRecordBytes` + key + metadata) + 256 KiB, clamped to `math.MaxInt32`;
-  gRPC refuses a larger response from its length prefix, and `ReadLineage` and
-  the leadership transaction report it as `ErrLineageTooLarge`. Before, a few
+  (`MaxRecordBytes` + longest key + 64 bytes of framing) + three values of
+  1.5 MiB (the adoption-off marker and the two election keys, etcd's default
+  `--max-request-bytes`) + 64 KiB, clamped to `math.MaxInt32` (the first
+  version budgeted 256 KiB for all of those and left 97 KB of margin at the
+  minimum bound; `TestRecvLimitCoversTheLargestLegitimateResponses` now holds
+  the cap against real protobuf sizes). gRPC refuses a larger response from its
+  length prefix, and `ReadLineage` and the leadership transaction report it as
+  `ErrLineageTooLarge`, with the cause wrapped; only the client receive-size
+  refusal counts, not a send-size or `ENHANCE_YOUR_CALM` `ResourceExhausted`. Before, a few
   huge records were read whole (the client default is about 2 GiB) before
   `DecodeRecord` refused them. A single capped response, not paged reads, so
   the `Gap()` and `resp.More` checks still see one consistent snapshot. At the

@@ -154,9 +154,13 @@ also stop streaming, and nothing is written. The recovery is to restart the
 agents with a higher `--lineage-record-alert`, which raises the bound (tested
 by `TestAHigherAlertAcceptsTheStoreTheBoundRefused`); do not delete `rec/`
 keys. The reads are bounded in bytes too: the etcd client refuses any response
-above (bound + 3 keys) x (4096 bytes + key) + 256 KiB (clamped to 2 GiB - 1),
-from its length prefix and before reading the body, and that refusal is
-`ErrLineageTooLarge` as well (`TestLineageReadsRefuseAByteBombWithoutReadingIt`). Raise the alert before the store gets there. Keep `restore_command` empty; a hand
+above (bound + 1 keys) x (4096 bytes + longest key + 64 bytes of framing) +
+three values of 1.5 MiB (the adoption-off marker and the two election keys, at
+etcd's default `--max-request-bytes`) + 64 KiB (clamped to 2 GiB - 1), from its
+length prefix and before reading the body, and that refusal is
+`ErrLineageTooLarge` as well (`TestLineageReadsRefuseAByteBombWithoutReadingIt`,
+`TestRecvLimitCoversTheLargestLegitimateResponses`). The cap is fixed when the
+client is dialled: a later `SetRecordAlert` does not change it. Raise the alert before the store gets there. Keep `restore_command` empty; a hand
 promotion must set the adoption-off marker. A standby that sees another token
 for a timeline id also stops its walreceiver, and a promotion stuck in
 recovery for more than two minutes fences the node.

@@ -8,7 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // byteKV sums the bytes of every value a range of the store RETURNS, so the
@@ -75,7 +79,9 @@ func fillHuge(t *testing.T, st *EtcdDCS, n, size int) {
 // Dropping MaxCallRecvMsgSize returns the bytes (byteKV counts them), dropping
 // the tooLarge mapping turns the refusal into a bare gRPC error.
 func TestLineageReadsRefuseAByteBombWithoutReadingIt(t *testing.T) {
-	const bound, held, size = 2, 8, 1 << 20
+	// 1.4 MiB each (under etcd's put limit): bound+1 of them are above the cap,
+	// which keeps room for three maximal values.
+	const bound, held, size = 4, 8, 1400 * 1024
 	old := debug.SetMemoryLimit(1 << 30)
 	t.Cleanup(func() { debug.SetMemoryLimit(old) })
 	ep := startEmbeddedEtcd(t)
@@ -145,9 +151,9 @@ func TestLineageReadsAcceptABoundedStoreOfMaximalRecords(t *testing.T) {
 func TestRecvLimitGrowsWithTheBoundAndClamps(t *testing.T) {
 	small := &EtcdDCS{cluster: "c", maxRecords: 2}
 	large := &EtcdDCS{cluster: "c", maxRecords: 200}
-	floor := (2 + 3) * (MaxRecordBytes + len(small.recPrefix()))
-	if got := small.recvLimit(); got < floor || got > 1<<20 {
-		t.Fatalf("recvLimit(bound 2) = %d, want in [%d, 1 MiB]", got, floor)
+	floor := 3*(MaxRecordBytes+len(small.recPrefix())) + recvValues*maxStoredValue
+	if got := small.recvLimit(); got < floor || got > 8<<20 {
+		t.Fatalf("recvLimit(bound 2) = %d, want in [%d, 8 MiB]", got, floor)
 	}
 	if s, l := small.recvLimit(), large.recvLimit(); l-s < 190*MaxRecordBytes {
 		t.Fatalf("recvLimit(bound 200) = %d is not proportional to recvLimit(bound 2) = %d", l, s)
@@ -156,7 +162,74 @@ func TestRecvLimitGrowsWithTheBoundAndClamps(t *testing.T) {
 	if got := huge.recvLimit(); got != math.MaxInt32 {
 		t.Fatalf("recvLimit(bound MaxInt32) = %d, want the clamp %d", got, math.MaxInt32)
 	}
-	if err := tooLarge(errors.New("boom")); err != nil {
-		t.Fatalf("tooLarge took an unrelated error for a byte refusal: %v", err)
+}
+
+// Only the client's RECEIVE-size refusal is a byte refusal: another
+// ResourceExhausted (the send-size cap, an HTTP/2 ENHANCE_YOUR_CALM) says
+// nothing about the store, and the cause stays reachable behind the refusal.
+func TestTooLargeMatchesOnlyTheReceiveSizeRefusal(t *testing.T) {
+	recv := status.Error(codes.ResourceExhausted, "grpc: received message larger than max (3146043 vs. 283404)")
+	got := tooLarge(recv)
+	if !errors.Is(got, ErrLineageTooLarge) {
+		t.Fatalf("tooLarge(receive-size refusal) = %v, want ErrLineageTooLarge", got)
+	}
+	if !strings.Contains(got.Error(), "3146043") {
+		t.Fatalf("the cause is lost from %q", got)
+	}
+	if !errors.Is(got, recv) {
+		t.Fatalf("the cause is not wrapped (%%w) in %q", got)
+	}
+	for _, other := range []error{
+		status.Error(codes.ResourceExhausted, "trying to send message larger than max (3146043 vs. 283404)"),
+		status.Error(codes.ResourceExhausted, "transport: received GOAWAY ENHANCE_YOUR_CALM too_many_pings"),
+		status.Error(codes.Unavailable, "grpc: received message larger than max (1 vs. 0)"),
+		errors.New("boom"),
+		nil,
+	} {
+		if err := tooLarge(other); err != nil {
+			t.Errorf("tooLarge(%v) = %v, want nil", other, err)
+		}
+	}
+}
+
+// The cap is not luck: it covers the largest legitimate response of each read,
+// sized with the real protobuf encoding, at the minimum bound and above, with a
+// long key prefix, every varint at its maximum and election values at the
+// largest etcd stores.
+func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
+	hdr := &pb.ResponseHeader{ClusterId: math.MaxUint64, MemberId: math.MaxUint64, Revision: math.MaxInt64, RaftTerm: math.MaxUint64}
+	for _, bound := range []int{MaxLeadershipRecords, 200000} {
+		d := &EtcdDCS{cluster: strings.Repeat("c", 200), maxRecords: bound}
+		record := make([]byte, MaxRecordBytes)
+		huge := make([]byte, maxStoredValue)
+		kv := func(key string, val []byte) *mvccpb.KeyValue {
+			return &mvccpb.KeyValue{Key: []byte(key), Value: val, CreateRevision: math.MaxInt64, ModRevision: math.MaxInt64, Version: math.MaxInt64, Lease: math.MaxInt64}
+		}
+		recs := func(n int) []*mvccpb.KeyValue {
+			kvs := make([]*mvccpb.KeyValue, 0, n+2)
+			for i := 0; i < n; i++ {
+				kvs = append(kvs, kv(d.recKey(math.MaxUint64), record))
+			}
+			return kvs
+		}
+		// ReadLineage: the bound's records, the counter and the marker at its largest.
+		read := &pb.RangeResponse{Header: hdr, Count: math.MaxInt64, More: true,
+			Kvs: append(recs(bound), kv(d.counterKey(), []byte("18446744073709551615")), kv(d.offKey(), huge))}
+		// Leadership: bound+1 records, the node's own election key and the first created.
+		own, first := kv(d.electionPrefix()+"/ffffffffffffffff", huge), kv(d.electionPrefix()+"/ffffffffffffffff", huge)
+		rng := func(kvs ...*mvccpb.KeyValue) *pb.ResponseOp {
+			return &pb.ResponseOp{Response: &pb.ResponseOp_ResponseRange{ResponseRange: &pb.RangeResponse{Header: hdr, Count: math.MaxInt64, More: true, Kvs: kvs}}}
+		}
+		txn := &pb.TxnResponse{Header: hdr, Succeeded: true, Responses: []*pb.ResponseOp{
+			rng(recs(bound + 1)...), rng(own), rng(first)}}
+		limit := d.recvLimit()
+		for name, size := range map[string]int{"ReadLineage": read.Size(), "leadership transaction": txn.Size()} {
+			if size > limit {
+				t.Errorf("bound %d: the largest legitimate %s response is %d bytes, above the cap %d", bound, name, size, limit)
+			}
+			if size < limit/2 {
+				t.Errorf("bound %d: the cap %d is more than twice the largest %s response (%d): it protects nothing", bound, limit, name, size)
+			}
+		}
 	}
 }

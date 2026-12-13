@@ -21,6 +21,7 @@ import (
 	"path"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -647,32 +648,54 @@ func (d *EtcdDCS) recordLimit() int {
 // bound is capped at MaxRecordBound for that.
 func (d *EtcdDCS) fetchLimit(extra int) int64 { return int64(d.recordLimit()) + int64(extra) }
 
-// recvOverhead is the room a response keeps beyond its records: the counter,
-// the adoption-off marker (its reason is free text), election keys.
-const recvOverhead = 256 << 10
+const (
+	// maxStoredValue is the largest value etcd stores under its default
+	// --max-request-bytes (1.5 MiB): a value one put can write. An operator who
+	// raises that limit above the default must accept a response up to the new
+	// value per election key and marker.
+	maxStoredValue = 1536 * 1024
+	// recvValues is how many such values one response can hold beyond the
+	// records: the adoption-off marker (a free-text reason) of ReadLineage, and
+	// the two election keys (the node's own and the first created) of the
+	// leadership transaction, each holding a Member JSON.
+	recvValues = 3
+	// recvSlack covers the response header, the counts and the counter.
+	recvSlack = 64 << 10
+	// kvOverhead bounds the protobuf framing of one key-value: the tag and length
+	// of the key, the value and the entry, and five varints (create revision, mod
+	// revision, version, lease) of at most 10 bytes with their tags.
+	kvOverhead = 64
+)
 
-// recvLimit is the largest response the etcd client accepts, in bytes: the most
-// keys a lineage read fetches (the bound plus its proof keys) times the most a
-// key can weigh (a record of MaxRecordBytes, its key, and the per-key metadata),
-// plus recvOverhead. The count bound alone does not bound bytes: etcd's client
-// default is 2 GiB, so a few huge records would be read whole before
-// DecodeRecord refused them. gRPC refuses an over-limit message from its
-// length prefix, before reading the body. The limit is fixed when the client is
-// dialled, so SetRecordAlert must come first; it is clamped to MaxInt32.
+// recvLimit is the largest response the etcd client accepts, in bytes: the
+// bound plus the proof keys the reads fetch (the leadership transaction reads
+// bound+1 records and two election keys, ReadLineage bound+2 keys), each record
+// as heavy as can be (MaxRecordBytes, the longest key recKey builds, kvOverhead),
+// plus recvValues values at maxStoredValue and recvSlack. The count bound alone
+// does not bound bytes: etcd's client default is 2 GiB, so a few huge records
+// would be read whole before DecodeRecord refused them. gRPC refuses an
+// over-limit message from its length prefix, before reading the body. The limit
+// is fixed when the client is dialled, so SetRecordAlert must come first; it is
+// clamped to MaxInt32. TestRecvLimitCoversTheLargestLegitimateResponses holds it
+// against real protobuf sizes.
 func (d *EtcdDCS) recvLimit() int {
-	perKey := int64(MaxRecordBytes) + int64(len(d.recPrefix())) + 20 + 96
-	total := (int64(d.recordLimit())+3)*perKey + recvOverhead
+	perKey := int64(MaxRecordBytes) + int64(len(d.recKey(math.MaxUint64))) + kvOverhead
+	total := (int64(d.recordLimit())+1)*perKey + recvValues*maxStoredValue + recvSlack
 	if total > math.MaxInt32 {
 		return math.MaxInt32
 	}
 	return int(total)
 }
 
-// tooLarge reports an etcd response refused by the byte cap as
-// ErrLineageTooLarge, and any other error as nil.
+// tooLarge reports an etcd response refused by the client's receive-size cap as
+// ErrLineageTooLarge, keeping the cause wrapped, and any other error as nil: a
+// ResourceExhausted that is not that refusal (the send-size cap, an HTTP/2
+// ENHANCE_YOUR_CALM) says nothing about the store's size.
 func tooLarge(err error) error {
 	if status.Code(err) == codes.ResourceExhausted {
-		return fmt.Errorf("%w: a response above the byte cap: %v", ErrLineageTooLarge, err)
+		if strings.Contains(status.Convert(err).Message(), "received message larger than max") {
+			return fmt.Errorf("%w: a response above the byte cap: %w", ErrLineageTooLarge, err)
+		}
 	}
 	return nil
 }
