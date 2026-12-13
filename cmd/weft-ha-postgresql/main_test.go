@@ -49,6 +49,36 @@ func TestAgentRefusesTTLNotAboveThreeIntervals(t *testing.T) {
 	}
 }
 
+// The agent refuses, before it starts anything, a --cluster-name that the key
+// paths would alias or climb out of: the refusal belongs to Validate, and the
+// config test holds Validate alone, so this holds that the agent calls it.
+func TestAgentRefusesAnUnsafeClusterName(t *testing.T) {
+	for _, name := range []string{"a/../b", "..", "b/", strings.Repeat("c", config.MaxClusterName+1)} {
+		root := rootCmd()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs([]string{
+			"agent",
+			"--node-name", "n1", "--cluster-name", name, "--dc", "dc1",
+			"--etcd", "127.0.0.1:1", "--postgres-uri", "postgres://x@127.0.0.1:1/db",
+			"--data-dir", t.TempDir(),
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		done := make(chan error, 1)
+		go func() { done <- root.ExecuteContext(ctx) }()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "invalid config") || !strings.Contains(err.Error(), "cluster-name") {
+				t.Errorf("cluster-name %.20q: err = %v, want an invalid config refusal naming cluster-name", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("cluster-name %.20q: the agent started instead of refusing the name", name)
+		}
+		cancel()
+	}
+}
+
 // The agent hands --lineage-record-alert to the store (the bound follows it) and
 // refuses a value the bound cannot follow before starting anything.
 func TestAgentWiresTheLineageRecordAlert(t *testing.T) {

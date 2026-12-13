@@ -99,10 +99,16 @@ func hasControl(s string) bool {
 // store and one sync key. The rule is [A-Za-z0-9._-]+ and not "." or "..":
 // no "/" and no control character can occur, so the name is exactly one path
 // segment, which path.Join leaves unchanged, and two different accepted names
-// never share a prefix.
+// never share a prefix. The name is at most MaxClusterName bytes (a DNS
+// name's limit): it is in every etcd key, and above about 349000 bytes the
+// leadership transaction's request no longer fits etcd's request limit, so a
+// bound is what keeps that, and a refusal message that echoes the name, small.
 func ValidateClusterName(name string) error {
 	if name == "" {
 		return fmt.Errorf("cluster-name must not be empty")
+	}
+	if len(name) > MaxClusterName {
+		return fmt.Errorf("cluster-name is %d bytes; at most %d are allowed (it is in every etcd key): %s", len(name), MaxClusterName, preview(name))
 	}
 	if name == "." || name == ".." {
 		return fmt.Errorf("cluster-name must not be %q (a path segment that path.Join resolves)", name)
@@ -112,10 +118,24 @@ func ValidateClusterName(name string) error {
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
 		default:
-			return fmt.Errorf("cluster-name %q has the character %q at byte %d; only letters, digits, '.', '_' and '-' are allowed (it is one etcd key segment)", name, c, i)
+			return fmt.Errorf("cluster-name %s has the character %q at byte %d; only letters, digits, '.', '_' and '-' are allowed (it is one etcd key segment)", preview(name), c, i)
 		}
 	}
 	return nil
+}
+
+// MaxClusterName is the longest cluster name, in bytes.
+const MaxClusterName = 253
+
+// previewBytes is how much of a refused name an error message echoes.
+const previewBytes = 40
+
+// preview quotes name for a message, cut to previewBytes with "..." marking the cut.
+func preview(name string) string {
+	if len(name) <= previewBytes {
+		return fmt.Sprintf("%q", name)
+	}
+	return fmt.Sprintf("%q...", name[:previewBytes])
 }
 
 // Validate reports the first problem found with c, or nil if it is usable.

@@ -14,10 +14,8 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   the leadership transaction margin went negative past about 1200 characters.
   The slack is now derived from the actual key lengths plus a 323-byte allowance
   for the response headers, and the margin stays at 14-16 bytes at any name
-  length. No upper bound on the name is imposed: it is used only in etcd key
-  paths, and etcd limits only the request size (`--max-request-bytes`, 1.5 MiB).
-  The test runs with names of 200, 20000 and 200000 characters and also fails if
-  the margin exceeds 20 bytes.
+  length. The test runs with names of 200, 20000 and 200000 characters (the name
+  is now bounded, see below; the cap is still held beyond the bound).
 - **Possibly breaking config change:** `--cluster-name` is now refused unless it
   is `[A-Za-z0-9._-]+` and not `.` or `..` (#36). The name is joined into the
   etcd keys with `path.Join`, which cleans its result, so `a/../b`, `b/` and
@@ -29,6 +27,22 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   a non-ASCII character or any other character now fails at start-up and must be
   renamed, with its etcd keys migrated. The validator has a fuzz target with a
   committed corpus, and a test shows two accepted names never share a key.
+  The name is also limited to 253 bytes (#37): it is in every etcd key, and
+  above about 349000 bytes the leadership transaction's request no longer fits
+  etcd's request limit. A name of 254 bytes or more now fails at start-up too.
+  The refusal echoes at most the first 40 bytes of the name.
+- Follow-ups of the reviews of #34 and #36 (#37). etcd's SERVER refusing a
+  request above its own limit (same gRPC text as the client's receive cap,
+  "received message larger than max") is no longer reported as
+  `ErrLineageTooLarge`: the limit in the message tells them apart, and the
+  server's is a configuration error that names it, proved on an embedded etcd
+  with a lowered `--max-request-bytes`. The receive cap's margin is now
+  asserted exactly (14 or 16 bytes), so losing a term of the model (`more`,
+  `succeeded`, a byte of the header, a hex digit of the lease) turns the test
+  red; it was "at most 20". The dead `marker` term of the slack is gone, with a
+  test that two election frames are never smaller than it. `cfg.Validate()` in
+  the `agent` command is held by a CLI test. The resumed election uses the same
+  `.../leader/` key prefix as `concurrency.NewElection`.
 - The receive cap of the lineage reads is tight (#32). It budgets two values of
   1.5 MiB, not three (ReadLineage carries one, the marker; the leadership
   transaction two, the election lineages), computes the framing of a record
