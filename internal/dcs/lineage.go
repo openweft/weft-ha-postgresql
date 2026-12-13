@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"sort"
 	"strconv"
@@ -43,10 +44,26 @@ const MaxRecordBytes = 4096
 // shows a promotion loop long before the store's quota matters.
 const DefaultRecordAlert = 10000
 
-// MaxLeadershipRecords bounds the records the leadership transaction reads: it
-// is four times the alert, so an operator was told long before. A store above it
-// is refused with ErrLineageTooLarge instead of read whole.
+// MaxLeadershipRecords is the floor of the bound on the records the leadership
+// transaction and ReadLineage read: four times the default alert. The bound in
+// force is the larger of this floor and four times the configured alert
+// (SetRecordAlert), so it is always above the alert. A store above it is refused
+// with ErrLineageTooLarge instead of read whole. Records are never compacted: a
+// store past the bound loses leadership until an operator deletes the oldest
+// records by hand (see the README).
 const MaxLeadershipRecords = 4 * DefaultRecordAlert
+
+// boundFor is the record bound for an alert: max(floor, 4*alert), capped at
+// the largest int instead of overflowing. alert <= 0 means the default.
+func boundFor(alert, floor int) int {
+	if alert <= 0 {
+		alert = DefaultRecordAlert
+	}
+	if alert > math.MaxInt/4 {
+		return math.MaxInt
+	}
+	return max(floor, 4*alert)
+}
 
 // Record is one lineage record. A pending, bound or cancelled record covers one
 // epoch (From == To == Token.Epoch); a continued record covers a range.
@@ -408,7 +425,9 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	if _, _, err := d.connect(ctx); err != nil {
 		return Snapshot{}, err
 	}
-	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix())
+	// The counter and the marker sort before the records; two more keys than the
+	// bound, plus one, prove the store exceeds it without reading it whole.
+	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(int64(d.recordLimit())+3))
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
 	}
@@ -428,6 +447,9 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 			}
 			if k != d.recKey(r.From) {
 				return Snapshot{}, fmt.Errorf("%s: %w: stored under the wrong epoch", k, ErrBadRecord)
+			}
+			if len(s.Records) >= d.recordLimit() {
+				return Snapshot{}, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
 			}
 			s.Records = append(s.Records, r)
 		}
@@ -578,8 +600,13 @@ func (d *EtcdDCS) recordLimit() int {
 	if d.maxRecords > 0 {
 		return d.maxRecords
 	}
-	return MaxLeadershipRecords
+	return boundFor(d.alert, MaxLeadershipRecords)
 }
+
+// SetRecordAlert tells the store the alert threshold the operator configured
+// (0 keeps the default), from which the record bound derives. Call it before
+// the store is used.
+func (d *EtcdDCS) SetRecordAlert(n int) { d.alert = n }
 
 // sameMember reports whether an election key's value names the same member.
 func sameMember(value []byte, self Member) bool {

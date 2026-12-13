@@ -8,6 +8,7 @@ package fuzzcorpus
 import (
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -43,11 +44,19 @@ func Check(dir string) error {
 
 // Require fails the fuzz target f unless root/testdata/fuzz/<f.Name()> is a
 // directory with at least one entry. An empty root means the working directory.
-func Require(f *testing.F, root string) {
+func Require(f *testing.F, root string) { require(f, root) }
+
+// failer is what require needs of a *testing.F, so a test can hand it a fake.
+type failer interface {
+	Helper()
+	Name() string
+	Fatalf(format string, args ...any)
+}
+
+// require joins root and the corpus path: an empty root yields the relative
+// path, the working directory, with no special case.
+func require(f failer, root string) {
 	f.Helper()
-	if root == "" {
-		root = "."
-	}
 	if err := Check(filepath.Join(root, "testdata", "fuzz", f.Name())); err != nil {
 		f.Fatalf("%v: the target would run on its f.Add seeds alone", err)
 	}
@@ -60,6 +69,12 @@ func Require(f *testing.F, root string) {
 // not through a local variable of the same name), or a function of the package
 // whose own body does exactly that. A call under an if, in a closure, on a value
 // that merely has a method of that name, or after f.Fuzz, guards nothing.
+// Nothing may precede that call that could skip it or run the target first: any
+// statement before it that returns, or names f.Fuzz, or hands the *testing.F to
+// another call (a run(f) helper), voids the guard, in the target and in a
+// helper alike. A helper counts only when it is defined once in the package and
+// in a file no build constraint (tag or GOOS/GOARCH suffix) can leave out, so a
+// real helper beside a hollow one of the same name under another tag is refused.
 func Unguarded(dir string) ([]string, error) {
 	pkgs, err := parseTests(dir)
 	if err != nil {
@@ -71,18 +86,25 @@ func Unguarded(dir string) ([]string, error) {
 func unguarded(pkgs map[string]*ast.Package) []string {
 	var out []string
 	for _, p := range pkgs {
-		helpers := map[string]bool{}
-		for _, file := range p.Files {
+		defs := map[string]int{}
+		guards := map[string]bool{}
+		for name, file := range p.Files {
 			qual := qualifier(file)
+			fixed := !constrained(name)
 			for _, d := range file.Decls {
 				fd, ok := d.(*ast.FuncDecl)
 				if !ok || fd.Recv != nil || fd.Body == nil || strings.HasPrefix(fd.Name.Name, "Fuzz") {
 					continue
 				}
-				if param := fuzzParam(fd); param != "" && guardIndex(fd.Body.List, param, qual, nil) >= 0 {
-					helpers[fd.Name.Name] = true
+				defs[fd.Name.Name]++
+				if param := fuzzParam(fd); param != "" && fixed && guardIndex(fd.Body.List, param, qual, nil) >= 0 {
+					guards[fd.Name.Name] = true
 				}
 			}
+		}
+		helpers := map[string]bool{}
+		for n := range guards {
+			helpers[n] = defs[n] == 1
 		}
 		for _, file := range p.Files {
 			qual := qualifier(file)
@@ -147,6 +169,16 @@ func orphans(dir string, pkgs map[string]*ast.Package) ([]string, error) {
 // no target carries the name of. It also returns how many fuzz targets it saw,
 // so a walk that found nothing can be told from a clean one.
 func Audit(root string) (problems []string, targets int, err error) {
+	problems, per, err := audit(root)
+	for _, n := range per {
+		targets += n
+	}
+	return problems, targets, err
+}
+
+// audit is Audit with the fuzz target count of each directory that holds some.
+func audit(root string) (problems []string, targets map[string]int, err error) {
+	targets = map[string]int{}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -166,7 +198,7 @@ func Audit(root string) (problems []string, targets int, err error) {
 			for _, file := range pk.Files {
 				for _, dd := range file.Decls {
 					if fd, ok := dd.(*ast.FuncDecl); ok && fd.Recv == nil && strings.HasPrefix(fd.Name.Name, "Fuzz") {
-						targets++
+						targets[p]++
 					}
 				}
 			}
@@ -251,32 +283,88 @@ func fuzzIndex(stmts []ast.Stmt, param string) int {
 
 // guardIndex is the index of the first top-level statement that is a call of
 // Require (through qual) or of one of helpers, with param as its first argument;
-// -1 if there is none.
+// -1 if there is none, or if a statement before it is not clean (see cleanBefore).
 func guardIndex(stmts []ast.Stmt, param, qual string, helpers map[string]bool) int {
 	for i, s := range stmts {
-		es, ok := s.(*ast.ExprStmt)
-		if !ok {
-			continue
+		if isGuard(s, param, qual, helpers) {
+			return i
 		}
-		call, ok := es.X.(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			continue
-		}
-		if a, ok := call.Args[0].(*ast.Ident); !ok || a.Name != param {
-			continue
-		}
-		switch fn := call.Fun.(type) {
-		case *ast.SelectorExpr:
-			// Obj is nil for a name that resolves to no declaration of the file, which
-			// is what an import is; a local variable or parameter has one.
-			if x, ok := fn.X.(*ast.Ident); ok && qual != "" && x.Name == qual && x.Obj == nil && fn.Sel.Name == "Require" {
-				return i
-			}
-		case *ast.Ident:
-			if helpers[fn.Name] && (fn.Obj == nil || fn.Obj.Kind == ast.Fun) {
-				return i
-			}
+		if !cleanBefore(s, param) {
+			return -1
 		}
 	}
 	return -1
+}
+
+// cleanBefore reports whether s, placed before the guard, leaves the guard
+// certain to run first: it contains no return or goto (the guard could be
+// skipped), no call of Fuzz on param (the target would run before the check) and
+// no call that receives param as an argument (a run(f) helper that fuzzes).
+func cleanBefore(s ast.Stmt, param string) bool {
+	clean := true
+	ast.Inspect(s, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.ReturnStmt:
+			clean = false
+		case *ast.BranchStmt:
+			if x.Tok == token.GOTO {
+				clean = false
+			}
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Fuzz" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == param {
+					clean = false
+				}
+			}
+			for _, a := range x.Args {
+				if id, ok := a.(*ast.Ident); ok && id.Name == param {
+					clean = false
+				}
+			}
+		}
+		return clean
+	})
+	return clean
+}
+
+// isGuard reports whether s is a call of Require, or of a helper, with param as
+// its first argument.
+func isGuard(s ast.Stmt, param, qual string, helpers map[string]bool) bool {
+	es, ok := s.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return false
+	}
+	if a, ok := call.Args[0].(*ast.Ident); !ok || a.Name != param {
+		return false
+	}
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		// Obj is nil for a name that resolves to no declaration of the file, which
+		// is what an import is; a local variable or parameter has one.
+		x, ok := fn.X.(*ast.Ident)
+		return ok && qual != "" && x.Name == qual && x.Obj == nil && fn.Sel.Name == "Require"
+	case *ast.Ident:
+		return helpers[fn.Name] && (fn.Obj == nil || fn.Obj.Kind == ast.Fun)
+	}
+	return false
+}
+
+// constrained reports whether a build constraint (a //go:build line, or a
+// GOOS/GOARCH file-name suffix) can leave the file out of a build on some of the
+// platforms the module targets. A file that cannot be read counts as constrained.
+func constrained(file string) bool {
+	for _, p := range [][2]string{{"linux", "amd64"}, {"windows", "arm64"}, {"darwin", "arm64"}, {"js", "wasm"}, {"aix", "ppc64"}} {
+		ctx := build.Default
+		ctx.GOOS, ctx.GOARCH = p[0], p[1]
+		ctx.CgoEnabled = false
+		ok, err := ctx.MatchFile(filepath.Dir(file), filepath.Base(file))
+		if err != nil || !ok {
+			return true
+		}
+	}
+	return false
 }

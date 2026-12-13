@@ -51,10 +51,23 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 - A pending or cancelled lineage record that names a timeline is refused as a
   bad record (`Record.validate`, TLI must be 0): `Continue(n1, t)` no longer
   accepts a store whose cancelled record says TLI > t.
-- The leadership transaction reads at most `dcs.MaxLeadershipRecords` (four
-  times the alert) lineage records, newest first; a larger store is refused with
-  `ErrLineageTooLarge` and nothing is written, instead of reading every record
-  in the transaction.
+- The leadership transaction reads at most the record bound, newest first; a
+  larger store is refused with `ErrLineageTooLarge` and nothing is written,
+  instead of reading every record in the transaction. The bound is derived from
+  the configured `--lineage-record-alert`: max(`dcs.MaxLeadershipRecords`, four
+  times the alert), overflow-safe, so it is always strictly above the alert.
+  `ReadLineage` (used by the reconcile paths) is bounded the same way and
+  refuses a larger store with `ErrLineageTooLarge`. Tests count the keys the
+  store returns (bound + 1 for the transaction, bound + 3 for `ReadLineage`:
+  counter, marker and one proof record).
+- Wording corrected: the earlier note that an operator "was told long before"
+  the bound holds only at the default alert. Records are never compacted, so a
+  store past the bound refuses leadership permanently; the alert fires at the
+  alert count, which an operator may have raised, and no tool prunes the store.
+  The only recovery is manual (see the README). Known gap, not fixed here:
+  `MaxRecordBytes` is checked after a response arrives and the etcd client's
+  default receive limit is about 2 GiB, so a store of huge records is still read
+  whole by the client before it is refused.
 - Tests: the fuzz-corpus guard is checked on the syntax tree (a top-level call
   before `f.Fuzz`, on the package's own identifier, decoys refused), found by
   walking the module instead of a per-package list, and a
@@ -63,6 +76,11 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   value; `FuzzScanDescendant` asserts a property and its duplicate empty corpus
   entry is gone; `lowerBound` has a test of its timeline-0 case; the superseded
   rows of `round4_test.go` assert the refusal kind of the gate they target.
+- Tests: `fuzzcorpus.Unguarded` also refuses a `f.Fuzz` inside an `if` before
+  the check, a helper that calls `f.Fuzz` or returns before its check, and a
+  helper defined in more than one file or under a build constraint; the
+  module-wide test asserts the postgres, lineage and dcs packages each hold
+  targets; `Require` has a test of its failure and its message.
 
 ## [v0.8.0] — 2026-12-13
 

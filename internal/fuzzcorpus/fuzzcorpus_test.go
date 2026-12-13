@@ -1,6 +1,7 @@
 package fuzzcorpus
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,7 +81,9 @@ func corpusDir(f *testing.F) {
 }
 
 func FuzzDirect(f *testing.F) {
+	<-ready
 	fuzzcorpus.Require(f, "")
+	<-ready
 	f.Add(1)
 	f.Fuzz(func(t *testing.T, n int) {})
 }
@@ -162,10 +165,60 @@ func FuzzGuardedForReal(f *testing.F) {
 	realHelper(f)
 	f.Fuzz(func(t *testing.T, n int) {})
 }
+
+func run(f *testing.F) { f.Fuzz(func(t *testing.T, n int) {}); fuzzcorpus.Require(f, "") }
+
+func gated(f *testing.F) {
+	if testing.Short() {
+		return
+	}
+	fuzzcorpus.Require(f, "")
+}
+
+// f.Fuzz in a branch that returns, before the check.
+func FuzzFuzzInIf(f *testing.F) {
+	if testing.Short() {
+		f.Fuzz(func(t *testing.T, n int) {})
+		return
+	}
+	fuzzcorpus.Require(f, "")
+	f.Fuzz(func(t *testing.T, n int) {})
+}
+
+// A helper that fuzzes, placed before the check.
+func FuzzRunHelper(f *testing.F) {
+	run(f)
+	fuzzcorpus.Require(f, "")
+}
+
+// A helper that returns before its check.
+func FuzzEarlyReturnHelper(f *testing.F) {
+	gated(f)
+	f.Fuzz(func(t *testing.T, n int) {})
+}
+
+// The target itself returns before its check.
+func FuzzEarlyReturnTarget(f *testing.F) {
+	if testing.Short() {
+		return
+	}
+	fuzzcorpus.Require(f, "")
+	f.Fuzz(func(t *testing.T, n int) {})
+}
+
+// A goto is a way out of the straight line that reaches the check.
+func FuzzGotoBeforeTheCheck(f *testing.F) {
+	goto done
+done:
+	f.Add(1)
+	fuzzcorpus.Require(f, "")
+	f.Fuzz(func(t *testing.T, n int) {})
+}
 `)
 	got, err := Unguarded(dir)
-	want := []string{"FuzzAfterFuzz", "FuzzDeferred", "FuzzHollowHelper", "FuzzInsideClosure",
-		"FuzzMethodOfThatName", "FuzzNone", "FuzzOtherArgument", "FuzzShadowedHelper",
+	want := []string{"FuzzAfterFuzz", "FuzzDeferred", "FuzzEarlyReturnHelper", "FuzzEarlyReturnTarget",
+		"FuzzFuzzInIf", "FuzzGotoBeforeTheCheck", "FuzzHollowHelper", "FuzzInsideClosure",
+		"FuzzMethodOfThatName", "FuzzNone", "FuzzOtherArgument", "FuzzRunHelper", "FuzzShadowedHelper",
 		"FuzzShadowedPackage", "FuzzUnderIf"}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Unguarded = %v, %v\nwant            %v", got, err, want)
@@ -312,14 +365,130 @@ func TestEveryFuzzTargetOfTheModuleChecksItsCorpus(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		t.Fatalf("the module root is not two levels up: %v", err)
 	}
-	problems, targets, err := Audit(root)
+	problems, per, err := audit(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if targets < 10 {
-		t.Fatalf("the walk saw %d fuzz targets; the module has more, so it did not read them all", targets)
+	// Each package that carries fuzz targets must have been walked: a floor on
+	// the total would stay green when the walk skipped one of them.
+	for pkg, min := range map[string]int{"internal/postgres": 8, "internal/lineage": 2, "internal/dcs": 1} {
+		if got := per[filepath.Join(root, pkg)]; got < min {
+			t.Errorf("the walk saw %d fuzz targets in %s, want at least %d: it did not read the package", got, pkg, min)
+		}
+	}
+	if _, total, err := Audit(root); err != nil || total < 11 {
+		t.Fatalf("Audit saw %d fuzz targets (%v), want at least 11", total, err)
 	}
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
+
+// fakeF is a *testing.F stand-in that records the failure Require raises.
+type fakeF struct {
+	name   string
+	failed string
+}
+
+func (f *fakeF) Helper()      {}
+func (f *fakeF) Name() string { return f.name }
+func (f *fakeF) Fatalf(format string, args ...any) {
+	f.failed = fmt.Sprintf(format, args...)
+}
+
+func TestRequireFailsWithoutACorpusAndNamesIt(t *testing.T) {
+	root := t.TempDir()
+	f := &fakeF{name: "FuzzX"}
+	require(f, root)
+	if !strings.Contains(f.failed, filepath.Join(root, "testdata", "fuzz", "FuzzX")) || !strings.Contains(f.failed, "f.Add seeds alone") {
+		t.Fatalf("require on a missing corpus raised %q", f.failed)
+	}
+	dir := filepath.Join(root, "testdata", "fuzz", "FuzzX")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "seed"), []byte("go test fuzz v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &fakeF{name: "FuzzX"}
+	require(g, root)
+	if g.failed != "" {
+		t.Fatalf("require on a corpus raised %q", g.failed)
+	}
+	// An empty root is the working directory.
+	t.Chdir(root)
+	h := &fakeF{name: "FuzzX"}
+	require(h, "")
+	if h.failed != "" {
+		t.Fatalf("require with an empty root raised %q", h.failed)
+	}
+	k := &fakeF{name: "FuzzOther"}
+	require(k, "")
+	if k.failed == "" {
+		t.Fatal("require with an empty root found a corpus that is not there")
+	}
+}
+
+// writeTests writes name->source files into a fresh directory.
+func writeTests(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		src := "package p\n\n" + body
+		if strings.HasPrefix(body, "//go:build") {
+			src = body
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+const hdr = "import (\n\t\"testing\"\n\n\t\"" + "%s" + "\"\n)\n\n"
+
+// A helper defined twice, or only under a build tag, can be hollow on another
+// platform: the parser sees every file, the compiler one of them.
+func TestUnguardedRefusesAHelperThatABuildConstraintCanLeaveOut(t *testing.T) {
+	imp := strings.Replace(hdr, "%s", importPath, 1)
+	target := imp + "func FuzzA(f *testing.F) {\n\tcorpusDir(f)\n\tf.Fuzz(func(t *testing.T, n int) {})\n}\n"
+	real := imp + "func corpusDir(f *testing.F) { fuzzcorpus.Require(f, \"\") }\n"
+	hollow := "import \"testing\"\n\nfunc corpusDir(f *testing.F) { f.Helper() }\n"
+	for name, files := range map[string]map[string]string{
+		"real under linux, hollow elsewhere": {
+			"a_test.go": target, "real_test.go": "//go:build linux\n\npackage p\n\n" + real, "hollow_test.go": "//go:build !linux\n\npackage p\n\n" + hollow},
+		"real under a tag only": {
+			"a_test.go": target, "real_test.go": "//go:build linux\n\npackage p\n\n" + real},
+		"real under a file-name suffix": {
+			"a_test.go": target, "real_linux_test.go": real},
+		"defined twice in one package": {
+			"a_test.go": target, "real_test.go": real, "hollow_test.go": hollow},
+	} {
+		got, err := Unguarded(writeTests(t, files))
+		if err != nil && !strings.Contains(err.Error(), "redeclared") {
+			// a duplicate is a parse-level concern of the compiler, not of ParseDir
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got) != 1 || got[0] != "FuzzA" {
+			t.Errorf("%s: Unguarded = %v, want FuzzA refused", name, got)
+		}
+	}
+	// The same helper, defined once and unconstrained, in another file, is accepted.
+	got, err := Unguarded(writeTests(t, map[string]string{"a_test.go": target, "real_test.go": real}))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("a helper in its own unconstrained file = %v, %v; want accepted", got, err)
+	}
+}
+
+func TestConstrainedReadsTagsSuffixesAndMissingFiles(t *testing.T) {
+	dir := writeTests(t, map[string]string{
+		"plain_test.go":     "func A() {}\n",
+		"tagged_test.go":    "//go:build linux\n\npackage p\n",
+		"x_windows_test.go": "func B() {}\n",
+	})
+	for name, want := range map[string]bool{"plain_test.go": false, "tagged_test.go": true, "x_windows_test.go": true, "absent_test.go": true} {
+		if got := constrained(filepath.Join(dir, name)); got != want {
+			t.Errorf("constrained(%s) = %v, want %v", name, got, want)
+		}
 	}
 }

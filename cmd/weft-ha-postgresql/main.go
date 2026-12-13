@@ -162,6 +162,7 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 
 	store := dcs.NewEtcdDCS(cfg.EtcdEndpoints, cfg.ClusterName, cfg.EtcdSessionTTLSec, log)
 	defer func() { _ = store.Close() }()
+	store.SetRecordAlert(cfg.LineageRecordAlert)
 
 	// Wire the fencer. Configuration matrix :
 	//   --weft-endpoint absent              → NoopFencer (test only, loud warn)
