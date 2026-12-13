@@ -36,6 +36,11 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   view, listing or history that cannot be read once R is known is a refusal
   (`replayed-unreadable`), never a skip.
   The fallback that announced it is removed.
+- Tests: `TestMain` moves the package to an empty directory, so the committed
+  `testdata/fuzz` corpus was never read by plain `go test`; every fuzz target
+  now points at it, and seeds pin the LSN 32-bit bound and the history
+  ordering and child bound. The no-receiver refusal tests assert their own
+  reason (the mocks answer an absent view, so nothing earlier refuses).
 
 ## [v0.8.0] — 2026-12-13
 

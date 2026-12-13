@@ -185,7 +185,7 @@ func TestTimeline_NoUsablePathIsNotFresh(t *testing.T) {
 	var buf lockedBuf
 	c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 2, 0, 0),
 		{match: "data_directory", colName: "d", colOID: 25, value: "relative/dir"},
-		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slog.New(slog.NewTextHandler(&buf, nil)))
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(c.Close)
 	before := refusals(t, "no-path")
 	got, err := c.Timeline(newCtx(t))
@@ -207,23 +207,27 @@ func TestTimeline_NoUsablePathIsNotFresh(t *testing.T) {
 // the file can be missing or refused.
 func TestTimeline_NeverAnnouncesALowerTimelineThanItsOwn(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		file func(p string)
+		name, reason string
+		file         func(p string)
 	}{
-		{"file lost", nil},
-		{"file refused (restored from an older backup)", func(p string) { _ = writeTLIFile(p, rec(ctlSysID, 5000, 3)) }},
-		{"file unreadable", func(p string) { _ = os.WriteFile(p, []byte("not json"), 0o600) }},
+		{"file lost", "absent", nil},
+		{"file refused (restored from an older backup)", "mismatch", func(p string) { _ = writeTLIFile(p, rec(ctlSysID, 5000, 3)) }},
+		{"file unreadable", "unreadable", func(p string) { _ = os.WriteFile(p, []byte("not json"), 0o600) }},
 	} {
 		p := filepath.Join(t.TempDir(), "tli.json")
 		if tc.file != nil {
 			tc.file(p)
 		}
 		c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 2, 2, 0),
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(), WithTimelineFile(p))
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(), WithTimelineFile(p))
+		before := refusals(t, tc.reason)
 		got, err := c.Timeline(newCtx(t))
 		c.Close()
 		if err != nil || got != 0 {
 			t.Errorf("%s: timeline = %d, %v; want 0 (the checkpoint's 2 would under-state the real 3)", tc.name, got, err)
+		}
+		if refusals(t, tc.reason) != before+1 {
+			t.Errorf("%s: the %q refusal was not counted: refused by another gate", tc.name, tc.reason)
 		}
 	}
 }
@@ -738,11 +742,11 @@ func TestTimeline_CatchingUpMemberKeepsItsTimelineUntilItCrossesTheSwitchPoint(t
 // never announced as T+1 and never as T.
 func TestTimeline_SegmentOnNextTimelineWithoutHistoryIsNotFresh(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		file func(p string)
+		name, reason string
+		file         func(p string)
 	}{
-		{"record names T", func(p string) { _ = writeTLIFile(p, rec(ctlSysID, 100, 2)) }},
-		{"no record", nil},
+		{"record names T", "mismatch", func(p string) { _ = writeTLIFile(p, rec(ctlSysID, 100, 2)) }},
+		{"no record", "absent", nil},
 	} {
 		p := filepath.Join(t.TempDir(), "tli.json")
 		if tc.file != nil {
@@ -751,11 +755,15 @@ func TestTimeline_SegmentOnNextTimelineWithoutHistoryIsNotFresh(t *testing.T) {
 		// waldirMax 3: pg_ls_waldir names a segment on timeline 3 (the query counts
 		// segment names as well as .history files); the checkpoint is on 2.
 		c := NewLocalController(startMockPostgres(t, []mockQuery{walGate("t"), ctlAnswer(ctlSysID, 100, 2, 2, 3),
-			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}}), slogDiscard(), WithTimelineFile(p))
+			{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent}), slogDiscard(), WithTimelineFile(p))
+		before := refusals(t, tc.reason)
 		got, err := c.Timeline(newCtx(t))
 		c.Close()
 		if err != nil || got != 0 {
 			t.Errorf("%s: timeline = %d, %v; want 0 (refused, not fresh): neither 2 nor 3", tc.name, got, err)
+		}
+		if refusals(t, tc.reason) != before+1 {
+			t.Errorf("%s: the %q refusal was not counted: refused by another gate", tc.name, tc.reason)
 		}
 	}
 	if !strings.Contains(controlQuery, `[.]history`) || !strings.Contains(controlQuery, `{24}`) {

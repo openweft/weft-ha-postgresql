@@ -57,7 +57,10 @@ func TestTimeline_StoppedReceiverKeepsLastTimeline(t *testing.T) {
 // Cold start: the standby is still replaying local WAL, so even a cached
 // timeline is not vouched for; it announces 0 until its WAL has ended.
 func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
-	dsn := startMockPostgres(t, []mockQuery{walGate("f"), {match: "received_tli", colName: "tli", colOID: 25, value: "n"}})
+	// Everything after the gate answers well (facts, absent view, a cached value
+	// that passes every bound): only the gate itself can make this 0.
+	dsn := startMockPostgres(t, []mockQuery{walGate("f"), ctlAnswer(ctlSysID, 100, 1, 0, 0),
+		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent})
 	c := NewLocalController(dsn, slogDiscard())
 	t.Cleanup(c.Close)
 	c.lastTLI = 5

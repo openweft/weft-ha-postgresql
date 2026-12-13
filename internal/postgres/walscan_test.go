@@ -643,6 +643,7 @@ func TestWalGeomValid(t *testing.T) {
 }
 
 func FuzzParsePageHeader(f *testing.F) {
+	corpusDir(f)
 	f.Add(newSeg(testGeom, 2, 3).bytes()[:64], uint32(2), uint64(3<<20), true)
 	f.Add([]byte{}, uint32(0), uint64(0), false)
 	f.Fuzz(func(t *testing.T, b []byte, tli uint32, addr uint64, first bool) {
@@ -664,6 +665,7 @@ func FuzzParsePageHeader(f *testing.F) {
 
 // Whatever the file holds, the scan returns and never reads more than the segment.
 func FuzzScanSegment(f *testing.F) {
+	corpusDir(f)
 	s := twoRecs(2, 3)
 	s.rec(200)
 	f.Add(s.bytes()[:4096], uint64(endOff))
@@ -681,6 +683,7 @@ func FuzzScanSegment(f *testing.F) {
 
 // The same bytes as the file of a descendant, past and at the switch segment.
 func FuzzScanDescendant(f *testing.F) {
+	corpusDir(f)
 	s := twoRecs(3, 3)
 	s.rec(200)
 	f.Add(s.bytes()[:4096], uint64(endOff), true)

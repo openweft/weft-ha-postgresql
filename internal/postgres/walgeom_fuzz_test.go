@@ -33,6 +33,7 @@ func TestReadWalGeometry_VersionMismatchNamesBothVersions(t *testing.T) {
 }
 
 func FuzzParseLSN(f *testing.F) {
+	corpusDir(f)
 	for _, s := range []string{"0/0", "0/16B3748", "FFFFFFFF/FFFFFFFF", "1/", "/1", "", "g/1", "1/2/3", "100000000/0"} {
 		f.Add(s)
 	}
@@ -57,6 +58,7 @@ func FuzzParseLSN(f *testing.F) {
 }
 
 func FuzzParseHistory(f *testing.F) {
+	corpusDir(f)
 	for _, s := range []string{
 		"", "1\t0/3000060\tno recovery target specified\n",
 		"1\t0/3000060\tx\n2\t0/5000000\ty\n", "x\t0/0\t\n", "1\t0/zz\t\n", "\n\n", "1\t0/1",
@@ -105,6 +107,7 @@ func labelled(out []byte, name string) (n int, val string) {
 }
 
 func FuzzParseControlData(f *testing.F) {
+	corpusDir(f)
 	for _, s := range []string{
 		"", "Bytes per WAL segment: 16777216\nWAL block size: 8192\n",
 		"Bytes per WAL segment: x\nWAL block size: 8192\n",
@@ -133,6 +136,7 @@ func FuzzParseControlData(f *testing.F) {
 }
 
 func FuzzParseControlVersion(f *testing.F) {
+	corpusDir(f)
 	for _, s := range []string{
 		"", "pg_control version number: 1700\n", "pg_control version number: x\n",
 		"pg_control version number: 1\npg_control version number: 2\n",
@@ -156,8 +160,8 @@ func FuzzParseControlVersion(f *testing.F) {
 	})
 }
 
-// numEq reports whether s is the decimal text of v (leading zeros and a plus
-// sign allowed, as ParseUint does), judged with a fresh parse.
+// numEq reports whether s is the decimal text of v (leading zeros allowed; a
+// plus sign is not, ParseUint refuses it), judged with a fresh parse.
 func numEq(s string, v uint64) bool {
 	u, err := strconv.ParseUint(s, 10, 64)
 	return err == nil && u == v

@@ -17,6 +17,15 @@ var sourceDir string
 
 var realRunControlVersion func(context.Context, string) ([]byte, error)
 
+// corpusDir points a fuzz target at the package's testdata/fuzz. TestMain moves
+// the process to an empty directory, and the testing package reads the seed
+// corpus relative to the working directory, so without this every committed
+// corpus entry was silently never run by plain `go test`.
+func corpusDir(f *testing.F) {
+	f.Helper()
+	f.Chdir(sourceDir)
+}
+
 // TestMain runs the package's tests from an empty temporary directory. The
 // timeline file's path comes from the server's data_directory, so a test whose
 // mock answers a relative or empty one would otherwise write

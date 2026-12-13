@@ -220,8 +220,11 @@ so a hostile member name cannot alter the list.
   (no record ends at S, a record continues over S, an invalid page, a short
   file, more than 65536 directory entries) leaves it refused. The scan reads
   one segment per check and keeps nothing between checks.
-  Verified majors are PostgreSQL 16 and 17, and CI runs the real-WAL tests on
-  both (lanes `pgintegration (PG16)` and `pgintegration (PG17)`). The page magic
+  Verified majors are PostgreSQL 16, 17 and 19, and CI runs the real-WAL tests
+  on all three (lanes `pgintegration (PG16)`, `(PG17)` and `(PG19)`). PostgreSQL
+  18 is refused (unknown major: an alert, no file is scanned): its `pg_control`
+  version, WAL page magic and `xlp_info` mask are not verified here (no source
+  reading recorded, no 18 `pg_control` sample, no 18 lane). The page magic
   is derived once per scan from the major in `PG_VERSION` and the WAL geometry
   (segment size, block size) from `pg_controldata`, both read offline: nothing
   needs a running server. `pg_controldata` is the source because pg_control is
