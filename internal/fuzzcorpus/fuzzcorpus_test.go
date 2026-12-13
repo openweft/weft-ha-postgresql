@@ -255,13 +255,20 @@ func FuzzLiteralField(f *testing.F) {
 	runH(holder{f})
 	fuzzcorpus.Require(f, "")
 }
+
+// Only the bare f.Helper() may name f before the guard: another no-argument
+// method (Skip) is a use of the target, and the rule refuses it.
+func FuzzOtherNoArgumentMethod(f *testing.F) {
+	f.Skip()
+	fuzzcorpus.Require(f, "")
+}
 `)
 	got, err := Unguarded(dir)
 	want := []string{"FuzzAddressArgument", "FuzzAfterFuzz", "FuzzCopyThenFuzz", "FuzzDeferred",
 		"FuzzEarlyReturnHelper", "FuzzEarlyReturnTarget",
 		"FuzzFuzzInIf", "FuzzGotoBeforeTheCheck", "FuzzHollowHelper", "FuzzInsideClosure",
 		"FuzzLiteralField", "FuzzMethodOfThatName", "FuzzMethodValue", "FuzzMethodValueArgument",
-		"FuzzNone", "FuzzOtherArgument", "FuzzParenFuzz", "FuzzRunHelper", "FuzzShadowedHelper",
+		"FuzzNone", "FuzzOtherArgument", "FuzzOtherNoArgumentMethod", "FuzzParenFuzz", "FuzzRunHelper", "FuzzShadowedHelper",
 		"FuzzShadowedPackage", "FuzzUnderIf"}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Unguarded = %v, %v\nwant            %v", got, err, want)
