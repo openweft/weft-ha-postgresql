@@ -65,6 +65,10 @@ func Unguarded(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return unguarded(pkgs), nil
+}
+
+func unguarded(pkgs map[string]*ast.Package) []string {
 	var out []string
 	for _, p := range pkgs {
 		helpers := map[string]bool{}
@@ -96,7 +100,7 @@ func Unguarded(dir string) ([]string, error) {
 		}
 	}
 	sort.Strings(out)
-	return out, nil
+	return out
 }
 
 // Orphans lists the testdata/fuzz/<name> directories of dir that no Fuzz*
@@ -107,6 +111,10 @@ func Orphans(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return orphans(dir, pkgs)
+}
+
+func orphans(dir string, pkgs map[string]*ast.Package) ([]string, error) {
 	targets := map[string]bool{}
 	for _, p := range pkgs {
 		for _, file := range p.Files {
@@ -163,14 +171,10 @@ func Audit(root string) (problems []string, targets int, err error) {
 				}
 			}
 		}
-		bad, uerr := Unguarded(p)
-		if uerr != nil {
-			return uerr
-		}
-		for _, b := range bad {
+		for _, b := range unguarded(pkgs) {
 			problems = append(problems, fmt.Sprintf("%s: %s does not check its corpus", p, b))
 		}
-		orph, oerr := Orphans(p)
+		orph, oerr := orphans(p, pkgs)
 		if oerr != nil {
 			return oerr
 		}
@@ -249,9 +253,6 @@ func fuzzIndex(stmts []ast.Stmt, param string) int {
 // Require (through qual) or of one of helpers, with param as its first argument;
 // -1 if there is none.
 func guardIndex(stmts []ast.Stmt, param, qual string, helpers map[string]bool) int {
-	if param == "" {
-		return -1
-	}
 	for i, s := range stmts {
 		es, ok := s.(*ast.ExprStmt)
 		if !ok {

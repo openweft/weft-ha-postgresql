@@ -243,6 +243,64 @@ func TestAuditWalksTheTreeAndSkipsVendor(t *testing.T) {
 	}
 }
 
+func TestOrphansRefusesACorpusRootThatIsNotADirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "testdata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "testdata", "fuzz"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Orphans(dir); err == nil {
+		t.Fatalf("Orphans = %v, nil; want the read error, not a clean answer", got)
+	}
+}
+
+func TestAuditRefusesWhatItCannotRead(t *testing.T) {
+	if _, _, err := Audit(filepath.Join(t.TempDir(), "nope")); err == nil {
+		t.Error("a root that does not exist was read as clean")
+	}
+	unparsable := t.TempDir()
+	if err := os.WriteFile(filepath.Join(unparsable, "x_test.go"), []byte("package p\nfunc FuzzA( {"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Audit(unparsable); err == nil {
+		t.Error("a test file that does not parse was read as clean")
+	}
+	badCorpus := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badCorpus, "testdata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badCorpus, "testdata", "fuzz"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Audit(badCorpus); err == nil {
+		t.Error("a corpus root that is a file was read as clean")
+	}
+}
+
+// An import that cannot be called by name, and a target whose parameter is not a
+// *testing.F, guard nothing.
+func TestUnguardedRefusesABlankOrDotImportAndAForeignParameter(t *testing.T) {
+	for name, src := range map[string]string{
+		"blank import": "package p\n\nimport (\n\t\"testing\"\n\n\t_ \"" + importPath + "\"\n)\n\n" +
+			"func FuzzA(f *testing.F) {\n\t_.Require(f, \"\")\n}\n",
+		"dot import": "package p\n\nimport (\n\t\"testing\"\n\n\t. \"" + importPath + "\"\n)\n\n" +
+			"func FuzzA(f *testing.F) {\n\tRequire(f, \"\")\n}\n",
+		"parameter is a *testing.T": "package p\n\nimport (\n\t\"testing\"\n\n\t\"" + importPath + "\"\n)\n\n" +
+			"func FuzzA(f *testing.T) {\n\tfuzzcorpus.Require(f, \"\")\n}\n",
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "x_test.go"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Unguarded(dir)
+		if err != nil || len(got) != 1 || got[0] != "FuzzA" {
+			t.Errorf("%s: Unguarded = %v, %v; want FuzzA", name, got, err)
+		}
+	}
+}
+
 // TestEveryFuzzTargetOfTheModuleChecksItsCorpus is the enumeration: it walks the
 // whole module, so a new package with a fuzz target, or a corpus left behind by a
 // renamed target, fails here without anyone remembering to list it.
