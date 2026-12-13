@@ -105,6 +105,20 @@ func TestResignByTheOldProcessKeepsTheNewLeaderKey(t *testing.T) {
 	}
 }
 
+// Resign without ever having campaigned is a no-op that opens no session.
+func TestResignWithoutCampaigningIsANoOp(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	st := newStore(t, ep, "r5-noop", nil)
+	if err := st.Resign(context.Background()); err != nil {
+		t.Fatalf("Resign: %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.session != nil || st.election != nil {
+		t.Fatalf("Resign opened a session: %v %v", st.session, st.election)
+	}
+}
+
 // After a takeover, the old process cannot write the sync key.
 func TestWriteSyncByTheOldProcessIsRefusedAfterATakeover(t *testing.T) {
 	ep := startEmbeddedEtcd(t)
