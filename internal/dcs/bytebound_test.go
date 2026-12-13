@@ -7,10 +7,12 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -169,7 +171,7 @@ func TestRecvLimitGrowsWithTheBoundAndClamps(t *testing.T) {
 // nothing about the store, and the cause stays reachable behind the refusal.
 func TestTooLargeMatchesOnlyTheReceiveSizeRefusal(t *testing.T) {
 	recv := status.Error(codes.ResourceExhausted, "grpc: received message larger than max (3146043 vs. 283404)")
-	got := tooLarge(recv)
+	got := tooLarge(recv, 283404)
 	if !errors.Is(got, ErrLineageTooLarge) {
 		t.Fatalf("tooLarge(receive-size refusal) = %v, want ErrLineageTooLarge", got)
 	}
@@ -186,8 +188,69 @@ func TestTooLargeMatchesOnlyTheReceiveSizeRefusal(t *testing.T) {
 		errors.New("boom"),
 		nil,
 	} {
-		if err := tooLarge(other); err != nil {
+		if err := tooLarge(other, 283404); err != nil {
 			t.Errorf("tooLarge(%v) = %v, want nil", other, err)
+		}
+	}
+}
+
+// etcd's SERVER refuses an oversized request with the same gRPC text as the
+// client refuses an oversized response; only the limit differs. That one is not
+// the store's size: it must not be reported as ErrLineageTooLarge (which tells an
+// operator to prune records), and the cause must stay reachable.
+func TestTooLargeTellsTheServersRequestRefusalApart(t *testing.T) {
+	srv := status.Error(codes.ResourceExhausted, "grpc: received message larger than max (800070 vs. 589824)")
+	got := tooLarge(srv, 283404)
+	if got == nil {
+		t.Fatal("tooLarge(server refusal) = nil: the refusal is swallowed")
+	}
+	if errors.Is(got, ErrLineageTooLarge) {
+		t.Fatalf("the server's request refusal is reported as ErrLineageTooLarge: %v", got)
+	}
+	if !errors.Is(got, srv) || !strings.Contains(got.Error(), "589824") {
+		t.Fatalf("the cause is lost from %q", got)
+	}
+	// A message whose limit cannot be read is not proved to come from the server:
+	// it stays the byte refusal it was before.
+	for _, msg := range []string{"grpc: received message larger than max", "grpc: received message larger than max (5 vs. )"} {
+		if got := tooLarge(status.Error(codes.ResourceExhausted, msg), 283404); !errors.Is(got, ErrLineageTooLarge) {
+			t.Errorf("tooLarge(%q) = %v, want ErrLineageTooLarge", msg, got)
+		}
+	}
+}
+
+// The same on a real etcd, whose --max-request-bytes is lowered: a cluster name
+// that fits the client but not the server's request limit is a configuration
+// error, not ErrLineageTooLarge, on both reads that send the name.
+func TestOversizedRequestIsNotReportedAsAnOversizedStore(t *testing.T) {
+	endpoint := startEmbeddedEtcdWith(t, func(c *embed.Config) { c.MaxRequestBytes = 64 * 1024 })
+	store := NewEtcdDCS([]string{endpoint}, strings.Repeat("a", 400000), 5, quietLog())
+	t.Cleanup(func() { _ = store.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := store.ReadLineage(ctx)
+	if err == nil {
+		t.Fatal("ReadLineage: the oversized request was accepted: the test does not exercise the server limit")
+	}
+	if errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("ReadLineage: an oversized REQUEST is reported as ErrLineageTooLarge: %v", err)
+	}
+	if !strings.Contains(err.Error(), "refused the request") {
+		t.Fatalf("ReadLineage: not the server's request refusal: %v", err)
+	}
+}
+
+// recvSlack has no term for the adoption-off marker (ReadLineage reads it in the
+// place of the election keys): two election frames are never smaller than the
+// marker's, whatever the name. If a key were renamed so this stopped holding,
+// the slack would have to take the larger again.
+func TestRecvSlackNeedsNoMarkerTerm(t *testing.T) {
+	for _, n := range []int{1, 7, 200, 20000, 253, 100000} {
+		d := &EtcdDCS{cluster: strings.Repeat("c", n)}
+		election := valueFrame(len(d.maxElectionKey()), maxStoredValue) - maxStoredValue
+		marker := valueFrame(len(d.offKey()), maxStoredValue) - maxStoredValue
+		if 2*election < marker {
+			t.Errorf("name %d: 2*election %d < marker %d: recvSlack must take the larger again", n, 2*election, marker)
 		}
 	}
 }
@@ -201,8 +264,8 @@ func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
 	// The cluster name is in every key and nothing bounds it, so the cap is held
 	// at a short and at a very long one. The long name takes a small bound: its
 	// keys are held in memory once per record.
-	for _, c := range []struct{ name, bound int }{
-		{200, MaxLeadershipRecords}, {200, 200000}, {20000, 1000}, {200000, 2},
+	for _, c := range []struct{ name, bound, margin int }{
+		{200, MaxLeadershipRecords, 16}, {200, 200000, 14}, {20000, 1000, 14}, {200000, 2, 16},
 	} {
 		bound := c.bound
 		d := &EtcdDCS{cluster: strings.Repeat("c", c.name), maxRecords: bound}
@@ -231,6 +294,16 @@ func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
 			rng(counter), rng(recs(bound + 1)...), rng(own), rng(first)}}
 		limit := d.recvLimit()
 		t.Logf("name %d, bound %d: margin ReadLineage %d, Txn %d", c.name, bound, limit-read.Size(), limit-txn.Size())
+		// The leadership transaction's margin is EXACT: the cap is the model of
+		// that response (respHeader, more, succeeded, the keys' framing, the lease
+		// suffix of each election key, ...) plus the unused width of its length
+		// varints, which is 14 or 16 bytes for these cases and fixed for each. A
+		// bound of "at most 20" left room for a term of 8 bytes (more) or 2
+		// (succeeded) or one byte of respHeader to vanish unseen; an equality
+		// turns any change of a term red, in either direction.
+		if m := limit - txn.Size(); m != c.margin {
+			t.Errorf("name %d, bound %d: the leadership transaction margin is %d, the model says exactly %d: a term of the cap was added or lost", c.name, bound, m, c.margin)
+		}
 		for name, size := range map[string]int{"ReadLineage": read.Size(), "leadership transaction": txn.Size()} {
 			if size > limit {
 				t.Errorf("name %d, bound %d: the largest legitimate %s response is %d bytes, above the cap %d", c.name, bound, name, size, limit)
@@ -238,13 +311,6 @@ func TestRecvLimitCoversTheLargestLegitimateResponses(t *testing.T) {
 			if size < limit/2 {
 				t.Errorf("name %d, bound %d: the cap %d is more than twice the largest %s response (%d): it protects nothing", c.name, bound, limit, name, size)
 			}
-		}
-		// The slack must be tight, or a fixed cushion would hide a missing key term:
-		// the leadership transaction's margin is the unused width of its length
-		// fields (a few bytes), whatever the name. Smaller than any key term, the
-		// 17 bytes of an election key's lease suffix (34 for the two) included.
-		if m := limit - txn.Size(); m > 20 {
-			t.Errorf("name %d, bound %d: the leadership transaction margin %d is above 20 bytes: a term of the cap is hidden", c.name, bound, m)
 		}
 	}
 }

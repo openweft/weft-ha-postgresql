@@ -37,6 +37,13 @@ import (
 // in the body still drains the server.
 func startEmbeddedEtcd(t *testing.T) string {
 	t.Helper()
+	return startEmbeddedEtcdWith(t, nil)
+}
+
+// startEmbeddedEtcdWith is startEmbeddedEtcd with a hook on the server's
+// configuration (a smaller request limit, for instance).
+func startEmbeddedEtcdWith(t *testing.T, tune func(*embed.Config)) string {
+	t.Helper()
 	cfg := embed.NewConfig()
 	cfg.Dir = filepath.Join(t.TempDir(), "etcd")
 	cfg.Name = "test"
@@ -49,6 +56,9 @@ func startEmbeddedEtcd(t *testing.T) string {
 	cfg.InitialCluster = cfg.Name + "=" + lpURL.String()
 	cfg.LogLevel = "error"
 	cfg.Logger = "zap"
+	if tune != nil {
+		tune(cfg)
+	}
 
 	e, err := embed.StartEtcd(cfg)
 	if err != nil {

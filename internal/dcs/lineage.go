@@ -449,7 +449,7 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	// keys is all a store within the bound holds. Anything more is reported by
 	// More, which is what refuses a truncated read, not the margin arithmetic.
 	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
-	if over := tooLarge(err); over != nil {
+	if over := tooLarge(err, d.recvLimit()); over != nil {
 		return Snapshot{}, over
 	}
 	if err != nil {
@@ -506,7 +506,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpGet(ownKey),
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
-		if over := tooLarge(err); over != nil {
+		if over := tooLarge(err, d.recvLimit()); over != nil {
 			return 0, over
 		}
 		if err != nil {
@@ -596,7 +596,9 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			continue
 		}
 		d.mu.Lock()
-		d.election = concurrency.ResumeElection(sess, d.electionPrefix(), key, electionRevision(tx, keyRev))
+		// ResumeElection takes the key prefix as is, where NewElection appends the
+		// "/": without it this election would range over a sibling "leaderX".
+		d.election = concurrency.ResumeElection(sess, d.electionPrefix()+"/", key, electionRevision(tx, keyRev))
 		d.mu.Unlock()
 		// The election is won only if our key is the oldest under the prefix:
 		// the same rule concurrency.Election.Campaign waits for.
@@ -706,15 +708,17 @@ func valueFrame(keyLen, valueLen int) int {
 
 // recvSlack is what a response holds besides the records and the values that
 // recvValues counts: the fixed headers, the counter, and the key and framing of
-// the election values (the leadership transaction reads two) or of the marker
-// (ReadLineage reads one), whichever is larger. The keys all begin with the
-// cluster name, which nothing bounds, so they are measured here and not left to
-// a constant: a long name once made the margin negative.
+// the election values (the leadership transaction reads two; ReadLineage reads
+// the marker instead, whose frame is smaller than the two election frames: the
+// election key is the longer, so 2*election >= marker always and the marker
+// needs no term of its own; TestRecvSlackNeedsNoMarkerTerm holds it). The keys
+// all begin with the cluster name, which is bounded only by
+// config.ValidateClusterName, so they are measured here and not left to a
+// constant: a long name once made the margin negative.
 func (d *EtcdDCS) recvSlack() int {
 	counter := valueFrame(len(d.counterKey()), counterValueBytes)
 	election := valueFrame(len(d.maxElectionKey()), maxStoredValue) - maxStoredValue
-	marker := valueFrame(len(d.offKey()), maxStoredValue) - maxStoredValue
-	return recvHeaders + counter + max(2*election, marker)
+	return recvHeaders + counter + 2*election
 }
 
 // recvLimit is the largest response the etcd client accepts, in bytes: the
@@ -738,17 +742,38 @@ func (d *EtcdDCS) recvLimit() int {
 	return int(total)
 }
 
-// tooLarge reports an etcd response refused by the client's receive-size cap as
-// ErrLineageTooLarge, keeping the cause wrapped, and any other error as nil: a
-// ResourceExhausted that is not that refusal (the send-size cap, an HTTP/2
-// ENHANCE_YOUR_CALM) says nothing about the store's size.
-func tooLarge(err error) error {
-	if status.Code(err) == codes.ResourceExhausted {
-		if strings.Contains(status.Convert(err).Message(), "received message larger than max") {
-			return fmt.Errorf("%w: a response above the byte cap: %w", ErrLineageTooLarge, err)
+// tooLarge classifies a ResourceExhausted refusal of "received message larger
+// than max", which gRPC words identically on both ends: the client refusing a
+// RESPONSE above its cap (the limit argument, d.recvLimit()), and etcd's server
+// refusing our REQUEST above its own limit (1.5 MiB plus 512 KiB by default, less
+// if the operator lowered --max-request-bytes). Only the first says the store is
+// too large, ErrLineageTooLarge; the second is a configuration error (a name so
+// long that the transaction's keys do not fit a request) and is not wrapped in
+// it. The message ends "(size vs. max)", and max is what tells them apart: the
+// client's cap is known. Any other error gives nil: a ResourceExhausted that is
+// not a receive refusal (the send-size cap, an HTTP/2 ENHANCE_YOUR_CALM) says
+// nothing about the store's size.
+func tooLarge(err error, limit int) error {
+	if status.Code(err) != codes.ResourceExhausted {
+		return nil
+	}
+	if strings.Contains(status.Convert(err).Message(), "received message larger than max") {
+		msg := status.Convert(err).Message()
+		if max, ok := refusedAt(msg); ok && max != int64(limit) {
+			return fmt.Errorf("etcd refused the request as larger than its own limit of %d bytes (the cluster name is too long for the transaction's keys, or etcd's --max-request-bytes is low): %w", max, err)
 		}
+		return fmt.Errorf("%w: a response above the byte cap: %w", ErrLineageTooLarge, err)
 	}
 	return nil
+}
+
+// refusedAt reads the limit out of "... larger than max (N vs. M)": M.
+func refusedAt(msg string) (int64, bool) {
+	// No " vs. " leaves tail empty, which does not parse: unknown, not zero.
+	_, tail, _ := strings.Cut(msg, " vs. ")
+	digits, _, _ := strings.Cut(tail, ")")
+	n, err := strconv.ParseInt(strings.TrimSpace(digits), 10, 64)
+	return n, err == nil
 }
 
 // RecordBound is the record bound in force.
