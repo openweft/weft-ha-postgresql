@@ -116,6 +116,9 @@ func agentCmd() *cobra.Command {
 			if err := config.ValidateTiming(cfg.EtcdSessionTTLSec, period); err != nil {
 				return fmt.Errorf("invalid config: %w", err)
 			}
+			if err := dcs.ValidateRecordAlert(cfg.LineageRecordAlert); err != nil {
+				return fmt.Errorf("invalid config: %w", err)
+			}
 			return runAgent(cmd.Context(), cfg, period)
 		},
 	}
@@ -143,6 +146,14 @@ func agentCmd() *cobra.Command {
 	return cmd
 }
 
+// newStore builds the DCS client with the record bound the operator's
+// --lineage-record-alert implies.
+func newStore(cfg config.Config, log *slog.Logger) *dcs.EtcdDCS {
+	store := dcs.NewEtcdDCS(cfg.EtcdEndpoints, cfg.ClusterName, cfg.EtcdSessionTTLSec, log)
+	store.SetRecordAlert(cfg.LineageRecordAlert)
+	return store
+}
+
 func runAgent(ctx context.Context, cfg config.Config, period time.Duration) error {
 	// Logger fans out to stderr (always) AND NATS WARN+ERROR records
 	// at weft.ha.postgres.<node>.log so weft-doctor can pick up
@@ -160,9 +171,8 @@ func runAgent(ctx context.Context, cfg config.Config, period time.Duration) erro
 		postgres.WithDataDir(cfg.DataDir))
 	defer pg.Close()
 
-	store := dcs.NewEtcdDCS(cfg.EtcdEndpoints, cfg.ClusterName, cfg.EtcdSessionTTLSec, log)
+	store := newStore(cfg, log)
 	defer func() { _ = store.Close() }()
-	store.SetRecordAlert(cfg.LineageRecordAlert)
 
 	// Wire the fencer. Configuration matrix :
 	//   --weft-endpoint absent              → NoopFencer (test only, loud warn)

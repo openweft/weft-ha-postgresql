@@ -215,11 +215,53 @@ done:
 	fuzzcorpus.Require(f, "")
 	f.Fuzz(func(t *testing.T, n int) {})
 }
+
+// The six ways to run the target before the check that review K found: each
+// names f before the guard, and the rule is that no statement before it may.
+type holder struct{ f *testing.F }
+
+func run2(fn func(func(*testing.T, int))) {}
+func runF(f **testing.F)                 {}
+func runH(h holder)                      {}
+
+func FuzzParenFuzz(f *testing.F) {
+	(f).Fuzz(func(t *testing.T, n int) {})
+	fuzzcorpus.Require(f, "")
+}
+
+func FuzzCopyThenFuzz(f *testing.F) {
+	g := f
+	g.Fuzz(func(t *testing.T, n int) {})
+	fuzzcorpus.Require(f, "")
+}
+
+func FuzzMethodValue(f *testing.F) {
+	fz := f.Fuzz
+	fz(func(t *testing.T, n int) {})
+	fuzzcorpus.Require(f, "")
+}
+
+func FuzzMethodValueArgument(f *testing.F) {
+	run2(f.Fuzz)
+	fuzzcorpus.Require(f, "")
+}
+
+func FuzzAddressArgument(f *testing.F) {
+	runF(&f)
+	fuzzcorpus.Require(f, "")
+}
+
+func FuzzLiteralField(f *testing.F) {
+	runH(holder{f})
+	fuzzcorpus.Require(f, "")
+}
 `)
 	got, err := Unguarded(dir)
-	want := []string{"FuzzAfterFuzz", "FuzzDeferred", "FuzzEarlyReturnHelper", "FuzzEarlyReturnTarget",
+	want := []string{"FuzzAddressArgument", "FuzzAfterFuzz", "FuzzCopyThenFuzz", "FuzzDeferred",
+		"FuzzEarlyReturnHelper", "FuzzEarlyReturnTarget",
 		"FuzzFuzzInIf", "FuzzGotoBeforeTheCheck", "FuzzHollowHelper", "FuzzInsideClosure",
-		"FuzzMethodOfThatName", "FuzzNone", "FuzzOtherArgument", "FuzzRunHelper", "FuzzShadowedHelper",
+		"FuzzLiteralField", "FuzzMethodOfThatName", "FuzzMethodValue", "FuzzMethodValueArgument",
+		"FuzzNone", "FuzzOtherArgument", "FuzzParenFuzz", "FuzzRunHelper", "FuzzShadowedHelper",
 		"FuzzShadowedPackage", "FuzzUnderIf"}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Unguarded = %v, %v\nwant            %v", got, err, want)

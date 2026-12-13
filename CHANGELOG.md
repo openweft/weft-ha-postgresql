@@ -55,21 +55,31 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   larger store is refused with `ErrLineageTooLarge` and nothing is written,
   instead of reading every record in the transaction. The bound is derived from
   the configured `--lineage-record-alert`: max(`dcs.MaxLeadershipRecords`, four
-  times the alert), overflow-safe, so it is always strictly above the alert.
-  `ReadLineage` (used by the reconcile paths) is bounded the same way and
-  refuses a larger store with `ErrLineageTooLarge`. Tests count the keys the
-  store returns (bound + 1 for the transaction, bound + 3 for `ReadLineage`:
-  counter, marker and one proof record).
+  times the alert), capped at `dcs.MaxRecordBound` (16777216) so that bound + k
+  never wraps to a negative etcd limit (which etcd reads as unlimited); the flag
+  is range-checked at start (0, or 1 to `dcs.MaxRecordAlert`) and the agent
+  wires it to the store (`newStore`, tested). `ReadLineage` (used by the
+  reconcile paths) is bounded the same way and refuses a larger store with
+  `ErrLineageTooLarge`; a read truncated at the limit is caught by `resp.More`.
+  Tests count the keys the store returns (bound + 1 for the transaction, bound +
+  2 for `ReadLineage`: counter, marker and the records).
+- README: the "delete the oldest `rec/` keys" recovery is removed: it tears the
+  store (`Snapshot.Gap`, adoption and `Continue` refuse it). The recovery is a
+  restart with a higher `--lineage-record-alert`, covered by a test; a store
+  without its oldest records is refused, covered by a test. Past the bound the
+  standbys also stop streaming.
 - Wording corrected: the earlier note that an operator "was told long before"
   the bound holds only at the default alert. Records are never compacted, so a
   store past the bound refuses leadership permanently; the alert fires at the
   alert count, which an operator may have raised, and no tool prunes the store.
-  The only recovery is manual (see the README). Known gap, not fixed here:
+  The recovery is a restart with a higher alert (see the README). Known gap, not fixed here:
   `MaxRecordBytes` is checked after a response arrives and the etcd client's
   default receive limit is about 2 GiB, so a store of huge records is still read
   whole by the client before it is refused.
-- Tests: the fuzz-corpus guard is checked on the syntax tree (a top-level call
-  before `f.Fuzz`, on the package's own identifier, decoys refused), found by
+- Tests: the fuzz-corpus guard is checked on the syntax tree (one rule: a
+  top-level `Require(f, ...)` call, with no earlier statement that returns,
+  jumps or names the `*testing.F` other than a bare `f.Helper()`; decoys
+  refused, six more added), found by
   walking the module instead of a per-package list, and a
   `testdata/fuzz/<Name>` directory with no target is reported; the cold-start
   refusal test asserts that the WAL gate stopped the recovery, not only the

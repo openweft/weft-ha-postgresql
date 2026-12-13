@@ -182,8 +182,8 @@ func TestLineageReadsFetchAtMostTheBoundPlusItsProofKeys(t *testing.T) {
 	if _, err := rd.ReadLineage(ctx); !errors.Is(err, ErrLineageTooLarge) {
 		t.Fatalf("ReadLineage of %d records, bound %d = %v, want ErrLineageTooLarge", held, bound, err)
 	}
-	if got := rkv.most(); got != bound+3 {
-		t.Fatalf("ReadLineage fetched %d keys from a store of %d, want exactly %d (bound+counter+marker+1)", got, held, bound+3)
+	if got := rkv.most(); got != bound+2 {
+		t.Fatalf("ReadLineage fetched %d keys from a store of %d, want exactly %d (bound+counter+marker)", got, held, bound+2)
 	}
 
 	// A store AT the bound is read whole, marker and counter included.
@@ -213,14 +213,16 @@ func TestBoundFollowsTheConfiguredAlert(t *testing.T) {
 		{DefaultRecordAlert, old},
 		{old, 4 * old},
 		{old + 1, 4 * (old + 1)},
-		{math.MaxInt / 4, 4 * (math.MaxInt / 4)},
-		{math.MaxInt/4 + 1, math.MaxInt},
-		{math.MaxInt - 1, math.MaxInt},
+		{MaxRecordAlert, MaxRecordBound},
+		{MaxRecordAlert + 1, MaxRecordBound},
+		{math.MaxInt / 4, MaxRecordBound},
+		{math.MaxInt/4 + 1, MaxRecordBound},
+		{math.MaxInt, MaxRecordBound},
 	} {
 		if got := boundFor(c.alert, old); got != c.want {
 			t.Errorf("boundFor(%d) = %d, want %d", c.alert, got, c.want)
 		}
-		if c.alert > 0 && boundFor(c.alert, old) <= c.alert {
+		if c.alert > 0 && c.alert <= MaxRecordAlert && boundFor(c.alert, old) <= c.alert {
 			t.Errorf("boundFor(%d) = %d is not above the alert", c.alert, boundFor(c.alert, old))
 		}
 	}
@@ -228,6 +230,111 @@ func TestBoundFollowsTheConfiguredAlert(t *testing.T) {
 	st.SetRecordAlert(3 * old)
 	if got := st.recordLimit(); got != 12*old {
 		t.Fatalf("recordLimit with alert %d = %d, want %d", 3*old, got, 12*old)
+	}
+}
+
+// etcd reads a limit <= 0 as unlimited: whatever the alert, the limit sent is
+// positive and not below the bound it proves (a wrapped limit made ReadLineage
+// return nil on a store of any size).
+func TestFetchLimitNeverWrapsToUnlimited(t *testing.T) {
+	st := newStore(t, "", "fu-limit", nil)
+	for _, alert := range []int{0, 1, MaxRecordAlert, MaxRecordAlert + 1, math.MaxInt/4 + 1, math.MaxInt} {
+		st.SetRecordAlert(alert)
+		for _, extra := range []int{1, 2, 3} {
+			got := st.fetchLimit(extra)
+			if got <= 0 || got < int64(st.recordLimit()) {
+				t.Errorf("alert %d, extra %d: limit %d (bound %d)", alert, extra, got, st.recordLimit())
+			}
+		}
+	}
+}
+
+func TestValidateRecordAlert(t *testing.T) {
+	for _, n := range []int{0, 1, DefaultRecordAlert, MaxRecordAlert} {
+		if err := ValidateRecordAlert(n); err != nil {
+			t.Errorf("ValidateRecordAlert(%d) = %v", n, err)
+		}
+	}
+	for _, n := range []int{-1, MaxRecordAlert + 1, math.MaxInt} {
+		if err := ValidateRecordAlert(n); err == nil {
+			t.Errorf("ValidateRecordAlert(%d) = nil", n)
+		}
+	}
+}
+
+// ReadLineage must refuse a truncated read by resp.More, not by the margin
+// arithmetic: counter, marker and bound+1 records return bound+2 keys with
+// bound records, which the record count alone accepts.
+func TestReadLineageRefusesATruncatedReadByMore(t *testing.T) {
+	const bound = 4
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "fu-more", nil)
+	st.maxRecords = bound
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, bound+1)
+	if _, err := st.client.Put(ctx, st.offKey(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := st.ReadLineage(ctx); !errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("ReadLineage of %d records, bound %d = %d records, %v; want ErrLineageTooLarge", bound+1, bound, len(s.Records), err)
+	}
+}
+
+// The recovery the README names: a store the bound refuses is accepted again
+// once the agents restart with a higher alert. Nothing is deleted.
+func TestAHigherAlertAcceptsTheStoreTheBoundRefused(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "fu-raise", nil)
+	st.floor = 3
+	st.SetRecordAlert(1) // bound max(3, 4) = 4
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, 6)
+	if _, err := st.ReadLineage(ctx); !errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("ReadLineage with bound %d = %v, want ErrLineageTooLarge", st.recordLimit(), err)
+	}
+	if _, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil); !errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("Continue with bound %d = %v, want ErrLineageTooLarge", st.recordLimit(), err)
+	}
+	st.SetRecordAlert(2) // bound 8: the restarted agent
+	s, err := st.ReadLineage(ctx)
+	if err != nil || len(s.Records) != 6 || s.Gap() != nil {
+		t.Fatalf("ReadLineage with bound %d = %d records, %v, gap %v", st.recordLimit(), len(s.Records), err, s.Gap())
+	}
+	if _, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil); err != nil {
+		t.Fatalf("Continue with bound %d = %v", st.recordLimit(), err)
+	}
+}
+
+// Deleting the oldest records is not a recovery: every epoch 1..Counter must lie
+// in a record, so a store without its oldest records is torn and refused.
+func TestAStoreWithoutItsOldestRecordsIsRefused(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "fu-torn", nil)
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, 5)
+	for i := uint64(1); i <= 2; i++ {
+		if _, err := st.client.Delete(ctx, st.recKey(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := st.ReadLineage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Gap(); err == nil {
+		t.Fatal("Gap() = nil on a store whose records 1 and 2 were deleted")
+	}
+	if _, err := s.Adopt(2, 1, 0); err == nil {
+		t.Fatal("Adopt accepted a store whose oldest records were deleted")
 	}
 }
 

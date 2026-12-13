@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"path"
 	"sort"
 	"strconv"
@@ -49,20 +48,37 @@ const DefaultRecordAlert = 10000
 // force is the larger of this floor and four times the configured alert
 // (SetRecordAlert), so it is always above the alert. A store above it is refused
 // with ErrLineageTooLarge instead of read whole. Records are never compacted: a
-// store past the bound loses leadership until an operator deletes the oldest
-// records by hand (see the README).
+// store past the bound loses leadership until the agents restart with a higher
+// --lineage-record-alert (see the README); the records are never deleted.
 const MaxLeadershipRecords = 4 * DefaultRecordAlert
 
+// MaxRecordAlert is the largest alert the agent accepts, and MaxRecordBound the
+// largest bound: every bound+k used as an etcd limit stays far below the int64
+// range, where a wrapped limit (<= 0) would mean "unlimited".
+const (
+	MaxRecordAlert = 1 << 22
+	MaxRecordBound = 4 * MaxRecordAlert
+)
+
+// ValidateRecordAlert refuses an alert the bound cannot follow: negative, or
+// above MaxRecordAlert. 0 keeps the default.
+func ValidateRecordAlert(n int) error {
+	if n < 0 || n > MaxRecordAlert {
+		return fmt.Errorf("lineage-record-alert %d is out of range: 0 (the default) or 1..%d", n, MaxRecordAlert)
+	}
+	return nil
+}
+
 // boundFor is the record bound for an alert: max(floor, 4*alert), capped at
-// the largest int instead of overflowing. alert <= 0 means the default.
+// MaxRecordBound. alert <= 0 means the default.
 func boundFor(alert, floor int) int {
 	if alert <= 0 {
 		alert = DefaultRecordAlert
 	}
-	if alert > math.MaxInt/4 {
-		return math.MaxInt
+	if alert > MaxRecordAlert {
+		return MaxRecordBound
 	}
-	return max(floor, 4*alert)
+	return min(max(floor, 4*alert), MaxRecordBound)
 }
 
 // Record is one lineage record. A pending, bound or cancelled record covers one
@@ -425,11 +441,15 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	if _, _, err := d.connect(ctx); err != nil {
 		return Snapshot{}, err
 	}
-	// The counter and the marker sort before the records; two more keys than the
-	// bound, plus one, prove the store exceeds it without reading it whole.
-	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(int64(d.recordLimit())+3))
+	// The counter and the marker sort before the records: the bound plus those two
+	// keys is all a store within the bound holds. Anything more is reported by
+	// More, which is what refuses a truncated read, not the margin arithmetic.
+	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("read lineage: %w", err)
+	}
+	if resp.More {
+		return Snapshot{}, fmt.Errorf("%w: more than %d records", ErrLineageTooLarge, d.recordLimit())
 	}
 	var s Snapshot
 	for _, kv := range kvsOf(resp) {
@@ -475,7 +495,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpGet(d.counterKey()),
 			// One record beyond the bound proves the store exceeds it: the read never
 			// returns more than limit+1 records, however many the store holds.
-			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(int64(d.recordLimit())+1)),
+			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(d.fetchLimit(1))),
 			clientv3.OpGet(ownKey),
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
@@ -600,8 +620,20 @@ func (d *EtcdDCS) recordLimit() int {
 	if d.maxRecords > 0 {
 		return d.maxRecords
 	}
-	return boundFor(d.alert, MaxLeadershipRecords)
+	floor := MaxLeadershipRecords
+	if d.floor > 0 {
+		floor = d.floor
+	}
+	return boundFor(d.alert, floor)
 }
+
+// fetchLimit is the etcd limit of a read that must see the bound plus extra
+// keys. etcd reads a limit <= 0 as unlimited, so it must stay positive: the
+// bound is capped at MaxRecordBound for that.
+func (d *EtcdDCS) fetchLimit(extra int) int64 { return int64(d.recordLimit()) + int64(extra) }
+
+// RecordBound is the record bound in force.
+func (d *EtcdDCS) RecordBound() int { return d.recordLimit() }
 
 // SetRecordAlert tells the store the alert threshold the operator configured
 // (0 keeps the default), from which the record bound derives. Call it before

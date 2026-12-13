@@ -143,14 +143,17 @@ not campaign and does not stream; a fork among members is refused. After a
 crash the pending entry is resolved offline from `pg_wal`, the `*.history`
 files and `postmaster.pid`; an unproven segment is moved to
 `<data-dir>.weft-quarantine/`, never deleted. `--lineage-record-alert` sets the
-store record count that triggers an alert. Records are never compacted, and a
-leadership transaction reads at most max(40000, 4 times the alert) records
-(`ReadLineage` the same); past that bound the store is refused with
-`ErrLineageTooLarge`, no node can take leadership, and nothing is written. No
-tool prunes the store: recovery is manual, by an operator who has verified the
-timelines and deletes the oldest `rec/` keys with `etcdctl` (take a snapshot
-first). Raise the alert, which raises the bound, before the store gets there.
-Keep `restore_command` empty; a hand
+store record count that triggers an alert (0 means the default, otherwise 1 to
+4194304, `dcs.MaxRecordAlert`; anything else is refused at start). Records are
+never compacted and never deleted: a store missing its oldest records is torn,
+and the adoption, `Continue` and gap checks refuse it (the standbys stop). A
+leadership transaction reads at most max(40000, 4 times the alert) records,
+capped at 16777216 (`ReadLineage` the same); past that bound the store is
+refused with `ErrLineageTooLarge`, no node can take leadership, the standbys
+also stop streaming, and nothing is written. The recovery is to restart the
+agents with a higher `--lineage-record-alert`, which raises the bound (tested
+by `TestAHigherAlertAcceptsTheStoreTheBoundRefused`); do not delete `rec/`
+keys. Raise the alert before the store gets there. Keep `restore_command` empty; a hand
 promotion must set the adoption-off marker. A standby that sees another token
 for a timeline id also stops its walreceiver, and a promotion stuck in
 recovery for more than two minutes fences the node.

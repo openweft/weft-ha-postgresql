@@ -149,6 +149,9 @@ type EtcdDCS struct {
 	maxRecords int
 	// alert is the configured record alert (0 = default); the bound derives from it.
 	alert int
+	// floor overrides MaxLeadershipRecords as the floor of the bound (0 keeps
+	// it); a test lowers it so that the alert alone sets the bound.
+	floor int
 
 	mu       sync.Mutex
 	client   *clientv3.Client

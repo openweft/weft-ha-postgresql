@@ -69,10 +69,12 @@ func require(f failer, root string) {
 // not through a local variable of the same name), or a function of the package
 // whose own body does exactly that. A call under an if, in a closure, on a value
 // that merely has a method of that name, or after f.Fuzz, guards nothing.
-// Nothing may precede that call that could skip it or run the target first: any
-// statement before it that returns, or names f.Fuzz, or hands the *testing.F to
-// another call (a run(f) helper), voids the guard, in the target and in a
-// helper alike. A helper counts only when it is defined once in the package and
+// The rule is one: the guard is a top-level expression statement that is exactly
+// such a call, and no statement before it may return, goto, or contain the
+// identifier of the *testing.F at all, except the bare statement f.Helper() (the
+// name, however it is used: a call, a
+// copy, a method value, an address, a literal field, a closure). That holds in
+// the target and in a helper alike. A helper counts only when it is defined once in the package and
 // in a file no build constraint (tag or GOOS/GOARCH suffix) can leave out, so a
 // real helper beside a hollow one of the same name under another tag is refused.
 func Unguarded(dir string) ([]string, error) {
@@ -278,9 +280,13 @@ func guardIndex(stmts []ast.Stmt, param, qual string, helpers map[string]bool) i
 
 // cleanBefore reports whether s, placed before the guard, leaves the guard
 // certain to run first: it contains no return or goto (the guard could be
-// skipped), no call of Fuzz on param (the target would run before the check) and
-// no call that receives param as an argument (a run(f) helper that fuzzes).
+// skipped) and no identifier spelled like param at all, in any form (a call, a
+// copy, a method value, an address, a field of a literal): one rule, no list of
+// the shapes a use of the target can take.
 func cleanBefore(s ast.Stmt, param string) bool {
+	if isHelperMark(s, param) {
+		return true
+	}
 	clean := true
 	ast.Inspect(s, func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -290,21 +296,33 @@ func cleanBefore(s ast.Stmt, param string) bool {
 			if x.Tok == token.GOTO {
 				clean = false
 			}
-		case *ast.CallExpr:
-			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Fuzz" {
-				if id, ok := sel.X.(*ast.Ident); ok && id.Name == param {
-					clean = false
-				}
-			}
-			for _, a := range x.Args {
-				if id, ok := a.(*ast.Ident); ok && id.Name == param {
-					clean = false
-				}
+		case *ast.Ident:
+			if x.Name == param {
+				clean = false
 			}
 		}
 		return clean
 	})
 	return clean
+}
+
+// isHelperMark reports whether s is exactly param.Helper(), the one statement
+// that names the *testing.F before a guard and cannot run the target.
+func isHelperMark(s ast.Stmt, param string) bool {
+	es, ok := s.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Helper" {
+		return false
+	}
+	x, ok := sel.X.(*ast.Ident)
+	return ok && x.Name == param
 }
 
 // isGuard reports whether s is a call of Require, or of a helper, with param as
