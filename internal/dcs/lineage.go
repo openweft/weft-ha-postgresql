@@ -114,7 +114,7 @@ var (
 	ErrSuperseded = errors.New("dcs: the lineage store records a later timeline")
 	// ErrLineageTooLarge means the store holds more records than a leadership
 	// transaction reads: nothing is written and no leadership is taken.
-	ErrLineageTooLarge = errors.New("dcs: the lineage store holds more records than a leadership transaction reads")
+	ErrLineageTooLarge = errors.New("dcs: the lineage store is larger than a leadership transaction reads")
 	// ErrBadRecord is a record that does not decode or break an invariant.
 	ErrBadRecord = errors.New("dcs: bad lineage record")
 )
@@ -655,17 +655,34 @@ const (
 	// value per election key and marker.
 	maxStoredValue = 1536 * 1024
 	// recvValues is how many such values one response can hold beyond the
-	// records: the adoption-off marker (a free-text reason) of ReadLineage, and
-	// the two election keys (the node's own and the first created) of the
-	// leadership transaction, each holding a Member JSON.
-	recvValues = 3
-	// recvSlack covers the response header, the counts and the counter.
-	recvSlack = 64 << 10
-	// kvOverhead bounds the protobuf framing of one key-value: the tag and length
-	// of the key, the value and the entry, and five varints (create revision, mod
-	// revision, version, lease) of at most 10 bytes with their tags.
-	kvOverhead = 64
+	// records: ReadLineage carries one (the adoption-off marker, a free-text
+	// reason), the leadership transaction two (the node's own election key and the
+	// first created, each a Member JSON); the budget is the larger, since no
+	// response carries both.
+	recvValues = 2
+	// recvSlack covers what the per-key budget does not: the response headers
+	// (four ranges in the leadership transaction), the counts, the counter, and the
+	// framing and key of the election values. About 1.2 KB at most, measured by
+	// TestRecvLimitCoversTheLargestLegitimateResponses.
+	recvSlack = 4 << 10
+	// kvOverhead is the fixed protobuf size of one key-value besides its key and
+	// value: the four int64 fields (create revision, mod revision, version, lease),
+	// each a tag byte and a varint of at most 9 bytes, revisions being non-negative.
+	kvOverhead = 4 * (1 + 9)
 )
+
+// varintLen is the size in bytes of n as a protobuf varint.
+func varintLen(n int) int {
+	l := 1
+	for ; n >= 1<<7; n >>= 7 {
+		l++
+	}
+	return l
+}
+
+// lenField is the size of a length-delimited protobuf field of n bytes: its tag,
+// its length and its content.
+func lenField(n int) int { return 1 + varintLen(n) + n }
 
 // recvLimit is the largest response the etcd client accepts, in bytes: the
 // bound plus the proof keys the reads fetch (the leadership transaction reads
@@ -679,7 +696,8 @@ const (
 // clamped to MaxInt32. TestRecvLimitCoversTheLargestLegitimateResponses holds it
 // against real protobuf sizes.
 func (d *EtcdDCS) recvLimit() int {
-	perKey := int64(MaxRecordBytes) + int64(len(d.recKey(math.MaxUint64))) + kvOverhead
+	keyLen := len(d.recKey(math.MaxUint64))
+	perKey := int64(lenField(lenField(keyLen) + lenField(MaxRecordBytes) + kvOverhead))
 	total := (int64(d.recordLimit())+1)*perKey + recvValues*maxStoredValue + recvSlack
 	if total > math.MaxInt32 {
 		return math.MaxInt32

@@ -9,6 +9,16 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Security
 
+- The receive cap of the lineage reads is tight (#32). It budgets two values of
+  1.5 MiB, not three (ReadLineage carries one, the marker; the leadership
+  transaction two, the election lineages), computes the framing of a record
+  exactly (four 9-byte revisions plus the length fields) and leaves 4 KiB of
+  slack, where it left 664 KB at the minimum bound.
+  `TestRecvLimitCoversTheLargestLegitimateResponses` models the four ops of the
+  leadership transaction, including the counter, and goes red when the `+1` on
+  the record count, the slack, the key length, the framing or a value allowance
+  is removed. `ErrLineageTooLarge` now reads "larger than a leadership
+  transaction reads", true of both a record count and a byte refusal.
 - Lineage store reads are bounded in bytes, not only in record count (#29).
   The etcd client is dialled with `MaxCallRecvMsgSize` = (bound + 3 keys) x
   (`MaxRecordBytes` + longest key + 64 bytes of framing) + three values of

@@ -154,9 +154,9 @@ also stop streaming, and nothing is written. The recovery is to restart the
 agents with a higher `--lineage-record-alert`, which raises the bound (tested
 by `TestAHigherAlertAcceptsTheStoreTheBoundRefused`); do not delete `rec/`
 keys. The reads are bounded in bytes too: the etcd client refuses any response
-above (bound + 1 keys) x (4096 bytes + longest key + 64 bytes of framing) +
-three values of 1.5 MiB (the adoption-off marker and the two election keys, at
-etcd's default `--max-request-bytes`) + 64 KiB (clamped to 2 GiB - 1), from its
+above (bound + 1 keys) x (4096 bytes + longest key + 40 bytes of revisions and
+the length fields) + two values of 1.5 MiB (the two election keys, at etcd's
+default `--max-request-bytes`) + 4 KiB (clamped to 2 GiB - 1), from its
 length prefix and before reading the body, and that refusal is
 `ErrLineageTooLarge` as well (`TestLineageReadsRefuseAByteBombWithoutReadingIt`,
 `TestRecvLimitCoversTheLargestLegitimateResponses`). The cap is fixed when the
