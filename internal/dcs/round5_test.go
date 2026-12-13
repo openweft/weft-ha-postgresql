@@ -105,6 +105,26 @@ func TestResignByTheOldProcessKeepsTheNewLeaderKey(t *testing.T) {
 	}
 }
 
+// A failed guarded delete is reported, not swallowed: with a cancelled context
+// Resign returns the transaction error and the key stays.
+func TestResignReportsATransactionError(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	self := Member{Name: "n1"}
+	st := newStore(t, ep, "r5-resign-err", nil)
+	if _, err := st.Continue(ctx, self, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	dead, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := st.Resign(dead); err == nil {
+		t.Fatal("Resign with a cancelled context reported success")
+	}
+	if _, ok, err := st.Leader(ctx); err != nil || !ok {
+		t.Fatalf("the key must remain after a failed Resign: %v %v", ok, err)
+	}
+}
+
 // Resign without ever having campaigned is a no-op that opens no session.
 func TestResignWithoutCampaigningIsANoOp(t *testing.T) {
 	ep := startEmbeddedEtcd(t)
