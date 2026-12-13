@@ -249,10 +249,26 @@ func (d *EtcdDCS) Campaign(ctx context.Context, self Member) error {
 // holding leadership is a no-op.
 func (d *EtcdDCS) Resign(ctx context.Context) error {
 	d.mu.Lock()
-	elec := d.election
+	elec, sess, cli := d.election, d.session, d.client
 	d.mu.Unlock()
-	if elec == nil {
+	if elec == nil || sess == nil {
 		return nil
+	}
+	if key := elec.Key(); key != "" {
+		// The key is deleted only while it is still this process's: a takeover
+		// keeps the creation revision and moves the key to the new process's
+		// lease, so the old process's Resign must not remove it.
+		tx, err := cli.Txn(ctx).If(
+			clientv3.Compare(clientv3.CreateRevision(key), "=", elec.Rev()),
+			clientv3.Compare(clientv3.LeaseValue(key), "=", int64(leaseOf(sess))),
+		).Then(clientv3.OpDelete(key)).Commit()
+		if err != nil {
+			return fmt.Errorf("resign: %w", err)
+		}
+		if !tx.Succeeded {
+			d.log.Info("resign skipped: the leader key is no longer this process's")
+			return nil
+		}
 	}
 	if err := elec.Resign(ctx); err != nil {
 		return fmt.Errorf("resign: %w", err)
@@ -401,7 +417,7 @@ func (d *EtcdDCS) ReadSync(ctx context.Context) (SyncState, int64, bool, error) 
 // never campaigned (or whose session was rebuilt, which has an empty key)
 // gets ErrNotLeader.
 func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) error {
-	_, elec, err := d.connect(ctx)
+	sess, elec, err := d.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -416,6 +432,8 @@ func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) er
 	resp, err := d.client.Txn(ctx).
 		If(
 			clientv3.Compare(clientv3.CreateRevision(elec.Key()), "=", elec.Rev()),
+			// A takeover keeps the creation revision on the new process's lease.
+			clientv3.Compare(clientv3.LeaseValue(elec.Key()), "=", int64(leaseOf(sess))),
 			clientv3.Compare(clientv3.ModRevision(key), "=", prevRev),
 		).
 		Then(clientv3.OpPut(key, string(val))).
@@ -427,7 +445,7 @@ func (d *EtcdDCS) WriteSync(ctx context.Context, st SyncState, prevRev int64) er
 	if !resp.Succeeded {
 		// The Else branch read the election key: gone or recreated means we
 		// are no longer the leader; otherwise the sync key moved.
-		if g := resp.Responses[0].GetResponseRange(); g == nil || len(g.Kvs) == 0 || g.Kvs[0].CreateRevision != elec.Rev() {
+		if g := resp.Responses[0].GetResponseRange(); g == nil || len(g.Kvs) == 0 || g.Kvs[0].CreateRevision != elec.Rev() || g.Kvs[0].Lease != int64(leaseOf(sess)) {
 			return ErrNotLeader
 		}
 		return ErrSyncConflict

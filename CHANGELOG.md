@@ -7,6 +7,29 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed (W1e review round 5)
+
+- `Continue`'s in-transaction check decides on every lineage record it reads
+  (`Snapshot.Superseded`), not on the last one: a cancelled record (TLI 0) behind
+  a bound child of the timeline no longer lets a superseded primary lead.
+- `Resign` and `WriteSync` are guarded by the election key's lease (with its
+  creation revision): after a takeover the replaced process neither deletes the
+  new holder's leader key nor writes the sync key.
+- Tests: `TestReviewH_SupersededPrimaryMustNotCampaign` has rows where the
+  `Last()` gate does not fire, so `mayContinue`'s `Superseded` gate is tested on
+  its own.
+- Known limit, not fixed (liveness, fail-closed): a pending record that is never
+  resolved blocks the primary of its parent timeline until a human steps in. Two
+  ways to get one: a crash between `BeginPromotion` and `RecordPending`
+  (`reconcile.go:568-576`), and a failed cancellation lost on restart
+  (`dcs/lineage.go`, orphans are in memory only). `Superseded` reads a pending
+  record as leaving its parent (`dcs/lineage.go:228-230`), and a candidate that
+  never returns is "missing" to `keyedGate` (`reconcile.go:693-695`). An
+  orphaned pending record of an OLDER parent does not refuse `Continue`, but the
+  cold-start gate (`reconcile/lineage.go:274`, last non-cancelled record must be
+  the own token) still refuses on it: it is kept, because such a record may be a
+  promotion in flight that forks the timeline, and refusing is the safe answer.
+
 ### Fixed (W1e review round 4)
 
 - A primary without a leader key no longer leads a timeline the store, a live
@@ -18,8 +41,7 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   writer only. Older releases cannot read records carrying `member`
   (`DisallowUnknownFields`), and legacy records without it are not taken back.
 - `Seed` and `PublishLineage` are guarded by the election key's lease, so a
-  replaced process cannot write. `Resign` is not lease-guarded (it deletes by
-  creation revision).
+  replaced process cannot write.
 - `Proves` counts bound records only: a continued record cannot vouch for a
   loser that committed it before learning it lost.
 
@@ -52,7 +74,9 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   earlier timeline, otherwise the store must prove it; a lineage refusal stops
   the walreceiver and fences a node whose Postgres is still primary; a seed retry
   adopts the store's own bound record instead of writing a second one; a failed
-  cancellation of a pending record is remembered and retried; `--data-dir` is
+  cancellation of a pending record is kept in memory only, retried by the next
+  `BeginPromotion` and lost on restart, and is not retried after it loses its
+  compare-and-swap; `--data-dir` is
   required; `promote` is refused under a `restore_command` before any record.
   Known limits, not fixed: a candidate that loses the election after its
   transaction committed has burned an epoch (a bounded liveness cost, one per lost

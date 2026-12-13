@@ -72,6 +72,32 @@ func TestReviewH_SupersededPrimaryMustNotCampaign(t *testing.T) {
 			st.ld.snap.Counter = 2
 			st.ld.snap.Records = append(st.ld.snap.Records, dcs.Record{Kind: dcs.KindContinued, From: 2, To: 2, TLI: 2, Member: "n3"})
 		}, "superseded"},
+		// The next three leave the own bound record as the LAST one, so the Last()
+		// gate does not fire: only mayContinue's Superseded gate refuses them.
+		{"a bound child at an earlier epoch than the own record", func(t *testing.T, pg *fakePG, st *fakeDCS) {
+			own := tokFor(t, "n1", 1)
+			st.ld.snap.Counter = 2
+			st.ld.snap.Records = []dcs.Record{
+				{Kind: dcs.KindBound, From: 1, To: 1, TLI: 3, Parent: 2, Switch: 500, Token: t3.String()},
+				{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
+			}
+		}, "superseded"},
+		{"a pending child at an earlier epoch than the own record", func(t *testing.T, pg *fakePG, st *fakeDCS) {
+			own := tokFor(t, "n1", 1)
+			st.ld.snap.Counter = 2
+			st.ld.snap.Records = []dcs.Record{
+				{Kind: dcs.KindPending, From: 1, To: 1, Parent: 2},
+				{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
+			}
+		}, "superseded"},
+		{"a continuation of a later timeline at an earlier epoch", func(t *testing.T, pg *fakePG, st *fakeDCS) {
+			own := tokFor(t, "n1", 1)
+			st.ld.snap.Counter = 2
+			st.ld.snap.Records = []dcs.Record{
+				{Kind: dcs.KindContinued, From: 1, To: 1, TLI: 3, Member: "n2"},
+				{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
+			}
+		}, "superseded"},
 		{"torn store records", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.snap.Counter = 3 }, "unproven"},
 		{"the adoption marker", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.snap.AdoptionOff = true }, ""},
 	}

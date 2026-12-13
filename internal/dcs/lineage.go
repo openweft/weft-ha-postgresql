@@ -427,7 +427,7 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 // transaction. build receives the new epoch and the last record and returns the
 // operations that write the epoch's record (a new one, or an extension of the
 // last one's range).
-func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoch uint64, last *Record, lastRev int64) ([]clientv3.Op, []clientv3.Cmp, error)) (uint64, error) {
+func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoch uint64, last *Record, all Snapshot) ([]clientv3.Op, []clientv3.Cmp, error)) (uint64, error) {
 	sess, _, err := d.connect(ctx)
 	if err != nil {
 		return 0, err
@@ -438,7 +438,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		key := ownKey
 		resp, err := d.client.Txn(ctx).Then(
 			clientv3.OpGet(d.counterKey()),
-			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend), clientv3.WithLimit(1)),
+			clientv3.OpGet(d.recPrefix(), clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByKey, clientv3.SortDescend)),
 			clientv3.OpGet(ownKey),
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
@@ -474,11 +474,20 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 		}
 		var last *Record
 		var lastRev int64
-		if kvs := txnKvs(resp, 1); len(kvs) == 1 {
-			r, err := DecodeRecord(kvs[0].Value)
+		// Every record is read in the same transaction, highest key first: the
+		// supersession check must see a bound child hidden behind a
+		// cancellation, which the last record alone does not show.
+		var all []Record
+		kvs := txnKvs(resp, 1)
+		for _, kv := range kvs {
+			r, err := DecodeRecord(kv.Value)
 			if err != nil {
 				return 0, err
 			}
+			all = append(all, r)
+		}
+		if len(kvs) > 0 {
+			r := all[0]
 			if r.To != n {
 				return 0, fmt.Errorf("%w: last record ends at %d, the counter is %d", ErrBadRecord, r.To, n)
 			}
@@ -490,7 +499,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(d.recPrefix()+fmt.Sprintf("%020d", 1)), "=", 0))
 		}
 		epoch := n + 1
-		ops, extra, err := build(epoch, last, lastRev)
+		ops, extra, err := build(epoch, last, Snapshot{Records: all})
 		if err != nil {
 			return 0, err
 		}
@@ -575,7 +584,7 @@ func (d *EtcdDCS) dropSession(sess *concurrency.Session) {
 func (d *EtcdDCS) BeginPromotion(ctx context.Context, self Member, parent uint32, p uint64) (lineage.Token, error) {
 	d.retryOrphans(ctx)
 	var tok lineage.Token
-	epoch, err := d.becomeLeader(ctx, self, func(e uint64, _ *Record, _ int64) ([]clientv3.Op, []clientv3.Cmp, error) {
+	epoch, err := d.becomeLeader(ctx, self, func(e uint64, _ *Record, _ Snapshot) ([]clientv3.Op, []clientv3.Cmp, error) {
 		var err error
 		if tok, err = lineage.NewToken(self.Name, e); err != nil {
 			return nil, nil, err
@@ -610,11 +619,14 @@ func (d *EtcdDCS) Continue(ctx context.Context, self Member, t uint32, tok *line
 	if tok != nil {
 		want = tok.String()
 	}
-	return d.becomeLeader(ctx, self, func(e uint64, last *Record, _ int64) ([]clientv3.Op, []clientv3.Cmp, error) {
-		// A later timeline in the store: this member's timeline was left, it must
-		// not lead (decided inside the transaction, on the record it compares).
-		if last != nil && (last.TLI > t || (last.Kind == KindPending && last.Parent >= t)) {
-			return nil, nil, fmt.Errorf("%w: the last record is on timeline %d, parent %d, not %d", ErrSuperseded, last.TLI, last.Parent, t)
+	return d.becomeLeader(ctx, self, func(e uint64, last *Record, all Snapshot) ([]clientv3.Op, []clientv3.Cmp, error) {
+		// A record that leaves this member's timeline anywhere in the store: it
+		// must not lead. Decided inside the transaction on every record it read,
+		// not on the last one: a cancellation (TLI 0) can sit behind a bound
+		// child. A pending or cancelled record that does not leave t does not
+		// refuse here.
+		if r, ok := all.Superseded(t); ok {
+			return nil, nil, fmt.Errorf("%w: a %s record on timeline %d, parent %d, leaves timeline %d", ErrSuperseded, r.Kind, r.TLI, r.Parent, t)
 		}
 		if last != nil && last.Kind == KindContinued && last.TLI == t && last.Token == want && last.Member == self.Name {
 			ext := *last
