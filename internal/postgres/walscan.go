@@ -80,8 +80,9 @@ const (
 	xlpFirstContrec = 0x0001
 	xlpLongHeader   = 0x0002
 	xlogPageMagic19 = 0xD122 // PostgreSQL 19, read from REL_19_STABLE 46bdf07 (xlog_internal.h:35)
-	// xlpAllFlags is the xlp_info mask of 16 and 17 (XLP_BKP_REMOVABLE 0x0008
-	// included); xlpAllFlags19 is XLP_ALL_FLAGS of 19, where that flag is gone
+	// xlpAllFlags is the xlp_info mask of 16 and 17 (XLP_FIRST_IS_OVERWRITE_CONTRECORD
+	// 0x0008 included; XLP_BKP_REMOVABLE is 0x0004, REL_17 xlog_internal.h:78-82);
+	// xlpAllFlags19 is XLP_ALL_FLAGS of 19, where the 0x0008 flag is gone
 	// (xlog_internal.h:75-81 at 46bdf07). See walGeom.allFlags.
 	xlpAllFlags     = 0x000F
 	xlpAllFlags19   = 0x0007
@@ -143,7 +144,7 @@ func (g walGeom) valid() bool {
 }
 
 // allFlags is the xlp_info mask of the major whose page magic g carries: 0x0007
-// on 19 (XLP_BKP_REMOVABLE is gone), 0x000F on 16 and 17. A flag above the mask
+// on 19 (the 0x0008 flag, XLP_FIRST_IS_OVERWRITE_CONTRECORD on 17, is gone), 0x000F on 16 and 17. A flag above the mask
 // makes the page invalid, so 0x0008 is refused on 19 and accepted on 17.
 func (g walGeom) allFlags() uint16 {
 	if g.Magic == xlogPageMagic19 {

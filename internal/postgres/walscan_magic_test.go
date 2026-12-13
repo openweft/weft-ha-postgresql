@@ -135,7 +135,7 @@ func TestMagicOfVersionNum_Major19(t *testing.T) {
 	}
 }
 
-// xlp_info: 0x0008 (XLP_BKP_REMOVABLE) is refused on 19 and accepted on 17;
+// xlp_info: 0x0008 (XLP_FIRST_IS_OVERWRITE_CONTRECORD on 17) is refused on 19 and accepted on 17;
 // 0x0004 is accepted on both; a bit above 0x000F is refused on both.
 func TestParsePageHeader_FlagMaskPerMajor(t *testing.T) {
 	for _, tc := range []struct {

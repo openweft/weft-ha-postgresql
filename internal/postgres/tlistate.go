@@ -713,9 +713,14 @@ func (c *LocalController) inLineage(ctx context.Context, pool rowQuerier, h, r u
 	if err != nil {
 		return false, err
 	}
-	data, err := os.ReadFile(filepath.Join(dd, "pg_wal", fmt.Sprintf("%08X.history", h)))
+	f, err := os.Open(filepath.Join(dd, "pg_wal", fmt.Sprintf("%08X.history", h)))
 	if err != nil {
 		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, historyMaxBytes+1))
+	if err != nil {
+		return false, fmt.Errorf("read history of timeline %d: %w", h, err)
 	}
 	if len(data) > historyMaxBytes {
 		return false, fmt.Errorf("history of timeline %d is larger than %d bytes", h, historyMaxBytes)

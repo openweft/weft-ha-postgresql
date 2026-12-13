@@ -17,7 +17,13 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `PG_VERSION` 19, and the reverse, is not fresh with the version alert; a
   byte-swapped 1905 is the byte-order alert). History-file LSNs are parsed
   strictly (padded or not; a non-hex half or a value over 32 bits is refused).
-  A PG19 `pgintegration` lane is added beside 16 and 17. Spec: SUPERVISOR.md at
+  A PG19 `pgintegration` lane is added beside 16 and 17.
+  PostgreSQL 18 stays refused (unknown major: an alert, no file is scanned): its
+  `pg_control` version, WAL page magic and `xlp_info` mask are not verified here
+  (no source reading is recorded, no 18 `pg_control` sample is in
+  `testdata/pgcontrol`, no 18 lane runs), so the version-keyed checks have no
+  verified value for it, and a guessed one would accept a layout nobody read.
+  Spec: SUPERVISOR.md at
   `12462b76c4fc8447fd23b286d0c987fb2e21445b`, lines 2783-2790 and 2806.
 
 ### Changed
@@ -31,7 +37,7 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   (`replayed-unreadable`), never a skip.
   The fallback that announced it is removed.
 
-## [v0.8.0]
+## [v0.8.0] — 2026-12-13
 
 ### Fixed (W1e review round 5)
 
@@ -71,7 +77,7 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 - `Proves` counts bound records only: a continued record cannot vouch for a
   loser that committed it before learning it lost.
 
-### Added (v0.8.0, not yet released)
+### Added
 
 - Lineage tokens (W1e), after `SUPERVISOR.md:2819-2843 @ 0690cd189709dc39830b268e71a2a889bf9bbcc3`
   (go-supervise/supervisor). Every promotion draws a token `member/epoch/random`
@@ -150,9 +156,8 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   `<data_directory>.weft-timeline.json` (written on every receiver or primary
   announcement, atomic and fsynced, bound to `system_identifier` and the
   checkpoint location, deleted by `Demote`), else
-  a logged `timeline-override`
-  (`pg_stat_recovery.last_replayed_tli`, PostgreSQL 19, only refuses a recorded
-  timeline; it never announces one). A streaming receiver's
+  `pg_stat_recovery.last_replayed_tli` where it exists (absent in PostgreSQL 17;
+  mock-tested only), else a logged `timeline-override`. A streaming receiver's
   `received_tli` is recorded (fsynced) before it is announced. When no exact
   source answers, or the file is refused (system identifier differs, checkpoint
   went back, value below `pg_control` or `pg_wal`, a `pg_wal` segment on T+1
