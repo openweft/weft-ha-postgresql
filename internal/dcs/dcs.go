@@ -207,6 +207,9 @@ func (d *EtcdDCS) connect(ctx context.Context) (*concurrency.Session, *concurren
 		cli, err := clientv3.New(clientv3.Config{
 			Endpoints:   d.endpoints,
 			DialTimeout: 5 * time.Second,
+			// A byte cap on every response: the count bound alone would let a few
+			// huge records through (see recvLimit).
+			MaxCallRecvMsgSize: d.recvLimit(),
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("etcd client: %w", err)
