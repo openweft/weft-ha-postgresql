@@ -91,6 +91,33 @@ func hasControl(s string) bool {
 	return false
 }
 
+// ValidateClusterName refuses a cluster name that cannot be one etcd key
+// segment of its own. The name is joined into the key paths with path.Join,
+// which cleans its result: "a/../b", "b/" and "./b" would all resolve to the
+// keyspace of "b", and a name of ".." segments would climb above the
+// configured prefix, so two clusters would share one election, one lineage
+// store and one sync key. The rule is [A-Za-z0-9._-]+ and not "." or "..":
+// no "/" and no control character can occur, so the name is exactly one path
+// segment, which path.Join leaves unchanged, and two different accepted names
+// never share a prefix.
+func ValidateClusterName(name string) error {
+	if name == "" {
+		return fmt.Errorf("cluster-name must not be empty")
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("cluster-name must not be %q (a path segment that path.Join resolves)", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+		default:
+			return fmt.Errorf("cluster-name %q has the character %q at byte %d; only letters, digits, '.', '_' and '-' are allowed (it is one etcd key segment)", name, c, i)
+		}
+	}
+	return nil
+}
+
 // Validate reports the first problem found with c, or nil if it is usable.
 func (c Config) Validate() error {
 	switch {
@@ -100,8 +127,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("node-name must not contain control characters")
 	case c.NodeName == "*":
 		return fmt.Errorf("node-name must not be \"*\" (wildcard in synchronous_standby_names)")
-	case c.ClusterName == "":
-		return fmt.Errorf("cluster-name must not be empty")
+	case ValidateClusterName(c.ClusterName) != nil:
+		return ValidateClusterName(c.ClusterName)
 	case c.DC == "":
 		return fmt.Errorf("dc (failure domain) must not be empty")
 	case len(c.EtcdEndpoints) == 0:
