@@ -12,7 +12,9 @@ import (
 
 	"github.com/openweft/weft-ha-postgresql/internal/dcs"
 	"github.com/openweft/weft-ha-postgresql/internal/lineage"
+	"github.com/openweft/weft-ha-postgresql/internal/metrics"
 	"github.com/openweft/weft-ha-postgresql/internal/postgres"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // supersededFixture is n1, primary on timeline 2 with its own token covered
@@ -31,6 +33,31 @@ func supersededFixture(t *testing.T) (*fakePG, *fakeDCS, lineage.Token) {
 		{Kind: dcs.KindBound, From: 1, To: 1, TLI: 2, Parent: 1, Switch: 100, Token: t2.String()},
 	}}
 	return pg, store, t2
+}
+
+// ownAtEpoch2 puts the member's own bound record of timeline 2 LAST (epoch 2),
+// with the token the node's own list holds, behind `child` at epoch 1: the
+// Last() gate does not fire and the node is not a fork, so the Superseded gate
+// of mayContinue is the only thing that can refuse.
+func ownAtEpoch2(t *testing.T, pg *fakePG, st *fakeDCS, child dcs.Record) {
+	t.Helper()
+	own := tokFor(t, "n1", 2)
+	pg.ln.list = lineage.List{{TLI: 2, Parent: 1, P: 100, Token: own}}
+	st.ld.snap.Counter = 2
+	st.ld.snap.Records = []dcs.Record{
+		child,
+		{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
+	}
+}
+
+// refusals is the value of the lineage refusal counter of one kind.
+func refusals(t *testing.T, kind string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := metrics.LineageRefusals.WithLabelValues(kind).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
 }
 
 func TestReviewH_SupersededPrimaryControlCampaigns(t *testing.T) {
@@ -75,28 +102,13 @@ func TestReviewH_SupersededPrimaryMustNotCampaign(t *testing.T) {
 		// The next three leave the own bound record as the LAST one, so the Last()
 		// gate does not fire: only mayContinue's Superseded gate refuses them.
 		{"a bound child at an earlier epoch than the own record", func(t *testing.T, pg *fakePG, st *fakeDCS) {
-			own := tokFor(t, "n1", 1)
-			st.ld.snap.Counter = 2
-			st.ld.snap.Records = []dcs.Record{
-				{Kind: dcs.KindBound, From: 1, To: 1, TLI: 3, Parent: 2, Switch: 500, Token: t3.String()},
-				{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
-			}
+			ownAtEpoch2(t, pg, st, dcs.Record{Kind: dcs.KindBound, From: 1, To: 1, TLI: 3, Parent: 2, Switch: 500, Token: t3.String()})
 		}, "superseded"},
 		{"a pending child at an earlier epoch than the own record", func(t *testing.T, pg *fakePG, st *fakeDCS) {
-			own := tokFor(t, "n1", 1)
-			st.ld.snap.Counter = 2
-			st.ld.snap.Records = []dcs.Record{
-				{Kind: dcs.KindPending, From: 1, To: 1, Parent: 2},
-				{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
-			}
+			ownAtEpoch2(t, pg, st, dcs.Record{Kind: dcs.KindPending, From: 1, To: 1, Parent: 2})
 		}, "superseded"},
 		{"a continuation of a later timeline at an earlier epoch", func(t *testing.T, pg *fakePG, st *fakeDCS) {
-			own := tokFor(t, "n1", 1)
-			st.ld.snap.Counter = 2
-			st.ld.snap.Records = []dcs.Record{
-				{Kind: dcs.KindContinued, From: 1, To: 1, TLI: 3, Member: "n2"},
-				{Kind: dcs.KindBound, From: 2, To: 2, TLI: 2, Parent: 1, Switch: 100, Token: own.String()},
-			}
+			ownAtEpoch2(t, pg, st, dcs.Record{Kind: dcs.KindContinued, From: 1, To: 1, TLI: 3, Member: "n2"})
 		}, "superseded"},
 		{"torn store records", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.snap.Counter = 3 }, "unproven"},
 		{"the adoption marker", func(t *testing.T, pg *fakePG, st *fakeDCS) { st.ld.snap.AdoptionOff = true }, ""},
@@ -106,9 +118,15 @@ func TestReviewH_SupersededPrimaryMustNotCampaign(t *testing.T) {
 			pg, store, _ := supersededFixture(t)
 			tc.tweak(t, pg, store)
 			r, logs := loudR(pg, store, "n1")
+			before := refusals(t, "superseded")
 			err := r.step(context.Background())
 			if store.hasLeader && store.leader.Name == "n1" {
 				t.Fatalf("a superseded primary took the leadership (step err %v)", err)
+			}
+			// The refusal KIND, counted where the gate refuses, not read from the
+			// text: a refusal of another kind (a fork) does not move this counter.
+			if got := refusals(t, "superseded") - before; tc.want == "superseded" && got != 1 {
+				t.Errorf("superseded refusals counted = %v, want 1 (err %v)", got, err)
 			}
 			if err == nil && tc.want != "" {
 				t.Errorf("step = nil, log %q", logs.String())

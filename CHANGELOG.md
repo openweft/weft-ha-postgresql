@@ -46,6 +46,24 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   test enumerates every `Fuzz*` function to check it calls the guard, and
   `FuzzScanDescendant` has a committed corpus.
 
+### Fixed (follow-ups of #25 and #26)
+
+- A pending or cancelled lineage record that names a timeline is refused as a
+  bad record (`Record.validate`, TLI must be 0): `Continue(n1, t)` no longer
+  accepts a store whose cancelled record says TLI > t.
+- The leadership transaction reads at most `dcs.MaxLeadershipRecords` (four
+  times the alert) lineage records, newest first; a larger store is refused with
+  `ErrLineageTooLarge` and nothing is written, instead of reading every record
+  in the transaction.
+- Tests: the fuzz-corpus guard is checked on the syntax tree (a top-level call
+  before `f.Fuzz`, on the package's own identifier, decoys refused), found by
+  walking the module instead of a per-package list, and a
+  `testdata/fuzz/<Name>` directory with no target is reported; the cold-start
+  refusal test asserts that the WAL gate stopped the recovery, not only the
+  value; `FuzzScanDescendant` asserts a property and its duplicate empty corpus
+  entry is gone; `lowerBound` has a test of its timeline-0 case; the superseded
+  rows of `round4_test.go` assert the refusal kind of the gate they target.
+
 ## [v0.8.0] — 2026-12-13
 
 ### Fixed (W1e review round 5)
@@ -116,7 +134,8 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   the walreceiver and fences a node whose Postgres is still primary; a seed retry
   adopts the store's own bound record instead of writing a second one; a failed
   cancellation of a pending record is kept in memory only, retried by the next
-  `BeginPromotion` and lost on restart, and is not retried after it loses its
+  `BeginPromotion` and by every `AnnounceMember` (`dcs/dcs.go:347`) and lost on
+  restart, and is not retried after it loses its
   compare-and-swap; `--data-dir` is
   required; `promote` is refused under a `restore_command` before any record.
   Known limits, not fixed: a candidate that loses the election after its

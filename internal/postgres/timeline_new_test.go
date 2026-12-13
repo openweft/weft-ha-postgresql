@@ -61,7 +61,7 @@ func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
 	// Everything after the gate answers well (facts, absent view, a cached value
 	// that passes every bound): only the gate itself can make this 0.
 	// The facts are coherent with the cached TLI 5 (checkpoint on 5, pg_wal at 5).
-	dsn := startMockPostgres(t, []mockQuery{walGate("f"), ctlAnswer(ctlSysID, 100, 5, 0, 5),
+	dsn, rec := startRecordingMock(t, []mockQuery{walGate("f"), ctlAnswer(ctlSysID, 100, 5, 0, 5),
 		{match: "received_tli", colName: "tli", colOID: 25, value: "n"}, viewAbsent})
 	var buf lockedBuf
 	c := NewLocalController(dsn, slog.New(slog.NewTextHandler(&buf, nil)))
@@ -71,7 +71,24 @@ func TestTimeline_ColdStartStillReplayingRefuses(t *testing.T) {
 		t.Fatalf("timeline = %d, %v; want 0 while local WAL is replayed", got, err)
 	}
 	if out := buf.String(); !strings.Contains(out, "WAL gate closed") {
-		t.Fatalf("the refusal is not the closed WAL gate: log %q", out)
+		t.Fatalf("the gate did not read closed: log %q", out)
+	}
+	// noteGate logs before the gate decides, so the log alone cannot tell the
+	// gate's refusal from another: the refusal is the gate's only if the timeline
+	// recovery behind it (pg_control facts, the view) was never queried.
+	gateRead := false
+	for _, s := range rec.all() {
+		if strings.Contains(s, "backend_type") {
+			gateRead = true
+		}
+		for _, behind := range []string{"pg_control_system", "to_regclass"} {
+			if strings.Contains(s, behind) {
+				t.Fatalf("the closed gate let the recovery run (%s): %q", behind, s)
+			}
+		}
+	}
+	if !gateRead {
+		t.Fatal("the WAL gate query never ran")
 	}
 }
 
@@ -83,6 +100,14 @@ func TestTimeline_GateErrorPropagates(t *testing.T) {
 	t.Cleanup(c.Close)
 	if _, err := c.Timeline(newCtx(t)); err == nil {
 		t.Fatal("expected the gate error")
+	}
+}
+
+// A server that cannot be reached is an error, never timeline 0 ("unknown").
+func TestTimeline_UnreachableServerIsAnError(t *testing.T) {
+	got, err := noConn().Timeline(newCtx(t))
+	if err == nil || got != 0 {
+		t.Fatalf("Timeline on an unreachable server = %d, %v; want 0 and an error", got, err)
 	}
 }
 

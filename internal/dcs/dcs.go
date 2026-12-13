@@ -145,6 +145,8 @@ type EtcdDCS struct {
 	cluster    string
 	log        *slog.Logger
 	sessionTTL int
+	// maxRecords overrides MaxLeadershipRecords (0 keeps it); a test lowers it.
+	maxRecords int
 
 	mu       sync.Mutex
 	client   *clientv3.Client
