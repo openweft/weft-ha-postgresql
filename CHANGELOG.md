@@ -18,6 +18,17 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   paths, and etcd limits only the request size (`--max-request-bytes`, 1.5 MiB).
   The test runs with names of 200, 20000 and 200000 characters and also fails if
   the margin exceeds 20 bytes.
+- **Possibly breaking config change:** `--cluster-name` is now refused unless it
+  is `[A-Za-z0-9._-]+` and not `.` or `..` (#36). The name is joined into the
+  etcd keys with `path.Join`, which cleans its result, so `a/../b`, `b/` and
+  `./b` aliased the keyspace of `b` (one election, one lineage store, one sync
+  key) and a name of `..` segments climbed above the prefix. Only an empty name
+  was refused. Names such as `tenant-acme`, `pg.prod.eu-west` or `Tenant_Acme`
+  stay valid, and every name the rule accepts is one path segment that
+  `path.Join` leaves unchanged. A deployment whose name used `/`, a space,
+  a non-ASCII character or any other character now fails at start-up and must be
+  renamed, with its etcd keys migrated. The validator has a fuzz target with a
+  committed corpus, and a test shows two accepted names never share a key.
 - The receive cap of the lineage reads is tight (#32). It budgets two values of
   1.5 MiB, not three (ReadLineage carries one, the marker; the leadership
   transaction two, the election lineages), computes the framing of a record

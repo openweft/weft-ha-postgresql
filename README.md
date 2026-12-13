@@ -131,6 +131,14 @@ set explicitly) is not strictly greater than three times `--reconcile-interval`
 standby has announced its last position. The values above leave the defaults
 valid; with a longer interval, raise the TTL with it.
 
+`--cluster-name` is one etcd key segment, `[A-Za-z0-9._-]+`, and not `.` or
+`..`; the agent refuses to start otherwise. The name is joined into the key
+paths with `path.Join`, which cleans its result, so `a/../b`, `b/` and `./b`
+would share the keyspace of `b` (one election, one lineage store, one sync
+key) and a name of `..` segments would climb above the prefix. Before this rule
+only an empty name was refused; a name outside the set must be renamed, and its
+keys migrated, before upgrading.
+
 ### Lineage tokens
 
 `--data-dir` is required (Postgres cannot be asked for its path while it is

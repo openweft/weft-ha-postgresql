@@ -1,6 +1,61 @@
 package config
 
-import "testing"
+import (
+	"path"
+	"strings"
+	"testing"
+
+	"github.com/openweft/weft-ha-postgresql/internal/fuzzcorpus"
+)
+
+// Names that alias another name's keyspace once path.Join cleans them, or that
+// leave the prefix, are refused; the names the README and ordinary deployments
+// use stay valid.
+func TestValidateClusterName(t *testing.T) {
+	refused := []string{
+		"", ".", "..", "a/../b", "b/", "./b", "/b", "a/b", "../b", "b/..", "a//b",
+		"a b", "a\nb", "a\x00b", "a\tb", "café", "a\\b", "a:b", "a*b", "a%2Fb", "*",
+	}
+	for _, n := range refused {
+		if err := ValidateClusterName(n); err == nil {
+			t.Errorf("ValidateClusterName(%q) = nil, want a refusal", n)
+		}
+	}
+	accepted := []string{
+		"c", "b", "tenant-acme", "Tenant_Acme", "pg.prod.eu-west", "a..b", ".hidden", "..x", "x..", "0", "a.b-c_d", strings.Repeat("c", 5000),
+	}
+	for _, n := range accepted {
+		if err := ValidateClusterName(n); err != nil {
+			t.Errorf("ValidateClusterName(%q) = %v, want nil", n, err)
+		}
+	}
+}
+
+// Validate applies the rule, so the refusal is reached from the flags.
+func TestValidate_ClusterNameRule(t *testing.T) {
+	c := validConfig()
+	c.ClusterName = "a/../b"
+	if err := c.Validate(); err == nil {
+		t.Fatal("Validate accepted a/../b")
+	}
+}
+
+func FuzzValidateClusterName(f *testing.F) {
+	fuzzcorpus.Require(f, "")
+	for _, s := range []string{"c", "tenant-acme", "a/../b", "b/", "./b", "..", ".", "", "a\x00b", "a..b"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if ValidateClusterName(s) != nil {
+			return
+		}
+		// Accepted: the name is one path segment that path.Join leaves alone.
+		got := path.Join("/p", s, "leader")
+		if got != "/p/"+s+"/leader" || strings.Contains(s, "/") || s == "" || s == "." || s == ".." {
+			t.Fatalf("ValidateClusterName(%q) accepted a name that path.Join turns into %q", s, got)
+		}
+	})
+}
 
 func validConfig() Config {
 	return Config{
