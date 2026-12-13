@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/openweft/weft-ha-postgresql/internal/fuzzcorpus"
 )
 
 // realRunControlVersion is the production runControlVersion, which TestMain
@@ -20,10 +22,19 @@ var realRunControlVersion func(context.Context, string) ([]byte, error)
 // corpusDir points a fuzz target at the package's testdata/fuzz. TestMain moves
 // the process to an empty directory, and the testing package reads the seed
 // corpus relative to the working directory, so without this every committed
-// corpus entry was silently never run by plain `go test`.
+// corpus entry was silently never run by plain `go test`. A missing or empty
+// corpus directory fails the target (the testing package would read it as empty).
 func corpusDir(f *testing.F) {
 	f.Helper()
+	fuzzcorpus.Require(f, sourceDir)
 	f.Chdir(sourceDir)
+}
+
+func TestEveryFuzzTargetReadsItsCorpus(t *testing.T) {
+	bad, err := fuzzcorpus.Unguarded(sourceDir, "corpusDir")
+	if err != nil || len(bad) != 0 {
+		t.Fatalf("fuzz targets that skip corpusDir: %v, %v", bad, err)
+	}
 }
 
 // TestMain runs the package's tests from an empty temporary directory. The

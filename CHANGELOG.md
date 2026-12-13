@@ -41,6 +41,10 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   now points at it, and seeds pin the LSN 32-bit bound and the history
   ordering and child bound. The no-receiver refusal tests assert their own
   reason (the mocks answer an absent view, so nothing earlier refuses).
+  A missing or empty `testdata/fuzz/<Target>` directory now fails the target
+  (`internal/fuzzcorpus`, which the testing package would read as empty), a
+  test enumerates every `Fuzz*` function to check it calls the guard, and
+  `FuzzScanDescendant` has a committed corpus.
 
 ## [v0.8.0] — 2026-12-13
 
