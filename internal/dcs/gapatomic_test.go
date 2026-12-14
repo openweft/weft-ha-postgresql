@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 )
 
@@ -142,11 +145,18 @@ func continueUnderMaxTxnOps(t *testing.T, ops uint) error {
 	ep := startEmbeddedEtcdWith(t, func(c *embed.Config) { c.MaxTxnOps = ops })
 	ctx := context.Background()
 	st := newStore(t, ep, "atomic-ops", nil)
+	// The client is dialled here, so that the startup probe does not stop the
+	// store before its commit: this measures the commit itself.
+	cli, err := clientv3.New(clientv3.Config{Endpoints: []string{ep}, DialTimeout: 5 * time.Second, MaxCallRecvMsgSize: st.recvLimit()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.client = cli
 	if _, err := st.ReadLineage(ctx); err != nil {
 		t.Fatal(err)
 	}
 	fillStore(t, st, recCompareWindow+6)
-	_, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil)
+	_, err = st.Continue(ctx, Member{Name: "n1"}, 2, nil)
 	return err
 }
 
@@ -157,7 +167,11 @@ func TestMinTxnOpsIsTheSmallestMaxTxnOpsThatWorks(t *testing.T) {
 	if err := continueUnderMaxTxnOps(t, MinTxnOps); err != nil {
 		t.Fatalf("Continue under --max-txn-ops %d = %v, want nil", MinTxnOps, err)
 	}
-	if err := continueUnderMaxTxnOps(t, MinTxnOps-1); err == nil {
-		t.Fatalf("Continue under --max-txn-ops %d succeeded: MinTxnOps is not minimal", MinTxnOps-1)
+	err := continueUnderMaxTxnOps(t, MinTxnOps-1)
+	if !errors.Is(err, rpctypes.ErrTooManyOps) {
+		t.Fatalf("Continue under --max-txn-ops %d = %v, want etcd's ErrTooManyOps: MinTxnOps is not minimal", MinTxnOps-1, err)
+	}
+	if !errors.Is(err, ErrMaxTxnOpsTooLow) {
+		t.Fatalf("the refused commit = %v, want ErrMaxTxnOpsTooLow", err)
 	}
 }

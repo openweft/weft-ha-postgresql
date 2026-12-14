@@ -214,6 +214,12 @@ func (d *EtcdDCS) connect(ctx context.Context) (*concurrency.Session, *concurren
 		if err != nil {
 			return nil, nil, fmt.Errorf("etcd client: %w", err)
 		}
+		// A --max-txn-ops under MinTxnOps would stall every leadership commit
+		// silently: it is checked once, at the first connection.
+		if err := d.probeMaxTxnOps(ctx, cli); err != nil {
+			_ = cli.Close()
+			return nil, nil, err
+		}
 		d.client = cli
 	}
 	sess, err := concurrency.NewSession(d.client,

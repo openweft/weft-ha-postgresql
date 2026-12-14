@@ -620,7 +620,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 				// know. Closing the session revokes the lease and the key with it.
 				d.dropSession(sess)
 			}
-			return 0, fmt.Errorf("leadership transaction: %w", err)
+			return 0, fmt.Errorf("leadership transaction: %w", txnOpsError(err))
 		}
 		if !txnOK(tx) {
 			continue

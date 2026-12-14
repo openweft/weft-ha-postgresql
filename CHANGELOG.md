@@ -7,6 +7,15 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed
+
+- A too-low etcd `--max-txn-ops` is diagnosed (#42). Below 67, every leadership
+  commit on a store of more than 64 records failed with a generic error. The
+  first connection now sends a read-only probe transaction of 67 compares and
+  fails startup with `dcs.ErrMaxTxnOpsTooLow`, which names the setting and the
+  minimum; the leadership commit maps etcd's "too many operations" refusal to
+  the same error.
+
 ### Security
 
 - The leadership transaction's gap check is atomic with its commit (#30). It
