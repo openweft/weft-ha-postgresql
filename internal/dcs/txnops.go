@@ -39,25 +39,26 @@ func (d *EtcdDCS) probeMaxTxnOps(ctx context.Context, kv clientv3.KV) error {
 	for i := range cmps {
 		cmps[i] = clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
 	}
-	_, err := kv.Txn(ctx).If(cmps...).Commit()
-	return probeError(err)
+	if _, err := kv.Txn(ctx).If(cmps...).Commit(); err != nil {
+		if errors.Is(err, rpctypes.ErrTooManyOps) {
+			return txnOpsError(err)
+		}
+		// The probe sends the key MinTxnOps times. A request over a size limit is
+		// the same configuration error the reads report, never a store size: gRPC
+		// answers ResourceExhausted when it exceeds the client's send cap or
+		// etcd's receive limit (--max-request-bytes plus overhead), and etcd's own
+		// check answers InvalidArgument (rpctypes.ErrRequestTooLarge).
+		if status.Code(err) == codes.ResourceExhausted {
+			return errProbeTooLarge(err)
+		}
+		if errors.Is(err, rpctypes.ErrRequestTooLarge) {
+			return errProbeTooLarge(err)
+		}
+		return fmt.Errorf("etcd session: probe --max-txn-ops: %w", err)
+	}
+	return nil
 }
 
-// probeError maps the outcome of the probe transaction. nil stays nil.
-func probeError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, rpctypes.ErrTooManyOps) {
-		return txnOpsError(err)
-	}
-	// The probe sends the key MinTxnOps times. A request over a size limit is the
-	// same configuration error the reads report, never a store size: gRPC
-	// answers ResourceExhausted when it exceeds the client's send cap or etcd's
-	// receive limit (--max-request-bytes plus overhead), and etcd's own check
-	// answers InvalidArgument (rpctypes.ErrRequestTooLarge).
-	if errors.Is(err, rpctypes.ErrRequestTooLarge) || status.Code(err) == codes.ResourceExhausted {
-		return fmt.Errorf("etcd session: etcd refused the request of the --max-txn-ops probe as too large (the cluster name is too long for the transaction's keys, or --max-request-bytes is low): %w", err)
-	}
-	return fmt.Errorf("etcd session: probe --max-txn-ops: %w", err)
+func errProbeTooLarge(err error) error {
+	return fmt.Errorf("etcd session: etcd refused the request of the --max-txn-ops probe as too large (the cluster name is too long for the transaction's keys, or --max-request-bytes is low): %w", err)
 }

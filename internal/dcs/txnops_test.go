@@ -139,7 +139,16 @@ func TestRefusedConnectionClosesItsClient(t *testing.T) {
 
 // Each size refusal is the configuration error, whatever layer raises it; the
 // other errors keep their cause and a nil stays nil.
-func TestProbeErrorMapsEachRefusal(t *testing.T) {
+func TestProbeMapsEachRefusal(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	st := newStore(t, ep, "probe-map", nil)
+	if _, err := st.ReadLineage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	probeError := func(in error) error {
+		h := &kvHook{KV: st.client, txnErr: func(int) error { return in }}
+		return st.probeMaxTxnOps(context.Background(), h)
+	}
 	if probeError(nil) != nil {
 		t.Error("nil was mapped to an error")
 	}
