@@ -136,6 +136,9 @@ type DCS interface {
 	Close() error
 }
 
+// newEtcdClient dials etcd; a test replaces it to watch the clients it makes.
+var newEtcdClient = clientv3.New
+
 // EtcdDCS is the etcd-backed DCS using concurrency.Election for lease-based
 // leader election. The session's TTL is the failover window — a fenced
 // primary's lease expires automatically after TTL seconds even if it never
@@ -204,7 +207,7 @@ func (d *EtcdDCS) connect(ctx context.Context) (*concurrency.Session, *concurren
 		}
 	}
 	if d.client == nil {
-		cli, err := clientv3.New(clientv3.Config{
+		cli, err := newEtcdClient(clientv3.Config{
 			Endpoints:   d.endpoints,
 			DialTimeout: 5 * time.Second,
 			// A byte cap on every response: the count bound alone would let a few
@@ -213,6 +216,14 @@ func (d *EtcdDCS) connect(ctx context.Context) (*concurrency.Session, *concurren
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("etcd client: %w", err)
+		}
+		// A --max-txn-ops under MinTxnOps would stall every leadership commit
+		// silently. The probe runs on every connection until one succeeds: a
+		// refusal fails the DCS call, closes the client and keeps none, so the
+		// next call probes again (connect is lazy, nothing fails at startup).
+		if err := d.probeMaxTxnOps(ctx, cli); err != nil {
+			_ = cli.Close()
+			return nil, nil, err
 		}
 		d.client = cli
 	}

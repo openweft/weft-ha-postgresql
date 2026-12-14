@@ -7,6 +7,20 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ## [Unreleased]
 
+### Fixed
+
+- A too-low etcd `--max-txn-ops` is diagnosed (#42). Below 67, every leadership
+  commit on a store of 64 records or more failed with a generic error. Each
+  connection to etcd now starts with a read-only probe transaction of 67
+  compares on the counter key, a key the leadership commit already compares.
+  A refusal fails the DCS call with `dcs.ErrMaxTxnOpsTooLow`, which names the
+  setting and the minimum; the client is closed and none is kept, so the next
+  call probes again (the connection is lazy: nothing fails at startup). The
+  leadership commit maps etcd's "too many operations" refusal to the same error.
+  **Upgrade note:** a cluster running with `--max-txn-ops` below 67 and a small
+  store (under 64 records) used to work; now every DCS operation is refused.
+  Raise `--max-txn-ops` to 67 or more (the default is 128) before upgrading.
+
 ### Security
 
 - The leadership transaction's gap check is atomic with its commit (#30). It

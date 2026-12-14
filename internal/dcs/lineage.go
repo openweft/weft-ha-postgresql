@@ -613,6 +613,8 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpPut(key, string(val), clientv3.WithLease(leaseOf(sess))),
 			clientv3.OpPut(d.counterKey(), strconv.FormatUint(epoch, 10)))
 		tx, err := d.client.Txn(ctx).If(append(cmps, extra...)...).Then(ops...).Commit()
+		// etcd's too-many-operations refusal names --max-txn-ops (nil stays nil).
+		err = txnOpsError(err)
 		if err != nil {
 			if keyRev == 0 {
 				// A transaction that fails on the wire may have been applied: the
