@@ -178,11 +178,14 @@ Operations: the leadership transaction compares the newest 64 records one by one
 plus three more keys, so etcd's `--max-txn-ops` (default 128) must be at least
 `dcs.MinTxnOps` = 67; below it every leadership transaction over a store of 64
 records or more is refused by etcd (`TestMinTxnOpsIsTheSmallestMaxTxnOpsThatWorks`
-asserts 67 works and 66 fails). The setting is checked at startup: the first
-connection sends etcd a read-only probe transaction of exactly 67 compares, and
-a refusal fails startup with `dcs.ErrMaxTxnOpsTooLow`, naming `--max-txn-ops` and
-the minimum; a leadership commit that etcd still refuses for the same reason
-returns the same error. The commit is atomic with the gap check except for
+asserts 67 works and 66 fails). The setting is checked on connection, which is
+lazy (the first DCS call, not startup): it begins with a read-only probe
+transaction of exactly 67 compares on the counter key. A refusal fails that DCS
+call with `dcs.ErrMaxTxnOpsTooLow`, naming `--max-txn-ops` and the minimum; the
+client is closed and not kept, so every later call probes again, and the
+agent recovers once the setting is raised. A store under 64 records would have
+committed below 67, but the probe refuses it too. A leadership commit that etcd
+still refuses for the same reason returns the same error. The commit is atomic with the gap check except for
 the deletion of a record older than the newest 64, inside the read-to-commit
 interval; the next `Continue`, adoption or `mayContinue` refuses that store.
 

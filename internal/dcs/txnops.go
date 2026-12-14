@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -30,24 +29,35 @@ func txnOpsError(err error) error {
 // MinTxnOps compares. etcd counts the largest of the compares, success ops and
 // failure ops against --max-txn-ops (server/etcdserver/api/v3rpc/key.go,
 // checkTxnRequest: opc := len(r.Compare) ... if opc > maxTxnOps). The probe has
-// MinTxnOps compares on one key and no operation: it writes nothing.
-func (d *EtcdDCS) probeMaxTxnOps(ctx context.Context, cli *clientv3.Client) error {
-	key := path.Join("/weft-ha-postgresql", d.cluster, "txn-probe")
+// MinTxnOps compares on one key and no operation: it writes nothing. The key is
+// the counter, which every leadership commit already compares: under etcd auth a
+// compare needs READ on its key (apply_auth.go), so a role scoped to the keys the
+// agent uses passes, where a key of its own would fail the probe falsely.
+func (d *EtcdDCS) probeMaxTxnOps(ctx context.Context, kv clientv3.KV) error {
+	key := d.counterKey()
 	cmps := make([]clientv3.Cmp, MinTxnOps)
 	for i := range cmps {
 		cmps[i] = clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
 	}
-	if _, err := cli.Txn(ctx).If(cmps...).Commit(); err != nil {
-		if errors.Is(err, rpctypes.ErrTooManyOps) {
-			return txnOpsError(err)
-		}
-		// The probe sends the name in 67 keys: a request over a size limit
-		// (the client's send cap or etcd's --max-request-bytes) is the same
-		// configuration error the reads report, never a store size.
-		if status.Code(err) == codes.ResourceExhausted {
-			return fmt.Errorf("etcd session: etcd refused the request of the --max-txn-ops probe as too large (the cluster name is too long for the transaction's keys, or --max-request-bytes is low): %w", err)
-		}
-		return fmt.Errorf("etcd session: probe --max-txn-ops: %w", err)
+	_, err := kv.Txn(ctx).If(cmps...).Commit()
+	return probeError(err)
+}
+
+// probeError maps the outcome of the probe transaction. nil stays nil.
+func probeError(err error) error {
+	if err == nil {
+		return nil
 	}
-	return nil
+	if errors.Is(err, rpctypes.ErrTooManyOps) {
+		return txnOpsError(err)
+	}
+	// The probe sends the key MinTxnOps times. A request over a size limit is the
+	// same configuration error the reads report, never a store size: gRPC
+	// answers ResourceExhausted when it exceeds the client's send cap or etcd's
+	// receive limit (--max-request-bytes plus overhead), and etcd's own check
+	// answers InvalidArgument (rpctypes.ErrRequestTooLarge).
+	if errors.Is(err, rpctypes.ErrRequestTooLarge) || status.Code(err) == codes.ResourceExhausted {
+		return fmt.Errorf("etcd session: etcd refused the request of the --max-txn-ops probe as too large (the cluster name is too long for the transaction's keys, or --max-request-bytes is low): %w", err)
+	}
+	return fmt.Errorf("etcd session: probe --max-txn-ops: %w", err)
 }
