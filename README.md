@@ -174,6 +174,14 @@ promotion must set the adoption-off marker. A standby that sees another token
 for a timeline id also stops its walreceiver, and a promotion stuck in
 recovery for more than two minutes fences the node.
 
+Operations: the leadership transaction compares the newest 64 records one by one
+plus three more keys, so etcd's `--max-txn-ops` (default 128) must be at least
+`dcs.MinTxnOps` = 67; below it every leadership transaction over a store of 64
+records or more is refused by etcd (`TestMinTxnOpsIsTheSmallestMaxTxnOpsThatWorks`
+asserts 67 works and 66 fails). The commit is atomic with the gap check except for
+the deletion of a record older than the newest 64, inside the read-to-commit
+interval; the next `Continue`, adoption or `mayContinue` refuses that store.
+
 Limits (spec lines above): the `unfence` pre-hook belongs to the supervisor
 repository and is not implemented here; a sibling fork that predates the
 upgrade is not detected by the seed. See the CHANGELOG for the rest.

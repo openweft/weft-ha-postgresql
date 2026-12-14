@@ -64,6 +64,22 @@ const (
 	MaxRecordBound = 4 * MaxRecordAlert
 )
 
+// recCompareWindow is how many of the newest records the leadership commit
+// compares one by one (ModRevision), so a deletion among them fails the commit.
+// etcd bounds a transaction's compares by --max-txn-ops (default 128), far below
+// MaxRecordBound: every record cannot be compared. etcd refuses a transaction whose
+// compares, success ops or failure ops exceed it (the largest of the three, not
+// their sum). The window leaves room for the three other compares under the
+// default; an operator who lowers --max-txn-ops under MinTxnOps must raise it back.
+const recCompareWindow = 64
+
+// MinTxnOps is the smallest etcd --max-txn-ops under which the leadership
+// transaction commits over a store of at least recCompareWindow records: the
+// window, plus the election key, the counter and the range compare (neither
+// BeginPromotion nor Continue adds a compare of its own). Measured against an
+// embedded etcd: 66 refuses ("too many operations in txn request"), 67 commits.
+const MinTxnOps uint = recCompareWindow + 3
+
 // ValidateRecordAlert refuses an alert the bound cannot follow: negative, or
 // above MaxRecordAlert. 0 keeps the default.
 func ValidateRecordAlert(n int) error {
@@ -540,7 +556,6 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(d.counterKey()), "=", 0))
 		}
 		var last *Record
-		var lastRev int64
 		// Every record is read in the same transaction, highest key first: the
 		// supersession check must see a bound child hidden behind a
 		// cancellation, which the last record alone does not show.
@@ -567,8 +582,23 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			if gerr := (Snapshot{Counter: n, Records: all}).Gap(); gerr != nil {
 				return 0, fmt.Errorf("%w: %v", ErrBadRecord, gerr)
 			}
-			last, lastRev = &r, kvs[0].ModRevision
-			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(string(kvs[0].Key)), "=", lastRev))
+			last = &r
+			// The gap check above holds for what this read saw; the commit must
+			// fail if a record it relied on changed since. A compare on an
+			// existing key fails when the key was rewritten OR deleted, so the
+			// newest recCompareWindow records (the last one included) are each
+			// compared on their ModRevision. etcd caps a transaction at
+			// --max-txn-ops (128) compares, below the record bound, so the
+			// records are not all compared one by one; one range compare, always
+			// present, covers every record: none may have been modified after the
+			// read's revision (a rewrite or an insert fails it). Only the
+			// deletion of a record older than the window, between this read and
+			// this commit, is not seen; the next Continue, adopt or
+			// mayContinue refuses that store.
+			for _, kv := range kvs[:min(len(kvs), recCompareWindow)] {
+				cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(string(kv.Key)), "=", kv.ModRevision))
+			}
+			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(d.recPrefix()), "<", resp.Header.Revision+1).WithPrefix())
 		} else if n != 0 {
 			return 0, fmt.Errorf("%w: counter %d with no record", ErrBadRecord, n)
 		} else {
