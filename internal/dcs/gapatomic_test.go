@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"go.etcd.io/etcd/server/v3/embed"
 )
 
 // The gap check of the leadership transaction is made on what the read saw; the
@@ -63,5 +65,99 @@ func TestContinueRetriesWhenAnOldRecordIsRewrittenBetweenReadAndCommit(t *testin
 	}
 	if h.txns != 4 {
 		t.Fatalf("%d transactions, want 4: the first commit must have been refused and retried", h.txns)
+	}
+}
+
+// continueAfterDeleting fills a store with 70 records, deletes
+// the record numbered del between the read and the commit of Continue, and
+// returns Continue's error.
+func continueAfterDeleting(t *testing.T, name string, del uint64) error {
+	t.Helper()
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, name, nil)
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, 70)
+	h := hookOf(st)
+	h.before = func(n int) {
+		if n == 2 {
+			if _, err := h.KV.Delete(ctx, st.recKey(del)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	_, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil)
+	return err
+}
+
+// The window is pinned on both sides, with literal numbers: the newest 64 records
+// are compared one by one, so the oldest of them is protected.
+func TestContinueFailsWhenTheOldestRecordInsideTheWindowIsDeleted(t *testing.T) {
+	// 70 records, window 64: records 7..70 are compared one by one.
+	if err := continueAfterDeleting(t, "atomic-in", 7); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("Continue = %v, want ErrBadRecord", err)
+	}
+}
+
+// The stated residual, asserted: the first record outside the window is only
+// covered by the range compare, which cannot see a deletion, so the commit lands.
+func TestContinueCommitsWhenTheFirstRecordOutsideTheWindowIsDeleted(t *testing.T) {
+	// 70 records, window 64: record 6 is the first one outside it.
+	if err := continueAfterDeleting(t, "atomic-out", 6); err != nil {
+		t.Fatalf("Continue = %v, want nil (the documented residual)", err)
+	}
+}
+
+// The range compare is always present: a record inserted between the read and
+// the commit fails the commit on a small store too. The retry reads the stray
+// record (it ends past the counter) and refuses.
+func TestContinueFailsWhenARecordIsInsertedOnASmallStoreBetweenReadAndCommit(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "atomic-ins", nil)
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, 3)
+	h := hookOf(st)
+	h.before = func(n int) {
+		if n == 2 {
+			rec := Record{Kind: KindContinued, From: 4, To: 4, TLI: 2, Member: "x"}
+			if _, err := h.KV.Put(ctx, st.recKey(4), string(encodeJSON(rec))); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if _, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil); !errors.Is(err, ErrBadRecord) {
+		t.Fatalf("Continue = %v, want ErrBadRecord", err)
+	}
+}
+
+// minTxnOps probe: the smallest --max-txn-ops under which a leadership
+// transaction over a store of more than recCompareWindow records still commits.
+func continueUnderMaxTxnOps(t *testing.T, ops uint) error {
+	t.Helper()
+	ep := startEmbeddedEtcdWith(t, func(c *embed.Config) { c.MaxTxnOps = ops })
+	ctx := context.Background()
+	st := newStore(t, ep, "atomic-ops", nil)
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, recCompareWindow+6)
+	_, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil)
+	return err
+}
+
+func TestMinTxnOpsIsTheSmallestMaxTxnOpsThatWorks(t *testing.T) {
+	if MinTxnOps != 67 { // the README and the CHANGELOG say 67
+		t.Fatalf("MinTxnOps = %d: update the README and the CHANGELOG", MinTxnOps)
+	}
+	if err := continueUnderMaxTxnOps(t, MinTxnOps); err != nil {
+		t.Fatalf("Continue under --max-txn-ops %d = %v, want nil", MinTxnOps, err)
+	}
+	if err := continueUnderMaxTxnOps(t, MinTxnOps-1); err == nil {
+		t.Fatalf("Continue under --max-txn-ops %d succeeded: MinTxnOps is not minimal", MinTxnOps-1)
 	}
 }

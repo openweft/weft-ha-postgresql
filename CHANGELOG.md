@@ -14,11 +14,13 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   deleted from the middle of the store between the read and the commit went
   unseen and the leader continued onto a gapped store. The commit now compares
   the ModRevision of the newest 64 records (a deletion or rewrite fails it) and
-  adds one range compare over `rec/` for older ones (a rewrite or insert fails
-  it). etcd caps a transaction's compares at `--max-txn-ops` (128), below the
-  record bound, so every record cannot be compared; only the deletion of a
-  record older than the window, inside the read-to-commit interval, is not seen,
-  and the next read refuses that store.
+  adds one range compare over `rec/`, always (a rewrite or insert anywhere in
+  it fails the commit). etcd caps a transaction at `--max-txn-ops` (128) compares
+  (the largest of its compares, success ops and failure ops), below the record
+  bound, so every record cannot be compared; only the deletion of a record older
+  than the window, inside the read-to-commit interval, is not seen, and the
+  next Continue, adopt or mayContinue refuses that store. Operators: etcd's
+  `--max-txn-ops` must be at least 67 (the default 128 is fine).
 
 - The receive-cap slack follows the cluster name (#34). It was a fixed 4 KiB,
   while the counter key and the election keys grow with `--cluster-name`, so
