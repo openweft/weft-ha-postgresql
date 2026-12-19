@@ -25,6 +25,7 @@ type kvHook struct {
 	mu      sync.Mutex
 	txns    int
 	ifs     [][]clientv3.Cmp // the compares of each transaction, in order
+	thens   [][]clientv3.Op  // the success ops of each transaction, in order
 	getErr  func(key string) error
 	getResp func(key string) *clientv3.GetResponse
 	putErr  error
@@ -78,7 +79,8 @@ func (h *kvHook) Txn(ctx context.Context) clientv3.Txn {
 	return tx
 }
 
-// recTxn records the compares of every transaction in kvHook.ifs.
+// recTxn records the compares and the success ops of every transaction in
+// kvHook.ifs and kvHook.thens.
 type recTxn struct {
 	clientv3.Txn
 	h *kvHook
@@ -91,7 +93,13 @@ func (r recTxn) If(c ...clientv3.Cmp) clientv3.Txn {
 	r.Txn = r.Txn.If(c...)
 	return r
 }
-func (r recTxn) Then(o ...clientv3.Op) clientv3.Txn { r.Txn = r.Txn.Then(o...); return r }
+func (r recTxn) Then(o ...clientv3.Op) clientv3.Txn {
+	r.h.mu.Lock()
+	r.h.thens = append(r.h.thens, append([]clientv3.Op(nil), o...))
+	r.h.mu.Unlock()
+	r.Txn = r.Txn.Then(o...)
+	return r
+}
 func (r recTxn) Else(o ...clientv3.Op) clientv3.Txn { r.Txn = r.Txn.Else(o...); return r }
 
 type failTxn struct {

@@ -185,9 +185,10 @@ call with `dcs.ErrMaxTxnOpsTooLow`, naming `--max-txn-ops` and the minimum; the
 client is closed and not kept, so every later call probes again, and the
 agent recovers once the setting is raised. A store under 64 records would have
 committed below 67, but the probe refuses it too. A leadership commit that etcd
-still refuses for the same reason returns the same error. The commit is atomic with the gap check except for
-the deletion of a record older than the newest 64, inside the read-to-commit
-interval; the next `Continue`, adoption or `mayContinue` refuses that store.
+still refuses for the same reason returns the same error. The commit is atomic
+with the gap check except for the deletion of a record older than the newest 64,
+inside the read-to-commit interval; the next `Continue`, adoption or
+`mayContinue` refuses that store.
 
 Limits (spec lines above): the `unfence` pre-hook belongs to the supervisor
 repository and is not implemented here; a sibling fork that predates the
