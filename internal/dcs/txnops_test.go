@@ -109,6 +109,46 @@ func TestMinTxnOpsIsTheRealLeadershipCommitsCompareCount(t *testing.T) {
 	}
 }
 
+// The seed is the one other transaction with several compares and ops: on a full
+// store, splitting a range (its largest form), it stays within MinTxnOps, so a
+// setting the probe accepts never refuses it. etcd counts the largest of the
+// compares and the success ops.
+func TestSeedStaysWithinMinTxnOps(t *testing.T) {
+	ep := startEmbeddedEtcd(t)
+	st := newStore(t, ep, "probe-seed", nil)
+	ctx := context.Background()
+	if _, err := st.ReadLineage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fillStore(t, st, recCompareWindow+6)
+	// Two terms in a row: the second extends the first's record into a range of
+	// two epochs, which is what the seed then splits.
+	self := Member{Name: "n1"}
+	if _, err := st.Continue(ctx, self, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Resign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := st.Continue(ctx, self, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hookOf(st)
+	if err := st.Seed(ctx, mustTok(t, "n1", epoch), 2, 1, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.ifs) != 1 || len(h.thens) != 1 {
+		t.Fatalf("the seed sent %d compare lists and %d op lists, want one transaction", len(h.ifs), len(h.thens))
+	}
+	if len(h.thens[0]) != 3 {
+		t.Fatalf("the seed sent %d ops, want the 3 of a split: this is not its largest form", len(h.thens[0]))
+	}
+	if got := max(len(h.ifs[0]), len(h.thens[0])); got > int(MinTxnOps) {
+		t.Errorf("the seed counts %d operations, over MinTxnOps %d", got, MinTxnOps)
+	}
+}
+
 // A refused connection closes the client it dialled: leaving it open leaks a
 // connection per call.
 func TestRefusedConnectionClosesItsClient(t *testing.T) {

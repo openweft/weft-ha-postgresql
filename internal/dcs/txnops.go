@@ -46,11 +46,13 @@ func (d *EtcdDCS) probeMaxTxnOps(ctx context.Context, kv clientv3.KV) error {
 		// The probe sends the key MinTxnOps times. A request over a size limit is
 		// the same configuration error the reads report, never a store size: gRPC
 		// answers ResourceExhausted when it exceeds the client's send cap or
-		// etcd's receive limit (--max-request-bytes plus overhead), and etcd's own
-		// check answers InvalidArgument (rpctypes.ErrRequestTooLarge).
+		// etcd's receive limit (--max-request-bytes plus overhead).
 		if status.Code(err) == codes.ResourceExhausted {
 			return errProbeTooLarge(err)
 		}
+		// Defensive: etcd's own size check (InvalidArgument) is on the raft write
+		// path only (v3_server.go, processInternalRaftRequestOnce), which a
+		// read-only transaction such as this probe does not take.
 		if errors.Is(err, rpctypes.ErrRequestTooLarge) {
 			return errProbeTooLarge(err)
 		}
