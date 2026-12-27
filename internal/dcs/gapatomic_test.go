@@ -151,7 +151,7 @@ func continueUnderMaxTxnOps(t *testing.T, ops uint) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.client = cli
+	st.client, st.recvCap = cli, st.recvLimit()
 	if _, err := st.ReadLineage(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -219,6 +219,33 @@ func TestEtcdDCS_LostElectionCancelsItsRecord(t *testing.T) {
 	}
 }
 
+// The election a leadership transaction resumes ranges over "leader/", not
+// "leader": a key under the sibling "leaderX", older than the leader's, is not
+// taken for the leader. Without the "/" ResumeElection appends nothing, and
+// Leader() returns the sibling.
+func TestEtcdDCS_ResumedElectionIgnoresASiblingPrefix(t *testing.T) {
+	endpoint := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, endpoint, "lin-sibling", nil)
+	if _, err := st.ReadLineage(ctx); err != nil { // connects
+		t.Fatal(err)
+	}
+	if _, err := st.client.Put(ctx, st.electionPrefix()+"X/0", string(encodeJSON(Member{Name: "sibling"}))); err != nil {
+		t.Fatal(err)
+	}
+	self := Member{Name: "n1"}
+	if _, err := st.Continue(ctx, self, 2, nil); err != nil {
+		t.Fatalf("Continue: %v", err)
+	}
+	got, has, err := st.Leader(ctx)
+	if err != nil || !has {
+		t.Fatalf("Leader after Continue = %+v, %v, %v", got, has, err)
+	}
+	if got.Name != self.Name {
+		t.Fatalf("Leader after Continue = %q, want %q: the resumed election ranges over a sibling prefix", got.Name, self.Name)
+	}
+}
+
 func TestEtcdDCS_ContinueExtendsThenSeedSplits(t *testing.T) {
 	endpoint := startEmbeddedEtcd(t)
 	ctx := context.Background()

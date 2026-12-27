@@ -465,7 +465,7 @@ func (d *EtcdDCS) ReadLineage(ctx context.Context) (Snapshot, error) {
 	// keys is all a store within the bound holds. Anything more is reported by
 	// More, which is what refuses a truncated read, not the margin arithmetic.
 	resp, err := d.client.Get(ctx, d.lineagePrefix()+"/", clientv3.WithPrefix(), clientv3.WithLimit(d.fetchLimit(2)))
-	if over := tooLarge(err, d.recvLimit()); over != nil {
+	if over := tooLarge(err, d.dialledCap()); over != nil {
 		return Snapshot{}, over
 	}
 	if err != nil {
@@ -522,7 +522,7 @@ func (d *EtcdDCS) becomeLeader(ctx context.Context, self Member, build func(epoc
 			clientv3.OpGet(ownKey),
 			clientv3.OpGet(d.electionPrefix()+"/", clientv3.WithFirstCreate()...),
 		).Commit()
-		if over := tooLarge(err, d.recvLimit()); over != nil {
+		if over := tooLarge(err, d.dialledCap()); over != nil {
 			return 0, over
 		}
 		if err != nil {
@@ -774,9 +774,16 @@ func (d *EtcdDCS) recvLimit() int {
 	return int(total)
 }
 
+// dialledCap is the receive cap the client was dialled with (recvCap).
+func (d *EtcdDCS) dialledCap() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.recvCap
+}
+
 // tooLarge classifies a ResourceExhausted refusal of "received message larger
 // than max", which gRPC words identically on both ends: the client refusing a
-// RESPONSE above its cap (the limit argument, d.recvLimit()), and etcd's server
+// RESPONSE above its cap (the limit argument, d.dialledCap()), and etcd's server
 // refusing our REQUEST above its own limit (1.5 MiB plus 512 KiB by default, less
 // if the operator lowered --max-request-bytes). Only the first says the store is
 // too large, ErrLineageTooLarge; the second is a configuration error (a name so

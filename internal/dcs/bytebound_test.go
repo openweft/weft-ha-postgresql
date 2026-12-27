@@ -121,6 +121,33 @@ func TestLineageReadsRefuseAByteBombWithoutReadingIt(t *testing.T) {
 	}
 }
 
+// The refusal is judged against the cap the client was dialled with: a bound
+// raised after the dial moves recvLimit(), not the client's cap, and comparing
+// against recvLimit() would report the client's own refusal as the server's.
+func TestTooLargeComparesAgainstTheDialledCap(t *testing.T) {
+	const bound, held, size = 4, 8, 1400 * 1024
+	old := debug.SetMemoryLimit(1 << 30)
+	t.Cleanup(func() { debug.SetMemoryLimit(old) })
+	ep := startEmbeddedEtcd(t)
+	ctx := context.Background()
+	st := newStore(t, ep, "bb-dialled", nil)
+	st.maxRecords = bound
+	if _, err := st.ReadLineage(ctx); err != nil { // dials with the cap of bound 4
+		t.Fatal(err)
+	}
+	fillHuge(t, st, held, size)
+	st.maxRecords = bound * 1000
+	if st.recvLimit() == st.dialledCap() {
+		t.Fatal("raising the bound did not move recvLimit(): the test does not exercise the dialled cap")
+	}
+	if _, err := st.ReadLineage(ctx); !errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("ReadLineage over the dialled cap after the bound was raised = %v, want ErrLineageTooLarge", err)
+	}
+	if _, err := st.Continue(ctx, Member{Name: "n1"}, 2, nil); !errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("Continue over the dialled cap after the bound was raised = %v, want ErrLineageTooLarge", err)
+	}
+}
+
 // The cap leaves room for a store AT the bound whose records are all maximal:
 // a refusal there would stop a legitimate leadership change.
 func TestLineageReadsAcceptABoundedStoreOfMaximalRecords(t *testing.T) {
@@ -237,6 +264,16 @@ func TestOversizedRequestIsNotReportedAsAnOversizedStore(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "refused the request") {
 		t.Fatalf("ReadLineage: not the server's request refusal: %v", err)
+	}
+	_, err = store.Continue(ctx, Member{Name: "n1"}, 2, nil)
+	if err == nil {
+		t.Fatal("Continue: the oversized request was accepted: the test does not exercise the server limit")
+	}
+	if errors.Is(err, ErrLineageTooLarge) {
+		t.Fatalf("Continue: an oversized REQUEST is reported as ErrLineageTooLarge: %v", err)
+	}
+	if !strings.Contains(err.Error(), "refused the request") {
+		t.Fatalf("Continue: not the server's request refusal: %v", err)
 	}
 }
 
