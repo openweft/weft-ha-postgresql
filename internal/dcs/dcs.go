@@ -156,8 +156,12 @@ type EtcdDCS struct {
 	// it); a test lowers it so that the alert alone sets the bound.
 	floor int
 
-	mu       sync.Mutex
-	client   *clientv3.Client
+	mu     sync.Mutex
+	client *clientv3.Client
+	// recvCap is the MaxCallRecvMsgSize the client was dialled with: tooLarge
+	// compares a refusal's limit against it, not against recvLimit(), which moves
+	// if the record bound changes after the dial.
+	recvCap  int
 	session  *concurrency.Session
 	election *concurrency.Election
 	// orphans are pending records whose cancellation failed (the store was
@@ -207,12 +211,13 @@ func (d *EtcdDCS) connect(ctx context.Context) (*concurrency.Session, *concurren
 		}
 	}
 	if d.client == nil {
+		limit := d.recvLimit()
 		cli, err := newEtcdClient(clientv3.Config{
 			Endpoints:   d.endpoints,
 			DialTimeout: 5 * time.Second,
 			// A byte cap on every response: the count bound alone would let a few
 			// huge records through (see recvLimit).
-			MaxCallRecvMsgSize: d.recvLimit(),
+			MaxCallRecvMsgSize: limit,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("etcd client: %w", err)
@@ -226,6 +231,7 @@ func (d *EtcdDCS) connect(ctx context.Context) (*concurrency.Session, *concurren
 			return nil, nil, err
 		}
 		d.client = cli
+		d.recvCap = limit
 	}
 	sess, err := concurrency.NewSession(d.client,
 		concurrency.WithTTL(d.sessionTTL),

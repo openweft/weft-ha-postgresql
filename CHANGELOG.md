@@ -20,6 +20,12 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
   **Upgrade note:** a cluster running with `--max-txn-ops` below 67 and a small
   store (under 64 records) used to work; now every DCS operation is refused.
   Raise `--max-txn-ops` to 67 or more (the default is 128) before upgrading.
+- A refusal of the receive cap is classified against the cap the etcd client
+  was dialled with (#40). It was compared with the cap recomputed from the
+  current record bound, so a bound changed after the dial would make an
+  oversized store read as an etcd configuration error instead of
+  `dcs.ErrLineageTooLarge`. Latent: the binary sets the bound once, before the
+  first dial, so no released build could reach it.
 
 ### Security
 

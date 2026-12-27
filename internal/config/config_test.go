@@ -54,6 +54,32 @@ func TestClusterNameRefusalEchoesAShortPrefix(t *testing.T) {
 	}
 }
 
+// The bounds are held at their literal values, not only relative to the
+// constants: a MaxClusterName of 252 or 254, or a preview of 39 or 41 bytes,
+// fails here.
+func TestClusterNameBoundsAreExact(t *testing.T) {
+	if err := ValidateClusterName(strings.Repeat("c", 253)); err != nil {
+		t.Errorf("a 253-byte name (a DNS name's limit) is refused: %v", err)
+	}
+	if err := ValidateClusterName(strings.Repeat("c", 254)); err == nil {
+		t.Error("a 254-byte name is accepted")
+	}
+	// The preview is the first 40 bytes, quoted, then "...": the 41st byte
+	// ('d') is never echoed, and a name of exactly 40 bytes is echoed whole.
+	err := ValidateClusterName(strings.Repeat("c", 40) + "d/")
+	if err == nil {
+		t.Fatal("a name with a '/' is accepted")
+	}
+	// A 41-byte preview would put the 'd' before the closing quote.
+	if want := `"` + strings.Repeat("c", 40) + `"...`; !strings.Contains(err.Error(), want) {
+		t.Errorf("the refusal does not echo exactly 40 bytes then \"...\": %v", err)
+	}
+	whole := strings.Repeat("c", 39) + "/"
+	if err := ValidateClusterName(whole); err == nil || !strings.Contains(err.Error(), `"`+whole+`"`) || strings.Contains(err.Error(), `"...`) {
+		t.Errorf("a 40-byte name is not echoed whole without a cut: %v", err)
+	}
+}
+
 // Validate applies the rule. This test holds Validate alone: that the flags
 // reach Validate is held by the CLI test in cmd/weft-ha-postgresql.
 func TestValidate_ClusterNameRule(t *testing.T) {
